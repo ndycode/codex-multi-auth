@@ -178,7 +178,9 @@ function updatedInferenceTimes(value: unknown, accountKey: string, at: number): 
 		let oldest = Number.POSITIVE_INFINITY;
 		for (const key in times) {
 			const timestamp = times[key] ?? Number.POSITIVE_INFINITY;
-			if (timestamp < oldest) {
+			// Match the previous stable descending sort: when timestamps tie,
+			// the later insertion is the one cut off at the 1000-entry bound.
+			if (timestamp <= oldest) {
 				oldest = timestamp;
 				oldestKey = key;
 			}
