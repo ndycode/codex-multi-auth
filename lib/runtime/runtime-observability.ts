@@ -339,6 +339,16 @@ function scheduleSnapshotWrite(snapshot: RuntimeObservabilitySnapshot): void {
 		.catch(() => undefined);
 }
 
+/** Drain and clear scheduler state so concurrency tests do not leak writes across module lifecycles. */
+export async function resetRuntimeObservabilityWriteSchedulerForTests(): Promise<void> {
+	while (snapshotWriteInFlight) {
+		await (pendingWrite ?? Promise.resolve()).catch(() => undefined);
+	}
+	pendingWrite = null;
+	snapshotMutationVersion = 0;
+	snapshotWriteInFlight = false;
+}
+
 export function getRuntimeObservabilitySnapshot(): RuntimeObservabilitySnapshot {
 	return structuredClone(ensureSnapshotState());
 }
