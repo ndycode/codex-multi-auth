@@ -77,11 +77,12 @@ export function syncNativeAccountCredentials(
 	for (let index = 0; index < manager.getAccountCount(); index += 1) {
 		const account = manager.getAccountByIndex(index);
 		if (!account) continue;
-		let diskIndex = Number.POSITIVE_INFINITY;
-		diskIndex = firstCandidate(indexes.byRecordId, account.recordId?.trim(), diskIndex);
-		diskIndex = firstCandidate(indexes.byIdentity, identityKey(account), diskIndex);
-		if (!account.accountId?.trim() && !sanitizeEmail(account.email)) {
-			diskIndex = firstCandidate(indexes.byRefreshToken, account.refreshToken?.trim(), diskIndex);
+		let diskIndex = firstCandidate(indexes.byRecordId, account.recordId?.trim(), Number.POSITIVE_INFINITY);
+		if (!Number.isFinite(diskIndex)) {
+			diskIndex = firstCandidate(indexes.byIdentity, identityKey(account), diskIndex);
+			if (!account.accountId?.trim() && !sanitizeEmail(account.email)) {
+				diskIndex = firstCandidate(indexes.byRefreshToken, account.refreshToken?.trim(), diskIndex);
+			}
 		}
 		const disk = Number.isFinite(diskIndex) ? storage.accounts[diskIndex] : undefined;
 		if (!disk) {
