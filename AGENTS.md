@@ -3,7 +3,7 @@
 Generated: 2026-10-11
 Commit: 40c1e2e7
 Branch: main
-Package version: 2.27.0
+Package version: 2.27.1
 
 ## OVERVIEW
 
