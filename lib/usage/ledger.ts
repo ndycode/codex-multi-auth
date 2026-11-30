@@ -648,29 +648,44 @@ export async function readUsageLedgerRows(
 	const { current } = getUsageLedgerPaths();
 	const pendingFiles = await listLedgerFiles(includeArchives);
 	const queuedFiles = new Set(pendingFiles);
-	for (let index = 0; index < pendingFiles.length; index += 1) {
-		const file = pendingFiles[index]!;
-		try {
-			rows.push(...(await readUsageLedgerFileRows(file)).map(cloneUsageLedgerRow));
-		} catch (error) {
-			if (includeArchives && file === current && isMissingFileError(error)) {
-				// Rotation renames the active file atomically. If that rename lands
-				// after the initial directory scan, the active path disappears before
-				// it can be read while the new archive was never queued. Rescan once
-				// for each such miss and append newly discovered files so rotated
-				// usage is not silently dropped from budget/report queries.
-				for (const candidate of await listLedgerFiles(true)) {
-					if (queuedFiles.has(candidate)) continue;
-					queuedFiles.add(candidate);
-					pendingFiles.push(candidate);
-				}
-			}
-			logWarn(
-				`Failed to read usage ledger ${basename(file)}: ${
-					error instanceof Error ? error.message : String(error)
-				}`,
-			);
+	const queueNewlyDiscoveredLedgerFiles = async (): Promise<void> => {
+		for (const candidate of await listLedgerFiles(true)) {
+			if (queuedFiles.has(candidate)) continue;
+			queuedFiles.add(candidate);
+			pendingFiles.push(candidate);
 		}
+	};
+	let index = 0;
+	let reconciledArchiveScan = false;
+	while (index < pendingFiles.length) {
+		for (; index < pendingFiles.length; index += 1) {
+			const file = pendingFiles[index]!;
+			try {
+				rows.push(...(await readUsageLedgerFileRows(file)).map(cloneUsageLedgerRow));
+			} catch (error) {
+				if (includeArchives && file === current && isMissingFileError(error)) {
+					// Rotation renames the active file atomically. If that rename lands
+					// after the initial directory scan, the active path disappears before
+					// it can be read while the new archive was never queued. Rescan once
+					// for each such miss and append newly discovered files so rotated
+					// usage is not silently dropped from budget/report queries.
+					await queueNewlyDiscoveredLedgerFiles();
+				}
+				logWarn(
+					`Failed to read usage ledger ${basename(file)}: ${
+						error instanceof Error ? error.message : String(error)
+					}`,
+				);
+			}
+		}
+		if (!includeArchives || reconciledArchiveScan) break;
+		reconciledArchiveScan = true;
+		// Rotation can also complete before the active-path read, leaving a new
+		// empty active file in place. That read succeeds, so the ENOENT recovery
+		// above never runs. Reconcile the archive listing once at scan end as
+		// well; archives are immutable, so this catches rotations that happened
+		// anywhere inside the scan without rereading files already queued.
+		await queueNewlyDiscoveredLedgerFiles();
 	}
 	return filterRows(rows, query).sort((a, b) => a.createdAt - b.createdAt);
 }
