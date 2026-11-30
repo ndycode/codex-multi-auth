@@ -125,7 +125,7 @@ export function boundRateLimitCache(
 	);
 }
 
-export function clearExpiredRateLimits(entity: RateLimitedEntity): void {
+export function clearExpiredRateLimits(entity: RateLimitedEntity, now = nowMs()): void {
 	let hasKeys = false;
 	for (const key in entity.rateLimitResetTimes) {
 		void key;
@@ -133,7 +133,6 @@ export function clearExpiredRateLimits(entity: RateLimitedEntity): void {
 		break;
 	}
 	if (!hasKeys) return;
-	const now = nowMs();
 	const keys = Object.keys(entity.rateLimitResetTimes);
 	for (const key of keys) {
 		const resetTime = entity.rateLimitResetTimes[key];
@@ -157,20 +156,21 @@ export function clearAllRateLimits(entity: RateLimitedEntity): void {
 	}
 }
 
-export function isRateLimitedForQuotaKey(entity: RateLimitedEntity, key: QuotaKey): boolean {
-	return nowMs() < quotaResetTime(entity, key);
+export function isRateLimitedForQuotaKey(entity: RateLimitedEntity, key: QuotaKey, now = nowMs()): boolean {
+	return now < quotaResetTime(entity, key);
 }
 
 export function isRateLimitedForFamily(
 	entity: RateLimitedEntity,
 	family: ModelFamily,
 	model?: string | null,
+	now = nowMs(),
 ): boolean {
-	clearExpiredRateLimits(entity);
+	clearExpiredRateLimits(entity, now);
 
 	if (model) {
 		const modelKey = getQuotaKey(family, model);
-		if (isRateLimitedForQuotaKey(entity, modelKey)) {
+		if (isRateLimitedForQuotaKey(entity, modelKey, now)) {
 			return true;
 		}
 		// Luna Reserve is independently metered. Ordinary Luna/Codex family
@@ -179,7 +179,7 @@ export function isRateLimitedForFamily(
 	}
 
 	const baseKey = getQuotaKey(family);
-	return isRateLimitedForQuotaKey(entity, baseKey);
+	return isRateLimitedForQuotaKey(entity, baseKey, now);
 }
 
 export function formatWaitTime(ms: number): string {
