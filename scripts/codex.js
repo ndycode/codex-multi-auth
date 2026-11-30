@@ -267,10 +267,15 @@ function resolveRuntimeRotationProxyUpstreamBaseUrl(env = process.env) {
  * default backend. Callers pass the value they resolved rather than the env, so
  * one launch never parses (and never re-reports) the same variable twice.
  */
-function createRuntimeRotationProxyOptions(clientApiKey, upstreamBaseUrl) {
-	return upstreamBaseUrl
+function createRuntimeRotationProxyOptions(
+	clientApiKey,
+	upstreamBaseUrl,
+	nativeOpenai = false,
+) {
+	const options = upstreamBaseUrl
 		? { clientApiKey, upstreamBaseUrl }
 		: { clientApiKey };
+	return nativeOpenai ? { ...options, nativeOpenai: true } : options;
 }
 
 function isCliNativeOpenaiProviderEnabled(env = process.env) {
@@ -3898,8 +3903,11 @@ function createRuntimeRotationProxyClientApiKey() {
 	return randomBytes(32).toString("hex");
 }
 
-function omitRuntimeRotationShadowHomeStateFiles(shadowCodexHome) {
-	for (const name of RUNTIME_ROTATION_SHADOW_HOME_OMIT_STATE_FILES) {
+function omitRuntimeRotationShadowHomeStateFiles(
+	shadowCodexHome,
+	omittedStateFiles = RUNTIME_ROTATION_SHADOW_HOME_OMIT_STATE_FILES,
+) {
+	for (const name of omittedStateFiles) {
 		const targetPath = join(shadowCodexHome, name);
 		try {
 			if (!existsSync(targetPath)) {
@@ -4254,6 +4262,7 @@ function createRuntimeRotationProxyCodexHome(
 	clientApiKey,
 	configTomlModule,
 	providerId = RUNTIME_ROTATION_PROXY_PROVIDER_ID,
+	nativeOpenai = providerId === "openai",
 ) {
 	const originalCodexHome = resolveRuntimeRotationProxyOriginalCodexHome(baseEnv);
 	const shadowCodexHome = createRuntimeRotationShadowHome(originalCodexHome);
@@ -4274,18 +4283,24 @@ function createRuntimeRotationProxyCodexHome(
 	};
 
 	try {
+		const omittedStateFiles = nativeOpenai
+			? new Set(["accounts.json"])
+			: RUNTIME_ROTATION_SHADOW_HOME_OMIT_STATE_FILES;
+		const skipMirrorPredicate = nativeOpenai
+			? (name) => name === "accounts.json" || isRuntimeRotationShadowHomeOmittedEntry(name)
+			: isRuntimeRotationShadowHomeOmittedEntry;
 		syncShadowHomeStateBack = createShadowHomeMirror(
 			originalCodexHome,
 			shadowCodexHome,
 			tightenShadowHomePermissions,
 			{
-				skipMirrorPredicate: isRuntimeRotationShadowHomeOmittedEntry,
-				skipSyncBackNames: RUNTIME_ROTATION_SHADOW_HOME_OMIT_STATE_FILES,
-				skipSyncBackPredicate: isRuntimeRotationShadowHomeOmittedEntry,
+				skipMirrorPredicate,
+				skipSyncBackNames: omittedStateFiles,
+				skipSyncBackPredicate: skipMirrorPredicate,
 				linkOnlyDirectoryPredicate: isRuntimeRotationShadowHomeLinkOnlyDirectory,
 			},
 		);
-		omitRuntimeRotationShadowHomeStateFiles(shadowCodexHome);
+		omitRuntimeRotationShadowHomeStateFiles(shadowCodexHome, omittedStateFiles);
 		const originalConfigPath = join(originalCodexHome, "config.toml");
 		const rawConfig = existsSync(originalConfigPath)
 			? readFileSync(originalConfigPath, "utf8")
@@ -5323,8 +5338,12 @@ async function runRuntimeRotationAppHelper(identityToken = "") {
 			createRuntimeRotationProxyOptions(
 				clientApiKey,
 				resolveRuntimeRotationProxyUpstreamBaseUrl(),
+				process.env[APP_RUNTIME_HELPER_PROVIDER_ID_ENV] === "openai",
 			),
 		);
+		const providerId =
+			process.env[APP_RUNTIME_HELPER_PROVIDER_ID_ENV] ??
+			RUNTIME_ROTATION_PROXY_PROVIDER_ID;
 		const useCanonicalHome =
 			(process.env[APP_RUNTIME_HELPER_USE_CANONICAL_HOME_ENV] ?? "").trim() ===
 			"1";
@@ -5334,14 +5353,15 @@ async function runRuntimeRotationAppHelper(identityToken = "") {
 					proxyServer.baseUrl,
 					clientApiKey,
 					configTomlModule,
-					process.env[APP_RUNTIME_HELPER_PROVIDER_ID_ENV] ?? RUNTIME_ROTATION_PROXY_PROVIDER_ID,
+					providerId,
 				)
 			: createRuntimeRotationProxyCodexHome(
 					process.env,
 					proxyServer.baseUrl,
 					clientApiKey,
 					configTomlModule,
-					process.env[APP_RUNTIME_HELPER_PROVIDER_ID_ENV] ?? RUNTIME_ROTATION_PROXY_PROVIDER_ID,
+					providerId,
+					providerId === "openai",
 				);
 		// The shim only exists so a Codex process that spawns its own
 		// `codex app-server` through `CODEX_CLI_PATH` — the desktop app — gets that
@@ -5886,6 +5906,7 @@ async function createRuntimeRotationProxyContextIfEnabled(
 			createRuntimeRotationProxyOptions(
 				clientApiKey,
 				configuredUpstreamBaseUrl,
+				providerId === "openai",
 			),
 		);
 		shadowContext = createRuntimeRotationProxyCodexHome(
@@ -5894,6 +5915,7 @@ async function createRuntimeRotationProxyContextIfEnabled(
 			clientApiKey,
 			configTomlModule,
 			providerId,
+			providerId === "openai",
 		);
 	} catch (error) {
 		try {

@@ -424,6 +424,9 @@ function createRuntimeRotationProxyFixtureModule(fixtureRoot: string): string {
 			"    appendMarker(`codex-home-env:${process.env.CODEX_HOME ?? ''}`);",
 			"    appendMarker(`real-home-env:${process.env.CODEX_MULTI_AUTH_REAL_CODEX_HOME ?? ''}`);",
 			"  }",
+			"  if ((process.env.CODEX_MULTI_AUTH_TEST_PROXY_MARKER_NATIVE ?? '').trim() === '1') {",
+			"    appendMarker(`native-openai:${options.nativeOpenai === true}`);",
+			"  }",
 			// Opt-in (#647): the real proxy owns a listening socket, so the helper stays
 			// alive until it is closed. This fake has no such handle and would otherwise
 			// let the helper exit on its own the moment its status timer is cleared —
@@ -5738,6 +5741,7 @@ describe("codex bin wrapper", () => {
 			CODEX_MULTI_AUTH_NATIVE_OPENAI: "1",
 			CODEX_MULTI_AUTH_APP_ROTATION_IDLE_MS: "200",
 			CODEX_MULTI_AUTH_TEST_PROXY_MARKER: markerPath,
+			CODEX_MULTI_AUTH_TEST_PROXY_MARKER_NATIVE: "1",
 			OPENAI_API_KEY: undefined,
 		});
 
@@ -5747,7 +5751,7 @@ describe("codex bin wrapper", () => {
 		expect(output).toMatch(/openai_base_url = "http:\/\/127\.0\.0\.1:\d+"/);
 		expect(output).toContain("disable_response_storage = false");
 		expect(output).not.toContain('model_provider="codex-multi-auth-runtime-proxy"');
-		await waitForFileText(markerPath, "start:http://127.0.0.1:4567\nclose\n");
+		await waitForFileText(markerPath, "native-openai:true\nstart:http://127.0.0.1:4567\nclose\n");
 	});
 
 	it("honors native OpenAI provider mode for exec resume", () => {
@@ -5755,16 +5759,21 @@ describe("codex bin wrapper", () => {
 		createRuntimeRotationProxyFixtureModule(fixtureRoot);
 		const fakeBin = createCustomFakeCodexBin(fixtureRoot, [
 			"#!/usr/bin/env node",
+			'const fs = require("node:fs");',
+			'const path = require("node:path");',
 			'console.log(`FORWARDED:${process.argv.slice(2).join(" ")}`);',
+			'console.log(`AUTH_EXISTS:${fs.existsSync(path.join(process.env.CODEX_HOME ?? "", "auth.json"))}`);',
 			"process.exit(0);",
 		]);
 		const originalHome = join(fixtureRoot, "codex-home");
+		const markerPath = join(fixtureRoot, "proxy-marker.txt");
 		mkdirSync(originalHome, { recursive: true });
 		writeFileSync(
 			join(originalHome, "config.toml"),
 			'model_provider = "openai"\n',
 			"utf8",
 		);
+		writeFileSync(join(originalHome, "auth.json"), '{"tokens":{"access_token":"fixture"}}\n', "utf8");
 
 		const result = runWrapper(fixtureRoot, ["exec", "resume", "123e4567-e89b-42d3-a456-426614174000"], {
 			CODEX_MULTI_AUTH_REAL_CODEX_BIN: fakeBin,
@@ -5772,6 +5781,8 @@ describe("codex bin wrapper", () => {
 			ORIGINAL_CODEX_HOME: originalHome,
 			CODEX_MULTI_AUTH_RUNTIME_ROTATION_PROXY: "1",
 			CODEX_MULTI_AUTH_NATIVE_OPENAI: "1",
+			CODEX_MULTI_AUTH_TEST_PROXY_MARKER: markerPath,
+			CODEX_MULTI_AUTH_TEST_PROXY_MARKER_NATIVE: "1",
 			OPENAI_API_KEY: undefined,
 		});
 
@@ -5780,6 +5791,8 @@ describe("codex bin wrapper", () => {
 		expect(output).toContain('model_provider="openai"');
 		expect(output).toContain("openai_base_url=");
 		expect(output).not.toContain('model_provider="codex-multi-auth-runtime-proxy"');
+		expect(output).toContain("AUTH_EXISTS:true");
+		return waitForFileText(markerPath, "native-openai:true\nstart:http://127.0.0.1:4567\nclose\n");
 	});
 
 	it("keeps a rotation-provider exec resume on the rotation provider in native mode", () => {
