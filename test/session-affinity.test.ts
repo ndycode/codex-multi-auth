@@ -66,6 +66,52 @@ describe("SessionAffinityStore", () => {
 		expect(store.getPreferredAccountIndex("s3", 6_100)).toBe(2);
 	});
 
+
+	it("matches scan-based eviction ordering across tied and backward timestamps", () => {
+		for (let seed = 1; seed <= 12; seed += 1) {
+			let state = seed;
+			const random = (bound: number) => {
+				state = (state * 1664525 + 1013904223) >>> 0;
+				return state % bound;
+			};
+			const store = new SessionAffinityStore({ ttlMs: 60_000, maxEntries: 7 });
+			const reference = new Map<string, { accountIndex: number; updatedAt: number }>();
+			const rememberReference = (key: string, accountIndex: number, updatedAt: number) => {
+				if (!reference.has(key) && reference.size >= 7) {
+					let oldestKey: string | undefined;
+					let oldestTimestamp = Number.POSITIVE_INFINITY;
+					for (const [candidateKey, candidate] of reference.entries()) {
+						if (candidate.updatedAt < oldestTimestamp) {
+							oldestTimestamp = candidate.updatedAt;
+							oldestKey = candidateKey;
+						}
+					}
+					if (oldestKey !== undefined) reference.delete(oldestKey);
+				}
+				reference.set(key, { accountIndex, updatedAt });
+			};
+
+			for (let step = 0; step < 160; step += 1) {
+				const key = `s${random(16)}`;
+				if (random(8) === 0) {
+					store.forgetSession(key);
+					reference.delete(key);
+				} else {
+					const accountIndex = random(4);
+					const updatedAt = random(30);
+					store.remember(key, accountIndex, updatedAt);
+					rememberReference(key, accountIndex, updatedAt);
+				}
+			}
+
+			expect(store.size()).toBe(reference.size);
+			for (let index = 0; index < 16; index += 1) {
+				const key = `s${index}`;
+				expect(store.getPreferredAccountIndex(key, 10_000)).toBe(reference.get(key)?.accountIndex ?? null);
+			}
+		}
+	});
+
 	it("forgets all sessions mapped to account", () => {
 		const store = new SessionAffinityStore({ ttlMs: 60_000, maxEntries: 10 });
 		store.remember("s1", 0);

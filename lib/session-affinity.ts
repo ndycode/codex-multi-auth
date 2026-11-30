@@ -315,14 +315,19 @@ export class SessionAffinityStore {
 		while (true) {
 			const leftIndex = index * 2 + 1;
 			const rightIndex = leftIndex + 1;
-			let smallest = index;
 			const left = this.evictionHeap[leftIndex];
-			if (left && this.evictionCandidateLess(left, this.evictionHeap[smallest]!)) smallest = leftIndex;
 			const right = this.evictionHeap[rightIndex];
-			if (right && this.evictionCandidateLess(right, this.evictionHeap[smallest]!)) smallest = rightIndex;
-			if (smallest === index) break;
-			this.evictionHeap[index] = this.evictionHeap[smallest]!;
-			index = smallest;
+			let nextIndex: number | undefined;
+			if (left && (!right || this.evictionCandidateLess(left, right))) {
+				nextIndex = leftIndex;
+			} else if (right) {
+				nextIndex = rightIndex;
+			}
+			if (nextIndex === undefined) break;
+			const next = this.evictionHeap[nextIndex]!;
+			if (!this.evictionCandidateLess(next, candidate)) break;
+			this.evictionHeap[index] = next;
+			index = nextIndex;
 		}
 		this.evictionHeap[index] = candidate;
 	}
