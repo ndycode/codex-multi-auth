@@ -5,6 +5,10 @@ Dates use ISO format (`YYYY-MM-DD`).
 
 This repository's current stable release line is `2.x`. Full release notes live in [`docs/releases/`](docs/releases/) — this file is the short version. Pre-`0.1.0` iteration history is archived in [`docs/releases/legacy-pre-0.1-history.md`](docs/releases/legacy-pre-0.1-history.md). Conventions: entry headings are `## [x.y.z] - YYYY-MM-DD`; section headings come from `Added`, `Changed`, `Fixed`, `Removed`, `Security`, `Internal`, `Notes`; issue and pull-request references link as `[#N](https://github.com/ndycode/codex-multi-auth/pull/N)`.
 
+## [2.27.1] - 2026-12-01
+
+The runtime and CLI performance stack is shipped, and native OpenAI wrapper launches now reach the native rotation proxy with their OAuth credentials intact.
+[Full notes](docs/releases/v2.27.1.md).
 ## [2.27.0] - 2026-11-30
 
 A sole selectable account no longer stalls behind the local token bucket,
