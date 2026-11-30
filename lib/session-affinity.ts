@@ -13,6 +13,19 @@ interface SessionAffinityEntry {
 	lastResponseId?: string;
 	updatedAt: number;
 	writeVersion: number;
+	/** Immutable order of first insertion; breaks updatedAt ties in eviction. */
+	insertionOrder: number;
+	/** Version of the newest heap candidate for this entry. */
+	evictionVersion: number;
+}
+
+type SessionAffinityEntryInput = Omit<SessionAffinityEntry, "insertionOrder" | "evictionVersion">;
+
+interface EvictionCandidate {
+	key: string;
+	updatedAt: number;
+	insertionOrder: number;
+	version: number;
 }
 
 const DEFAULT_TTL_MS = 20 * 60 * 1000;
@@ -43,6 +56,9 @@ export class SessionAffinityStore {
 	private readonly ttlMs: number;
 	private readonly maxEntries: number;
 	private readonly entries = new Map<string, SessionAffinityEntry>();
+	private readonly evictionHeap: EvictionCandidate[] = [];
+	private insertionOrderCounter = 0;
+	private evictionVersionCounter = 0;
 	private writeVersionCounter = 0;
 
 	constructor(options: SessionAffinityOptions = {}) {
@@ -212,23 +228,108 @@ export class SessionAffinityStore {
 	clearAll(): void {
 		if (this.entries.size === 0) return;
 		this.entries.clear();
+		this.evictionHeap.length = 0;
 	}
 
 	size(): number {
 		return this.entries.size;
 	}
 
-	private setEntry(key: string, entry: SessionAffinityEntry): void {
-		// Reinserting moves an updated key to the Map's most-recent position, so
-		// the first key is always the eviction candidate. This avoids scanning
-		// every entry once the bounded store is full.
-		const hadKey = this.entries.delete(key);
-		if (!hadKey && this.entries.size >= this.maxEntries) {
-			const oldest = this.entries.keys().next().value;
-			if (oldest !== undefined) this.entries.delete(oldest);
+	private setEntry(key: string, input: SessionAffinityEntryInput): void {
+		const existing = this.entries.get(key);
+		if (!existing && this.entries.size >= this.maxEntries) {
+			this.evictOldestEntry();
 		}
 
+		// Eviction order is `(updatedAt, first-insertion order)`, matching the
+		// previous linear scan exactly — including timestamp ties and backward
+		// clock movement. Lazy heap entries older than the current version are
+		// discarded when they reach the top, keeping writes logarithmic instead
+		// of scanning all 512 entries at capacity.
+		const insertionOrder = existing?.insertionOrder ?? this.insertionOrderCounter++;
+		const evictionVersion = ++this.evictionVersionCounter;
+		const entry: SessionAffinityEntry = { ...input, insertionOrder, evictionVersion };
 		this.entries.set(key, entry);
+		this.pushEvictionCandidate({
+			key,
+			updatedAt: entry.updatedAt,
+			insertionOrder,
+			version: evictionVersion,
+		});
+		if (this.evictionHeap.length > Math.max(64, this.maxEntries * 4)) {
+			this.compactEvictionHeap();
+		}
+	}
+
+	private evictOldestEntry(): void {
+		while (this.evictionHeap.length > 0) {
+			const candidate = this.evictionHeap[0]!;
+			const entry = this.entries.get(candidate.key);
+			if (entry && entry.evictionVersion === candidate.version) {
+				this.entries.delete(candidate.key);
+				this.popEvictionCandidate();
+				return;
+			}
+			this.popEvictionCandidate();
+		}
+	}
+
+	private compactEvictionHeap(): void {
+		this.evictionHeap.length = 0;
+		for (const [key, entry] of this.entries.entries()) {
+			this.evictionHeap.push({
+				key,
+				updatedAt: entry.updatedAt,
+				insertionOrder: entry.insertionOrder,
+				version: entry.evictionVersion,
+			});
+		}
+		for (let index = Math.floor(this.evictionHeap.length / 2) - 1; index >= 0; index -= 1) {
+			this.siftDownEvictionCandidate(index);
+		}
+	}
+
+	private pushEvictionCandidate(candidate: EvictionCandidate): void {
+		this.evictionHeap.push(candidate);
+		let index = this.evictionHeap.length - 1;
+		while (index > 0) {
+			const parent = Math.floor((index - 1) / 2);
+			if (!this.evictionCandidateLess(candidate, this.evictionHeap[parent]!)) break;
+			this.evictionHeap[index] = this.evictionHeap[parent]!;
+			index = parent;
+		}
+		this.evictionHeap[index] = candidate;
+	}
+
+	private popEvictionCandidate(): void {
+		const last = this.evictionHeap.pop();
+		if (last === undefined || this.evictionHeap.length === 0) return;
+		this.evictionHeap[0] = last;
+		this.siftDownEvictionCandidate(0);
+	}
+
+	private siftDownEvictionCandidate(startIndex: number): void {
+		const candidate = this.evictionHeap[startIndex];
+		if (!candidate) return;
+		let index = startIndex;
+		while (true) {
+			const leftIndex = index * 2 + 1;
+			const rightIndex = leftIndex + 1;
+			let smallest = index;
+			const left = this.evictionHeap[leftIndex];
+			if (left && this.evictionCandidateLess(left, this.evictionHeap[smallest]!)) smallest = leftIndex;
+			const right = this.evictionHeap[rightIndex];
+			if (right && this.evictionCandidateLess(right, this.evictionHeap[smallest]!)) smallest = rightIndex;
+			if (smallest === index) break;
+			this.evictionHeap[index] = this.evictionHeap[smallest]!;
+			index = smallest;
+		}
+		this.evictionHeap[index] = candidate;
+	}
+
+	private evictionCandidateLess(left: EvictionCandidate, right: EvictionCandidate): boolean {
+		if (left.updatedAt !== right.updatedAt) return left.updatedAt < right.updatedAt;
+		return left.insertionOrder < right.insertionOrder;
 	}
 
 	private normalizeWriteVersion(writeVersion?: number): number {

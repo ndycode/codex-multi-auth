@@ -41,6 +41,31 @@ describe("SessionAffinityStore", () => {
 		expect(store.getPreferredAccountIndex("s3", 4_100)).toBe(2);
 	});
 
+
+	it("preserves insertion-order eviction when updated timestamps tie", () => {
+		const store = new SessionAffinityStore({ ttlMs: 60_000, maxEntries: 2 });
+		store.remember("s1", 0, 1_000);
+		store.remember("s2", 1, 1_000);
+		store.remember("s2", 1, 2_000);
+		store.remember("s1", 0, 2_000);
+		store.remember("s3", 2, 3_000);
+
+		expect(store.getPreferredAccountIndex("s1", 3_100)).toBeNull();
+		expect(store.getPreferredAccountIndex("s2", 3_100)).toBe(1);
+		expect(store.getPreferredAccountIndex("s3", 3_100)).toBe(2);
+	});
+
+	it("uses write timestamps rather than insertion order after a backward clock move", () => {
+		const store = new SessionAffinityStore({ ttlMs: 60_000, maxEntries: 2 });
+		store.remember("s1", 0, 10_000);
+		store.remember("s2", 1, 5_000);
+		store.remember("s3", 2, 6_000);
+
+		expect(store.getPreferredAccountIndex("s1", 6_100)).toBe(0);
+		expect(store.getPreferredAccountIndex("s2", 6_100)).toBeNull();
+		expect(store.getPreferredAccountIndex("s3", 6_100)).toBe(2);
+	});
+
 	it("forgets all sessions mapped to account", () => {
 		const store = new SessionAffinityStore({ ttlMs: 60_000, maxEntries: 10 });
 		store.remember("s1", 0);
