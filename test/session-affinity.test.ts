@@ -72,7 +72,7 @@ describe("SessionAffinityStore", () => {
 			let state = seed;
 			const random = (bound: number) => {
 				state = (state * 1664525 + 1013904223) >>> 0;
-				return state % bound;
+				return Math.floor((state / 2 ** 32) * bound);
 			};
 			const store = new SessionAffinityStore({ ttlMs: 60_000, maxEntries: 7 });
 			const reference = new Map<string, { accountIndex: number; updatedAt: number }>();
@@ -93,9 +93,23 @@ describe("SessionAffinityStore", () => {
 
 			for (let step = 0; step < 160; step += 1) {
 				const key = `s${random(16)}`;
-				if (random(8) === 0) {
+				const action = random(20);
+				if (action === 0) {
 					store.forgetSession(key);
 					reference.delete(key);
+				} else if (action === 1) {
+					const accountIndex = random(4);
+					store.forgetAccount(accountIndex);
+					for (const [candidateKey, candidate] of reference.entries()) {
+						if (candidate.accountIndex === accountIndex) reference.delete(candidateKey);
+					}
+				} else if (action === 2) {
+					const updatedAt = random(30);
+					store.updateLastResponseId(key, `response-${step}`, updatedAt);
+					const existing = reference.get(key);
+					if (existing) {
+						reference.set(key, { ...existing, updatedAt });
+					}
 				} else {
 					const accountIndex = random(4);
 					const updatedAt = random(30);
@@ -110,6 +124,22 @@ describe("SessionAffinityStore", () => {
 				expect(store.getPreferredAccountIndex(key, 10_000)).toBe(reference.get(key)?.accountIndex ?? null);
 			}
 		}
+	});
+
+
+	it("preserves eviction order when account indexes shift after removal", () => {
+		const store = new SessionAffinityStore({ ttlMs: 60_000, maxEntries: 3 });
+		store.remember("s1", 0, 1_000);
+		store.remember("s2", 2, 2_000);
+		store.remember("s3", 1, 3_000);
+		store.updateLastResponseId("s1", "response-1", 4_000);
+		store.reindexAfterRemoval(0);
+		store.remember("s4", 0, 5_000);
+
+		expect(store.getPreferredAccountIndex("s1", 5_100)).toBe(0);
+		expect(store.getPreferredAccountIndex("s2", 5_100)).toBeNull();
+		expect(store.getPreferredAccountIndex("s3", 5_100)).toBe(0);
+		expect(store.getPreferredAccountIndex("s4", 5_100)).toBe(0);
 	});
 
 	it("forgets all sessions mapped to account", () => {
