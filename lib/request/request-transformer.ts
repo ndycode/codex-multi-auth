@@ -14,8 +14,7 @@ import {
 } from "./helpers/model-map.js";
 import {
 	filterHostSystemPromptsWithCachedPrompt,
-	normalizeOrphanedToolOutputs,
-	injectMissingToolOutputs,
+	normalizeAndInjectToolOutputs,
 } from "./helpers/input-utils.js";
 import { cleanupToolDefinitions } from "./helpers/tool-utils.js";
 import type {
@@ -1128,8 +1127,7 @@ export async function transformRequestBody(
 		// Instead of removing orphans (which causes infinite loops as LLM loses tool results),
 		// convert them to messages to preserve context while avoiding API errors
 		if (body.input) {
-			body.input = normalizeOrphanedToolOutputs(body.input);
-			body.input = injectMissingToolOutputs(body.input);
+			body.input = normalizeAndInjectToolOutputs(body.input);
 		}
 	}
 

@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
 	injectMissingToolOutputs,
 	normalizeOrphanedToolOutputs,
+	normalizeAndInjectToolOutputs,
 	getContentText,
 	isHostSystemPrompt,
 	filterHostSystemPromptsWithCachedPrompt,
@@ -355,6 +356,28 @@ describe("Tool Output Normalization", () => {
 			];
 			const result = filterHostSystemPromptsWithCachedPrompt(input, "{ weird: 'object' }");
 			expect(result).toBeDefined();
+		});
+	});
+
+	describe("normalizeAndInjectToolOutputs", () => {
+		it("matches the sequential normalize-then-inject pipeline", () => {
+			const input: InputItem[] = [
+				{ type: "function_call_output", call_id: "orphan", output: "detached" } as InputItem,
+				{ type: "function_call", call_id: "missing", name: "read_file" } as InputItem,
+				{ type: "local_shell_call", call_id: "shell", command: "ls" } as InputItem,
+				{ type: "local_shell_call_output", call_id: "shell", output: "ok" } as InputItem,
+				{ type: "custom_tool_call", call_id: "custom", name: "custom" } as InputItem,
+			];
+			const sequential = injectMissingToolOutputs(normalizeOrphanedToolOutputs(input));
+			expect(normalizeAndInjectToolOutputs(input)).toEqual(sequential);
+		});
+
+		it("returns the same array when the sequential pipeline makes no changes", () => {
+			const input: InputItem[] = [
+				{ type: "function_call", call_id: "c1" } as InputItem,
+				{ type: "function_call_output", call_id: "c1", output: "ok" } as InputItem,
+			];
+			expect(normalizeAndInjectToolOutputs(input)).toBe(input);
 		});
 	});
 
