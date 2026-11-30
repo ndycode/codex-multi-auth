@@ -1,4 +1,4 @@
-import { existsSync, promises as fs } from "node:fs";
+import { existsSync, promises as fs, type Stats } from "node:fs";
 import { basename, join } from "node:path";
 import { getCodexMultiAuthDir } from "../runtime-paths.js";
 import { logWarn } from "../logger.js";
@@ -291,24 +291,6 @@ async function runWithAppendQueue<T>(task: () => Promise<T>): Promise<T> {
 	return queued;
 }
 
-async function readFileWithRetry(path: string): Promise<string> {
-	let lastError: unknown;
-	for (let attempt = 0; attempt < 5; attempt += 1) {
-		try {
-			return await fs.readFile(path, "utf8");
-		} catch (error) {
-			lastError = error;
-			if (!isRetryableFsError(error) || attempt >= 4) {
-				throw error;
-			}
-			await sleep(10 * 2 ** attempt);
-		}
-	}
-	throw lastError instanceof Error
-		? lastError
-		: new Error("usage ledger read retry exhausted");
-}
-
 async function statWithRetry(path: string) {
 	let lastError: unknown;
 	for (let attempt = 0; attempt < 5; attempt += 1) {
@@ -325,6 +307,33 @@ async function statWithRetry(path: string) {
 	throw lastError instanceof Error
 		? lastError
 		: new Error("usage ledger stat retry exhausted");
+}
+
+async function readFileSnapshotWithRetry(path: string): Promise<{
+	content: string;
+	stats: Stats;
+}> {
+	let lastError: unknown;
+	for (let attempt = 0; attempt < 5; attempt += 1) {
+		let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
+		try {
+			handle = await fs.open(path, "r");
+			const stats = await handle.stat();
+			const content = await handle.readFile({ encoding: "utf8" });
+			return { content, stats };
+		} catch (error) {
+			lastError = error;
+			if (!isRetryableFsError(error) || attempt >= 4) {
+				throw error;
+			}
+			await sleep(10 * 2 ** attempt);
+		} finally {
+			await handle?.close().catch(() => undefined);
+		}
+	}
+	throw lastError instanceof Error
+		? lastError
+		: new Error("usage ledger read retry exhausted");
 }
 
 async function renameWithRetry(from: string, to: string): Promise<void> {
@@ -611,30 +620,32 @@ function usageLedgerInodeKey(stats: { dev: number; ino: number }): string {
 }
 
 async function readUsageLedgerFileRows(file: string): Promise<UsageLedgerFileRowsResult> {
-	const stats = await statWithRetry(file);
-	const signature = usageLedgerFileSignature(stats);
 	const cached = usageLedgerFileCache.get(file);
-	if (cached?.signature === signature) {
-		return { rows: cached.rows, dev: stats.dev, ino: stats.ino };
+	if (cached) {
+		const stats = await statWithRetry(file);
+		if (cached.signature === usageLedgerFileSignature(stats)) {
+			return { rows: cached.rows, dev: stats.dev, ino: stats.ino };
+		}
 	}
-	const content = await readFileWithRetry(file);
-	const rows = parseJsonlRows(content, basename(file));
-	// If an append lands between stat and read, do not cache this snapshot at
-	// all: the rows may belong to the newer file while the signature belongs to
-	// the older one. Leaving the file uncached is safe because the next read
-	// sees the newer stat and reparses. This keeps cache maintenance correct
-	// without turning read-only reports into lock-taking writers.
-	if (Buffer.byteLength(content, "utf8") === stats.size) {
+	const snapshot = await readFileSnapshotWithRetry(file);
+	const rows = parseJsonlRows(snapshot.content, basename(file));
+	// If an append lands during the handle read, do not cache this snapshot at
+	// all: the rows may be newer than the inode metadata captured before reading.
+	// Leaving the file uncached is safe because the next read reparses it. This
+	// keeps cache maintenance correct without turning read-only reports into
+	// lock-taking writers.
+	if (Buffer.byteLength(snapshot.content, "utf8") === snapshot.stats.size) {
+		const signature = usageLedgerFileSignature(snapshot.stats);
 		cacheUsageLedgerRows(file, {
 			signature,
-			dev: stats.dev,
-			ino: stats.ino,
-			size: stats.size,
-			endsWithNewline: content.length === 0 || content.endsWith("\n"),
+			dev: snapshot.stats.dev,
+			ino: snapshot.stats.ino,
+			size: snapshot.stats.size,
+			endsWithNewline: snapshot.content.length === 0 || snapshot.content.endsWith("\n"),
 			rows,
 		});
 	}
-	return { rows, dev: stats.dev, ino: stats.ino };
+	return { rows, dev: snapshot.stats.dev, ino: snapshot.stats.ino };
 }
 
 function filterRows(
