@@ -36,6 +36,7 @@ const PREPARED_USAGE_DIRS_MAX_ENTRIES = 128;
 
 interface UsageLedgerFileCacheEntry {
 	signature: string;
+	size: number;
 	rows: UsageLedgerRow[];
 }
 
@@ -215,14 +216,40 @@ async function ensureUsageDir(dir: string): Promise<void> {
 	markUsageDirPrepared(dir);
 }
 
-async function appendFileWithRetry(path: string, line: string): Promise<void> {
+interface UsageLedgerAppendFileResult {
+	afterSignature: string | null;
+	afterSize: number | null;
+}
+
+function usageLedgerFileSignature(stats: {
+	dev: number;
+	ino: number;
+	mtimeMs: number;
+	ctimeMs: number;
+	size: number;
+}): string {
+	return `${stats.dev}:${stats.ino}:${stats.mtimeMs}:${stats.ctimeMs}:${stats.size}`;
+}
+
+async function appendFileWithRetry(path: string, line: string): Promise<UsageLedgerAppendFileResult> {
 	const release = await acquireAppendLock(`${path}.lock`);
 	let lastError: unknown;
 	try {
 		for (let attempt = 0; attempt < 5; attempt += 1) {
 			try {
 				await fs.appendFile(path, line, { encoding: "utf8", mode: 0o600 });
-				return;
+				// A post-append stat failure must not re-enter the retry loop: the
+				// row is already durable, and retrying would duplicate it. Cache
+				// maintenance is best-effort, so a missing signature only skips the
+				// in-place cache update. No stat is needed at all when this process
+				// has no parsed rows cached for the file.
+				const afterStats = usageLedgerFileCache.has(path)
+					? await fs.stat(path).catch(() => null)
+					: null;
+				return {
+					afterSignature: afterStats ? usageLedgerFileSignature(afterStats) : null,
+					afterSize: afterStats?.size ?? null,
+				};
 			} catch (error) {
 				lastError = error;
 				if (!isRetryableFsError(error) || attempt >= 4) {
@@ -285,6 +312,28 @@ async function renameWithRetry(from: string, to: string): Promise<void> {
 		: new Error("usage ledger rotate retry exhausted");
 }
 
+
+function updateUsageLedgerCacheAfterAppend(
+	file: string,
+	row: UsageLedgerRow,
+	line: string,
+	result: UsageLedgerAppendFileResult,
+): void {
+	const cached = usageLedgerFileCache.get(file);
+	if (
+		!cached ||
+		!result.afterSignature ||
+		result.afterSize !== cached.size + Buffer.byteLength(line, "utf8")
+	) {
+		return;
+	}
+	cacheUsageLedgerRows(file, {
+		signature: result.afterSignature,
+		size: result.afterSize,
+		rows: [...cached.rows, cloneUsageLedgerRow(row)],
+	});
+}
+
 export function getUsageLedgerPaths(): UsageLedgerPaths {
 	const dir = join(getCodexMultiAuthDir(), USAGE_DIR_NAME);
 	return {
@@ -301,8 +350,9 @@ export async function appendUsageLedgerRow(
 	const line = usageRowToJsonLine(row);
 	await runWithAppendQueue(async () => {
 		await ensureUsageDir(dir);
+		let appendResult: UsageLedgerAppendFileResult;
 		try {
-			await appendFileWithRetry(current, line);
+			appendResult = await appendFileWithRetry(current, line);
 		} catch (error) {
 			if (!isMissingFileError(error)) throw error;
 			// The directory may have been removed after this process prepared it.
@@ -310,8 +360,9 @@ export async function appendUsageLedgerRow(
 			preparedUsageDirs.delete(dir);
 			await fs.mkdir(dir, { recursive: true, mode: 0o700 });
 			markUsageDirPrepared(dir);
-			await appendFileWithRetry(current, line);
+			appendResult = await appendFileWithRetry(current, line);
 		}
+		updateUsageLedgerCacheAfterAppend(current, row, line, appendResult);
 	});
 	return row;
 }
@@ -491,13 +542,13 @@ function cacheUsageLedgerRows(
 
 async function readUsageLedgerFileRows(file: string): Promise<UsageLedgerRow[]> {
 	const stats = await fs.stat(file);
-	const signature = `${stats.dev}:${stats.ino}:${stats.mtimeMs}:${stats.ctimeMs}:${stats.size}`;
+	const signature = usageLedgerFileSignature(stats);
 	const cached = usageLedgerFileCache.get(file);
 	if (cached?.signature === signature) {
 		return cached.rows;
 	}
 	const rows = parseJsonlRows(await readFileWithRetry(file), basename(file));
-	cacheUsageLedgerRows(file, { signature, rows });
+	cacheUsageLedgerRows(file, { signature, size: stats.size, rows });
 	return rows;
 }
 
@@ -518,9 +569,25 @@ export async function readUsageLedgerRows(
 	query: UsageLedgerQuery = {},
 ): Promise<UsageLedgerRow[]> {
 	const rows: UsageLedgerRow[] = [];
+	const { current } = getUsageLedgerPaths();
 	for (const file of await listLedgerFiles(query.includeArchives === true)) {
 		try {
-			rows.push(...(await readUsageLedgerFileRows(file)).map(cloneUsageLedgerRow));
+			// The active file is append-only and writers coordinate through this
+			// lock. Reads must use the same lock while populating/extending the
+			// parsed-row cache; otherwise a read overlapping an append could cache
+			// rows under a pre-append signature and a later cache extension could
+			// duplicate the appended row. Archives are immutable after rotation.
+			const fileRows = file === current
+				? await (async () => {
+					const release = await acquireAppendLock(`${file}.lock`);
+					try {
+						return await readUsageLedgerFileRows(file);
+					} finally {
+						await release();
+					}
+				})()
+				: await readUsageLedgerFileRows(file);
+			rows.push(...fileRows.map(cloneUsageLedgerRow));
 		} catch (error) {
 			logWarn(
 				`Failed to read usage ledger ${basename(file)}: ${

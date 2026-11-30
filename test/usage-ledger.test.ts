@@ -104,6 +104,68 @@ describe("usage ledger core", () => {
 		expect((await readUsageLedgerRows()).map((row) => row.id)).toEqual([first.id, second.id]);
 	});
 
+	it("extends the parsed-row cache after in-process appends", async () => {
+		const { appendUsageLedgerRow, readUsageLedgerRows } = await import("../lib/usage/index.js");
+		await appendUsageLedgerRow({
+			source: "runtime-proxy",
+			operation: "responses",
+			outcome: "success",
+			model: "gpt-5.3-codex",
+		});
+		await readUsageLedgerRows();
+		const readSpy = vi.spyOn(fs, "readFile");
+		try {
+			const second = await appendUsageLedgerRow({
+				source: "runtime-proxy",
+				operation: "responses",
+				outcome: "success",
+				model: "gpt-5.3-codex",
+			});
+			expect((await readUsageLedgerRows()).at(-1)?.id).toBe(second.id);
+			expect(readSpy).not.toHaveBeenCalled();
+		} finally {
+			readSpy.mockRestore();
+		}
+	});
+
+	it("reparses the ledger after an external append instead of extending a stale cache", async () => {
+		const { appendUsageLedgerRow, getUsageLedgerPaths, readUsageLedgerRows } = await import("../lib/usage/index.js");
+		await appendUsageLedgerRow({
+			source: "runtime-proxy",
+			operation: "responses",
+			outcome: "success",
+			model: "gpt-5.3-codex",
+		});
+		await readUsageLedgerRows();
+		const external = `${JSON.stringify({
+			version: 1,
+			id: "external-row",
+			createdAt: 2,
+			source: "runtime-proxy",
+			operation: "responses",
+			outcome: "success",
+			model: "gpt-5",
+			projectKey: null,
+			account: null,
+			requestId: null,
+			statusCode: 200,
+			errorCode: null,
+			durationMs: 1,
+			tokens: { inputTokens: 1, outputTokens: 1, cachedInputTokens: 0, reasoningTokens: 0, totalTokens: 2 },
+			costUsd: 0,
+		})}
+`;
+		await fs.appendFile(getUsageLedgerPaths().current, external, "utf8");
+		await appendUsageLedgerRow({
+			source: "runtime-proxy",
+			operation: "responses",
+			outcome: "success",
+			model: "gpt-5.3-codex",
+		});
+
+		expect((await readUsageLedgerRows()).map((row) => row.id)).toContain("external-row");
+	});
+
 	it("keeps cached archived rows usable when a scan exceeds the cache capacity", async () => {
 		const { getUsageLedgerPaths, readUsageLedgerRows } = await import("../lib/usage/index.js");
 		const { dir, current } = getUsageLedgerPaths();
