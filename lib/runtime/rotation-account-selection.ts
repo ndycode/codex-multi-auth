@@ -351,6 +351,7 @@ export function chooseAccount(params: {
 			policy,
 			skipReasons,
 			advanceActivePointer: false,
+			accountSnapshot,
 		});
 	}
 
