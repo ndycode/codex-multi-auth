@@ -199,6 +199,9 @@ const collectCallIds = (input: InputItem[]) => {
 	const localShellCallIds = new Set<string>();
 	const customToolCallIds = new Set<string>();
 	const outputCallIds = new Set<string>();
+	const functionOutputIds = new Set<string>();
+	const localShellOutputIds = new Set<string>();
+	const customToolOutputIds = new Set<string>();
 
 	for (const item of input) {
 		const callId = getCallId(item);
@@ -214,16 +217,42 @@ const collectCallIds = (input: InputItem[]) => {
 				customToolCallIds.add(callId);
 				break;
 			case "function_call_output":
+				outputCallIds.add(callId);
+				functionOutputIds.add(callId);
+				break;
 			case "local_shell_call_output":
+				outputCallIds.add(callId);
+				localShellOutputIds.add(callId);
+				break;
 			case "custom_tool_call_output":
 				outputCallIds.add(callId);
+				customToolOutputIds.add(callId);
 				break;
 			default:
 				break;
 		}
 	}
 
-	return { functionCallIds, localShellCallIds, customToolCallIds, outputCallIds };
+	const normalizedOutputCallIds = new Set<string>();
+	for (const callId of functionOutputIds) {
+		if (functionCallIds.has(callId) || localShellCallIds.has(callId)) {
+			normalizedOutputCallIds.add(callId);
+		}
+	}
+	for (const callId of localShellOutputIds) {
+		if (localShellCallIds.has(callId)) normalizedOutputCallIds.add(callId);
+	}
+	for (const callId of customToolOutputIds) {
+		if (customToolCallIds.has(callId)) normalizedOutputCallIds.add(callId);
+	}
+
+	return {
+		functionCallIds,
+		localShellCallIds,
+		customToolCallIds,
+		outputCallIds,
+		normalizedOutputCallIds,
+	};
 };
 
 export const normalizeOrphanedToolOutputs = (
@@ -323,8 +352,12 @@ export const injectMissingToolOutputs = (input: InputItem[]): InputItem[] => {
  * facts, so collecting them once avoids two full scans of long inputs.
  */
 export const normalizeAndInjectToolOutputs = (input: InputItem[]): InputItem[] => {
-	const { functionCallIds, localShellCallIds, customToolCallIds, outputCallIds } =
-		collectCallIds(input);
+	const {
+		functionCallIds,
+		localShellCallIds,
+		customToolCallIds,
+		normalizedOutputCallIds,
+	} = collectCallIds(input);
 	let result: InputItem[] | null = null;
 
 	for (let i = 0; i < input.length; i++) {
@@ -360,7 +393,7 @@ export const normalizeAndInjectToolOutputs = (input: InputItem[]): InputItem[] =
 			item.type === "custom_tool_call"
 		) {
 			const callId = getCallId(item);
-			if (callId && !outputCallIds.has(callId)) {
+			if (callId && !normalizedOutputCallIds.has(callId)) {
 				const outputType =
 					item.type === "function_call"
 						? "function_call_output"
