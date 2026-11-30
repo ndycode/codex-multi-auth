@@ -1007,18 +1007,3 @@ export async function runStatusCommand(
  printApiAccounts();
 	return 0;
 }
-
-export interface FeaturesCommandDeps {
-	implementedFeatures: ReadonlyArray<{ id: number; name: string }>;
-	logInfo?: (message: string) => void;
-}
-
-export function runFeaturesCommand(deps: FeaturesCommandDeps): number {
-	const logInfo = deps.logInfo ?? console.log;
-	logInfo(`Implemented features (${deps.implementedFeatures.length})`);
-	logInfo("");
-	for (const feature of deps.implementedFeatures) {
-		logInfo(`${feature.id}. ${feature.name}`);
-	}
-	return 0;
-}
