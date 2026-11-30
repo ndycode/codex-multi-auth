@@ -104,6 +104,43 @@ describe("usage ledger core", () => {
 		expect((await readUsageLedgerRows()).map((row) => row.id)).toEqual([first.id, second.id]);
 	});
 
+	it("keeps cached archived rows usable when a scan exceeds the cache capacity", async () => {
+		const { getUsageLedgerPaths, readUsageLedgerRows } = await import("../lib/usage/index.js");
+		const { dir, current } = getUsageLedgerPaths();
+		await fs.mkdir(dir, { recursive: true });
+		const line = `${JSON.stringify({
+			version: 1,
+			id: "row",
+			createdAt: 1,
+			source: "runtime-proxy",
+			operation: "responses",
+			outcome: "success",
+			model: "gpt-5",
+			projectKey: null,
+			account: null,
+			requestId: null,
+			statusCode: 200,
+			errorCode: null,
+			durationMs: 1,
+			tokens: { inputTokens: 1, outputTokens: 1, cachedInputTokens: 0, reasoningTokens: 0, totalTokens: 2 },
+			costUsd: 0,
+		})}
+`;
+		for (let index = 0; index < 33; index += 1) {
+			await fs.writeFile(join(dir, `usage-ledger.20240101T00000${String(index).padStart(2, "0")}Z.jsonl`), line);
+		}
+		await fs.writeFile(current, line);
+
+		await readUsageLedgerRows({ includeArchives: true });
+		const readSpy = vi.spyOn(fs, "readFile");
+		try {
+			await readUsageLedgerRows({ includeArchives: true });
+			expect(readSpy.mock.calls.length).toBeLessThan(10);
+		} finally {
+			readSpy.mockRestore();
+		}
+	});
+
 	it("detects atomic ledger replacement even when row sizes match", async () => {
 		const { getUsageLedgerPaths, readUsageLedgerRows } = await import("../lib/usage/index.js");
 		const makeRow = (id: string) => `${JSON.stringify({

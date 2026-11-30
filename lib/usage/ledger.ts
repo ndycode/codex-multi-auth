@@ -481,12 +481,12 @@ function cacheUsageLedgerRows(
 	entry: UsageLedgerFileCacheEntry,
 ): void {
 	if (usageLedgerFileCache.has(file)) usageLedgerFileCache.delete(file);
+	// A cyclic scan larger than the cache would evict the next file it is
+	// about to read, turning LRU into a complete miss on every pass. Keep the
+	// bounded working set instead: files that fit stay cached, and overflow
+	// files are simply read through.
+	if (usageLedgerFileCache.size >= USAGE_LEDGER_FILE_CACHE_MAX_ENTRIES) return;
 	usageLedgerFileCache.set(file, entry);
-	while (usageLedgerFileCache.size > USAGE_LEDGER_FILE_CACHE_MAX_ENTRIES) {
-		const oldest = usageLedgerFileCache.keys().next().value;
-		if (oldest === undefined) break;
-		usageLedgerFileCache.delete(oldest);
-	}
 }
 
 async function readUsageLedgerFileRows(file: string): Promise<UsageLedgerRow[]> {
@@ -664,4 +664,5 @@ export async function rotateUsageLedger(options: {
 export function resetUsageLedgerQueueForTests(): void {
 	appendQueue = Promise.resolve();
 	preparedUsageDirs.clear();
+	usageLedgerFileCache.clear();
 }
