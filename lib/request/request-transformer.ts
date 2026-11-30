@@ -1,4 +1,4 @@
-import { logDebug, logWarn } from "../logger.js";
+import { DEBUG_ENABLED, logDebug, logWarn } from "../logger.js";
 import { TOOL_REMAP_MESSAGE } from "../prompts/codex.js";
 import { CODEX_HOST_BRIDGE } from "../prompts/codex-host-bridge.js";
 import { getHostCodexPrompt } from "../prompts/host-codex-prompt.js";
@@ -1076,16 +1076,19 @@ export async function transformRequestBody(
 						}) ?? inputItems;
 			}
 
-		// Debug: collect original input message IDs before filtering (single pass).
+		// Debug logging is disabled on the hot path, so only pay for these
+		// diagnostic scans when they can actually emit.
 		const originalIds: Array<InputItem["id"]> = [];
-		for (const item of inputItems) {
-			if (item?.id) originalIds.push(item.id);
-		}
-		if (originalIds.length > 0) {
-			logDebug(
-				`Filtering ${originalIds.length} message IDs from input:`,
-				originalIds,
-			);
+		if (DEBUG_ENABLED) {
+			for (const item of inputItems) {
+				if (item?.id) originalIds.push(item.id);
+			}
+			if (originalIds.length > 0) {
+				logDebug(
+					`Filtering ${originalIds.length} message IDs from input:`,
+					originalIds,
+				);
+			}
 		}
 
 		inputItems = filterInput(inputItems, {
@@ -1096,7 +1099,7 @@ export async function transformRequestBody(
 		// IDs surviving the filter are always a subset of the originals, so the
 		// second scan only runs when an ID was present beforehand. In stateless
 		// mode filterInput removes every ID, so the warn branch stays defensive.
-		if (originalIds.length > 0) {
+		if (DEBUG_ENABLED && originalIds.length > 0) {
 			const remainingIds: Array<InputItem["id"]> = [];
 			for (const item of body.input) {
 				if (item?.id) remainingIds.push(item.id);
