@@ -23,6 +23,16 @@ it.each(['custom_tool_call','function_call'])('requires a preceding matching %s 
  expect(hasOrphanToolResult([{...call,call_id:'other'},result])).toBe(true);
  expect(hasOrphanToolResult([{...call,type:'other'},result])).toBe(true);
 });
+
+it('restores streamed output order when terminal output arrives unordered',()=>{
+ const history=new ResponseOutputHistory(10_000);
+ const first={id:'first',type:'message'};
+ const second={id:'second',type:'message'};
+ history.observe({type:'response.output_item.done',output_index:0,item:first});
+ history.observe({type:'response.output_item.done',output_index:1,item:second});
+ expect(history.finish([second,first])).toEqual([first,second]);
+});
+
 it('drops an item discarded by a native interrupt so the chain stays replayable',()=>{
  const history=new ResponseOutputHistory(10_000);
  const kept={id:'kept',type:'message',role:'assistant',content:[{type:'output_text',text:'done'}]};
