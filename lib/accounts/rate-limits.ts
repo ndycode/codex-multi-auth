@@ -71,7 +71,7 @@ export function parseWorkspaceQuotaKey(key: string): { workspaceId: string; quot
 export function selectedQuotaWorkspace(entity: Omit<RateLimitedEntity, "rateLimitResetTimes">): string | undefined {
 	const access = entity.access ?? entity.accessToken;
 	const selected = entity.workspaces?.length ? entity.workspaces[entity.currentWorkspaceIndex ?? 0]?.id : entity.accountId ?? extractAccountId(access);
-	return nativeWorkspaceIdentity({ ...entity, access }, selected);
+	return nativeWorkspaceIdentity({ access, codexCliMirror: entity.codexCliMirror }, selected);
 }
 
 /** The selected workspace's bounds plus legacy unscoped bounds for diagnostics. */
@@ -90,9 +90,20 @@ export function selectedQuotaLimits(entity: Partial<RateLimitedEntity>): RateLim
 	return result;
 }
 
-export function quotaResetTime(entity: RateLimitedEntity, key: string, workspaceId = selectedQuotaWorkspace(entity)): number {
-	return Math.max(entity.rateLimitResetTimes[key] ?? 0,
-		workspaceId ? entity.rateLimitResetTimes[workspaceQuotaKey(key, workspaceId)] ?? 0 : 0);
+export function quotaResetTime(entity: RateLimitedEntity, key: string, workspaceId?: string): number {
+	const resetTimes = entity.rateLimitResetTimes;
+	const unscopedReset = resetTimes[key] ?? 0;
+	let hasWorkspaceScopedResets = false;
+	for (const resetKey in resetTimes) {
+		if (resetKey.startsWith('["workspace",')) {
+			hasWorkspaceScopedResets = true;
+			break;
+		}
+	}
+	if (!hasWorkspaceScopedResets) return unscopedReset;
+	const resolvedWorkspaceId = workspaceId ?? selectedQuotaWorkspace(entity);
+	return Math.max(unscopedReset,
+		resolvedWorkspaceId ? resetTimes[workspaceQuotaKey(key, resolvedWorkspaceId)] ?? 0 : 0);
 }
 
 /**
@@ -115,6 +126,13 @@ export function boundRateLimitCache(
 }
 
 export function clearExpiredRateLimits(entity: RateLimitedEntity): void {
+	let hasKeys = false;
+	for (const key in entity.rateLimitResetTimes) {
+		void key;
+		hasKeys = true;
+		break;
+	}
+	if (!hasKeys) return;
 	const now = nowMs();
 	const keys = Object.keys(entity.rateLimitResetTimes);
 	for (const key of keys) {

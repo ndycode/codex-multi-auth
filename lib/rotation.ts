@@ -46,13 +46,50 @@ interface HealthEntry {
 
 type TrackerKey = number | string;
 
-function normalizeTrackerKey(
+function normalizeAccountTrackerKey(accountKey: TrackerKey): string {
+	return typeof accountKey === "number" ? `${accountKey}` : accountKey;
+}
+
+function normalizeQuotaTrackerKey(quotaKey?: string): string | null {
+	return quotaKey ?? null;
+}
+
+function getNestedTrackerEntry<T>(
+	entries: Map<string, Map<string | null, T>>,
 	accountKey: TrackerKey,
 	quotaKey?: string,
-): string {
-	const normalizedKey =
-		typeof accountKey === "number" ? `${accountKey}` : accountKey;
-	return JSON.stringify([normalizedKey, quotaKey ?? null]);
+): T | undefined {
+	return entries
+		.get(normalizeAccountTrackerKey(accountKey))
+		?.get(normalizeQuotaTrackerKey(quotaKey));
+}
+
+function setNestedTrackerEntry<T>(
+	entries: Map<string, Map<string | null, T>>,
+	accountKey: TrackerKey,
+	quotaKey: string | undefined,
+	value: T,
+): void {
+	const normalizedAccountKey = normalizeAccountTrackerKey(accountKey);
+	const normalizedQuotaKey = normalizeQuotaTrackerKey(quotaKey);
+	let scoped = entries.get(normalizedAccountKey);
+	if (!scoped) {
+		scoped = new Map();
+		entries.set(normalizedAccountKey, scoped);
+	}
+	scoped.set(normalizedQuotaKey, value);
+}
+
+function deleteNestedTrackerEntry<T>(
+	entries: Map<string, Map<string | null, T>>,
+	accountKey: TrackerKey,
+	quotaKey?: string,
+): void {
+	const normalizedAccountKey = normalizeAccountTrackerKey(accountKey);
+	const scoped = entries.get(normalizedAccountKey);
+	if (!scoped) return;
+	scoped.delete(normalizeQuotaTrackerKey(quotaKey));
+	if (scoped.size === 0) entries.delete(normalizedAccountKey);
 }
 
 /**
@@ -60,15 +97,19 @@ function normalizeTrackerKey(
  * Accounts with higher health scores are preferred for selection.
  */
 export class HealthScoreTracker {
-	private entries: Map<string, HealthEntry> = new Map();
+	private entries: Map<string, Map<string | null, HealthEntry>> = new Map();
 	private config: HealthScoreConfig;
 
 	constructor(config: Partial<HealthScoreConfig> = {}) {
 		this.config = { ...DEFAULT_HEALTH_SCORE_CONFIG, ...config };
 	}
 
-	private getKey(accountKey: TrackerKey, quotaKey?: string): string {
-		return normalizeTrackerKey(accountKey, quotaKey);
+	private getEntry(accountKey: TrackerKey, quotaKey?: string): HealthEntry | undefined {
+		return getNestedTrackerEntry(this.entries, accountKey, quotaKey);
+	}
+
+	private setEntry(accountKey: TrackerKey, quotaKey: string | undefined, entry: HealthEntry): void {
+		setNestedTrackerEntry(this.entries, accountKey, quotaKey, entry);
 	}
 
 	private applyPassiveRecovery(entry: HealthEntry): number {
@@ -79,21 +120,17 @@ export class HealthScoreTracker {
 	}
 
 	getScore(accountKey: TrackerKey, quotaKey?: string): number {
-		const key = this.getKey(accountKey, quotaKey);
-		const entry = this.entries.get(key);
+		const entry = this.getEntry(accountKey, quotaKey);
 		if (!entry) return this.config.maxScore;
 		return this.applyPassiveRecovery(entry);
 	}
 
 	getConsecutiveFailures(accountKey: TrackerKey, quotaKey?: string): number {
-		const key = this.getKey(accountKey, quotaKey);
-		const entry = this.entries.get(key);
-		return entry?.consecutiveFailures ?? 0;
+		return this.getEntry(accountKey, quotaKey)?.consecutiveFailures ?? 0;
 	}
 
 	recordSuccess(accountKey: TrackerKey, quotaKey?: string): void {
-		const key = this.getKey(accountKey, quotaKey);
-		const entry = this.entries.get(key);
+		const entry = this.getEntry(accountKey, quotaKey);
 		const baseScore = entry
 			? this.applyPassiveRecovery(entry)
 			: this.config.maxScore;
@@ -101,7 +138,7 @@ export class HealthScoreTracker {
 			baseScore + this.config.successDelta,
 			this.config.maxScore,
 		);
-		this.entries.set(key, {
+		this.setEntry(accountKey, quotaKey, {
 			score: newScore,
 			lastUpdated: Date.now(),
 			consecutiveFailures: 0,
@@ -109,8 +146,7 @@ export class HealthScoreTracker {
 	}
 
 	recordRateLimit(accountKey: TrackerKey, quotaKey?: string): void {
-		const key = this.getKey(accountKey, quotaKey);
-		const entry = this.entries.get(key);
+		const entry = this.getEntry(accountKey, quotaKey);
 		const baseScore = entry
 			? this.applyPassiveRecovery(entry)
 			: this.config.maxScore;
@@ -118,7 +154,7 @@ export class HealthScoreTracker {
 			baseScore + this.config.rateLimitDelta,
 			this.config.minScore,
 		);
-		this.entries.set(key, {
+		this.setEntry(accountKey, quotaKey, {
 			score: newScore,
 			lastUpdated: Date.now(),
 			consecutiveFailures: (entry?.consecutiveFailures ?? 0) + 1,
@@ -126,8 +162,7 @@ export class HealthScoreTracker {
 	}
 
 	recordFailure(accountKey: TrackerKey, quotaKey?: string): void {
-		const key = this.getKey(accountKey, quotaKey);
-		const entry = this.entries.get(key);
+		const entry = this.getEntry(accountKey, quotaKey);
 		const baseScore = entry
 			? this.applyPassiveRecovery(entry)
 			: this.config.maxScore;
@@ -135,7 +170,7 @@ export class HealthScoreTracker {
 			baseScore + this.config.failureDelta,
 			this.config.minScore,
 		);
-		this.entries.set(key, {
+		this.setEntry(accountKey, quotaKey, {
 			score: newScore,
 			lastUpdated: Date.now(),
 			consecutiveFailures: (entry?.consecutiveFailures ?? 0) + 1,
@@ -143,8 +178,7 @@ export class HealthScoreTracker {
 	}
 
 	reset(accountKey: TrackerKey, quotaKey?: string): void {
-		const key = this.getKey(accountKey, quotaKey);
-		this.entries.delete(key);
+		deleteNestedTrackerEntry(this.entries, accountKey, quotaKey);
 	}
 
 	clear(): void {
@@ -153,13 +187,8 @@ export class HealthScoreTracker {
 
 	clearNumericKeysAtOrAbove(startIndex: number): void {
 		for (const key of this.entries.keys()) {
-			try {
-				const [accountKey] = JSON.parse(key) as [string, string | null];
-				if (/^\d+$/.test(accountKey) && Number(accountKey) >= startIndex) {
-					this.entries.delete(key);
-				}
-			} catch {
-				// Ignore malformed tracker keys.
+			if (/^\d+$/.test(key) && Number(key) >= startIndex) {
+				this.entries.delete(key);
 			}
 		}
 	}
@@ -170,15 +199,7 @@ export class HealthScoreTracker {
 	 * not inherit stale health penalties (accounts-02).
 	 */
 	clearAccountKey(accountKey: TrackerKey): void {
-		const normalized = typeof accountKey === "number" ? `${accountKey}` : accountKey;
-		for (const key of this.entries.keys()) {
-			try {
-				const [entryKey] = JSON.parse(key) as [string, string | null];
-				if (entryKey === normalized) this.entries.delete(key);
-			} catch {
-				// Ignore malformed tracker keys.
-			}
-		}
+		this.entries.delete(normalizeAccountTrackerKey(accountKey));
 	}
 }
 
@@ -218,15 +239,19 @@ interface TokenBucketEntry {
  * Prevents sending requests to accounts that are likely to be rate-limited.
  */
 export class TokenBucketTracker {
-	private buckets: Map<string, TokenBucketEntry> = new Map();
+	private buckets: Map<string, Map<string | null, TokenBucketEntry>> = new Map();
 	private config: TokenBucketConfig;
 
 	constructor(config: Partial<TokenBucketConfig> = {}) {
 		this.config = { ...DEFAULT_TOKEN_BUCKET_CONFIG, ...config };
 	}
 
-	private getKey(accountKey: TrackerKey, quotaKey?: string): string {
-		return normalizeTrackerKey(accountKey, quotaKey);
+	private getEntry(accountKey: TrackerKey, quotaKey?: string): TokenBucketEntry | undefined {
+		return getNestedTrackerEntry(this.buckets, accountKey, quotaKey);
+	}
+
+	private setEntry(accountKey: TrackerKey, quotaKey: string | undefined, entry: TokenBucketEntry): void {
+		setNestedTrackerEntry(this.buckets, accountKey, quotaKey, entry);
 	}
 
 	private refillTokens(entry: TokenBucketEntry): number {
@@ -237,8 +262,7 @@ export class TokenBucketTracker {
 	}
 
 	getTokens(accountKey: TrackerKey, quotaKey?: string): number {
-		const key = this.getKey(accountKey, quotaKey);
-		const entry = this.buckets.get(key);
+		const entry = this.getEntry(accountKey, quotaKey);
 		if (!entry) return this.config.maxTokens;
 		return this.refillTokens(entry);
 	}
@@ -255,8 +279,7 @@ export class TokenBucketTracker {
 	 * Attempt to consume a token. Returns true if successful, false if bucket is empty.
 	 */
 	tryConsume(accountKey: TrackerKey, quotaKey?: string): boolean {
-		const key = this.getKey(accountKey, quotaKey);
-		const entry = this.buckets.get(key);
+		const entry = this.getEntry(accountKey, quotaKey);
 		const currentTokens = entry
 			? this.refillTokens(entry)
 			: this.config.maxTokens;
@@ -272,7 +295,7 @@ export class TokenBucketTracker {
 		);
 		consumptions.push(now);
 
-		this.buckets.set(key, {
+		this.setEntry(accountKey, quotaKey, {
 			tokens: currentTokens - 1,
 			lastRefill: now,
 			consumptions,
@@ -286,8 +309,7 @@ export class TokenBucketTracker {
 	 * @returns true if refund was successful, false if no valid consumption found
 	 */
 	refundToken(accountKey: TrackerKey, quotaKey?: string): boolean {
-		const key = this.getKey(accountKey, quotaKey);
-		const entry = this.buckets.get(key);
+		const entry = this.getEntry(accountKey, quotaKey);
 		if (!entry || entry.consumptions.length === 0) return false;
 
 		const now = Date.now();
@@ -300,7 +322,7 @@ export class TokenBucketTracker {
 
 		entry.consumptions.splice(validIndex, 1);
 		const currentTokens = this.refillTokens(entry);
-		this.buckets.set(key, {
+		this.setEntry(accountKey, quotaKey, {
 			tokens: Math.min(currentTokens + 1, this.config.maxTokens),
 			lastRefill: now,
 			consumptions: entry.consumptions,
@@ -317,12 +339,11 @@ export class TokenBucketTracker {
 		quotaKey?: string,
 		drainAmount: number = 10,
 	): void {
-		const key = this.getKey(accountKey, quotaKey);
-		const entry = this.buckets.get(key);
+		const entry = this.getEntry(accountKey, quotaKey);
 		const currentTokens = entry
 			? this.refillTokens(entry)
 			: this.config.maxTokens;
-		this.buckets.set(key, {
+		this.setEntry(accountKey, quotaKey, {
 			tokens: Math.max(0, currentTokens - drainAmount),
 			lastRefill: Date.now(),
 			consumptions: entry?.consumptions ?? [],
@@ -330,8 +351,7 @@ export class TokenBucketTracker {
 	}
 
 	reset(accountKey: TrackerKey, quotaKey?: string): void {
-		const key = this.getKey(accountKey, quotaKey);
-		this.buckets.delete(key);
+		deleteNestedTrackerEntry(this.buckets, accountKey, quotaKey);
 	}
 
 	clear(): void {
@@ -340,13 +360,8 @@ export class TokenBucketTracker {
 
 	clearNumericKeysAtOrAbove(startIndex: number): void {
 		for (const key of this.buckets.keys()) {
-			try {
-				const [accountKey] = JSON.parse(key) as [string, string | null];
-				if (/^\d+$/.test(accountKey) && Number(accountKey) >= startIndex) {
-					this.buckets.delete(key);
-				}
-			} catch {
-				// Ignore malformed tracker keys.
+			if (/^\d+$/.test(key) && Number(key) >= startIndex) {
+				this.buckets.delete(key);
 			}
 		}
 	}
@@ -357,15 +372,7 @@ export class TokenBucketTracker {
 	 * (accounts-02).
 	 */
 	clearAccountKey(accountKey: TrackerKey): void {
-		const normalized = typeof accountKey === "number" ? `${accountKey}` : accountKey;
-		for (const key of this.buckets.keys()) {
-			try {
-				const [entryKey] = JSON.parse(key) as [string, string | null];
-				if (entryKey === normalized) this.buckets.delete(key);
-			} catch {
-				// Ignore malformed tracker keys.
-			}
-		}
+		this.buckets.delete(normalizeAccountTrackerKey(accountKey));
 	}
 }
 
@@ -490,24 +497,10 @@ export function selectHybridAccount(
 
 	const cfg = { ...DEFAULT_HYBRID_SELECTION_CONFIG, ...resolvedConfig };
 	const blockedAccountIndexes = resolvedOptions.blockedAccountIndexes;
-	const available = resolvedAccounts.filter(
-		(a) => a.isAvailable && !blockedAccountIndexes?.has(a.index),
-	);
-
-	// Contract: if NO account is currently available (all cooling down, rate-limited,
-	// circuit-open, or otherwise blocked) the selector returns null rather than
-	// handing back a known-unavailable candidate via an LRU fallback. Returning an
-	// unavailable account caused avoidable churn when the fetch loop trusted the
-	// result without re-validating (AUDIT-H2 / D-01). The caller is now responsible
-	// for surfacing the "no available accounts" condition (pool-wide cooldown,
-	// fast-fail, etc.) instead of retrying through a blocked candidate.
-	if (available.length === 0) {
-		return null;
-	}
-	// istanbul ignore next -- defensive: available[0] always exists when length === 1
-	if (available.length === 1) return available[0] ?? null;
 
 	const now = Date.now();
+	let availableCount = 0;
+	let firstAvailable: AccountWithMetrics | null = null;
 	let bestAccount: AccountWithMetrics | null = null;
 	let bestScore = -Infinity;
 
@@ -516,16 +509,24 @@ export function selectHybridAccount(
 	const pidBonus = resolvedOptions.pidOffsetEnabled
 		? (process.pid % 100) * 0.01
 		: 0;
+	const scoreBoostByAccount = resolvedOptions.scoreBoostByAccount;
+	const pidOffsetEnabled = resolvedOptions.pidOffsetEnabled === true;
 
-	for (const account of available) {
+	for (const account of resolvedAccounts) {
+		if (!account.isAvailable || blockedAccountIndexes?.has(account.index)) {
+			continue;
+		}
+		availableCount += 1;
+		firstAvailable ??= account;
+
 		const trackerKey = account.trackerKey ?? account.index;
 		const health = resolvedHealthTracker.getScore(trackerKey, resolvedQuotaKey);
 		const tokens = resolvedTokenTracker.getTokens(trackerKey, resolvedQuotaKey);
 		const hoursSinceUsed = (now - account.lastUsed) / (1000 * 60 * 60);
 
 		const capabilityBoost =
-			typeof resolvedOptions.scoreBoostByAccount?.[account.index] === "number"
-				? (resolvedOptions.scoreBoostByAccount[account.index] ?? 0)
+			typeof scoreBoostByAccount?.[account.index] === "number"
+				? (scoreBoostByAccount[account.index] ?? 0)
 				: 0;
 		const safeCapabilityBoost = Number.isFinite(capabilityBoost)
 			? capabilityBoost
@@ -538,7 +539,7 @@ export function selectHybridAccount(
 			safeCapabilityBoost;
 
 		// PID-based offset distributes selection across parallel agents
-		if (resolvedOptions.pidOffsetEnabled) {
+		if (pidOffsetEnabled) {
 			score +=
 				((account.index * 0.131 + pidBonus) % 1) * cfg.freshnessWeight * 0.1;
 		}
@@ -549,7 +550,19 @@ export function selectHybridAccount(
 		}
 	}
 
-	if (bestAccount && available.length > 1) {
+	// Contract: if NO account is currently available (all cooling down, rate-limited,
+	// circuit-open, or otherwise blocked) the selector returns null rather than
+	// handing back a known-unavailable candidate via an LRU fallback. Returning an
+	// unavailable account caused avoidable churn when the fetch loop trusted the
+	// result without re-validating (AUDIT-H2 / D-01). The caller is now responsible
+	// for surfacing the "no available accounts" condition (pool-wide cooldown,
+	// fast-fail, etc.) instead of retrying through a blocked candidate.
+	if (availableCount === 0) {
+		return null;
+	}
+	if (availableCount === 1) return firstAvailable;
+
+	if (bestAccount) {
 		const trackerKey = bestAccount.trackerKey ?? bestAccount.index;
 		const health = resolvedHealthTracker.getScore(trackerKey, resolvedQuotaKey);
 		const tokens = resolvedTokenTracker.getTokens(trackerKey, resolvedQuotaKey);
@@ -558,7 +571,7 @@ export function selectHybridAccount(
 			health: Math.round(health),
 			tokens: Math.round(tokens),
 			score: Math.round(bestScore),
-			candidateCount: available.length,
+			candidateCount: availableCount,
 		});
 	}
 

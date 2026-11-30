@@ -101,7 +101,6 @@ import {
 	workspaceQuotaKey,
 	clampNonNegativeInt,
 	getQuotaKey,
-	clearExpiredRateLimits,
 	clearAllRateLimits,
 	isRateLimitedForFamily,
 	formatWaitTime,
@@ -857,7 +856,6 @@ export class AccountManager {
 		if (!account) return false;
 		if (account.enabled === false) return false;
 		if (!this.hasEnabledWorkspaces(account)) return false;
-		clearExpiredRateLimits(account);
 		return (
 			!isRateLimitedForFamily(account, family, model) &&
 			!this.isAccountAuthInvalidated(account) &&
@@ -890,7 +888,6 @@ export class AccountManager {
 		if (account.enabled === false) return "disabled";
 		if (!this.hasEnabledWorkspaces(account)) return "workspace-disabled";
 		if (this.isAccountAuthInvalidated(account)) return AUTH_INVALIDATION_MARKER;
-		clearExpiredRateLimits(account);
 		if (isRateLimitedForFamily(account, family, model)) return "rate-limited";
 		if (this.isAccountCoolingDown(account)) {
 			return account.cooldownReason
@@ -1039,7 +1036,6 @@ export class AccountManager {
 			if (account.enabled === false) continue;
 			if (!this.hasEnabledWorkspaces(account)) continue;
 
-			clearExpiredRateLimits(account);
 			if (
 				isRateLimitedForFamily(account, family, model) ||
 				this.isAccountAuthInvalidated(account) ||
@@ -1074,7 +1070,6 @@ export class AccountManager {
 			if (account.enabled === false) continue;
 			if (!this.hasEnabledWorkspaces(account)) continue;
 
-			clearExpiredRateLimits(account);
 			if (
 				isRateLimitedForFamily(account, family, model) ||
 				this.isAccountAuthInvalidated(account) ||
@@ -1132,7 +1127,6 @@ export class AccountManager {
 			if (account.enabled === false) return false;
 			if (blockedIndexes?.has(account.index)) return false;
 			if (!this.hasEnabledWorkspaces(account)) return false;
-			clearExpiredRateLimits(account);
 			return (
 				!isRateLimitedForFamily(account, family, model) &&
 				!this.isAccountAuthInvalidated(account) &&
@@ -1184,25 +1178,23 @@ export class AccountManager {
 		const healthTracker = getHealthTracker();
 		const tokenTracker = getTokenTracker();
 
-		const accountsWithMetrics: AccountWithMetrics[] = this.accounts
-			.map((account): AccountWithMetrics | null => {
-				if (!account) return null;
-				if (account.enabled === false) return null;
-				if (!this.hasEnabledWorkspaces(account)) return null;
-				clearExpiredRateLimits(account);
-				const isAvailable =
-					!isRateLimitedForFamily(account, family, model) &&
-					!this.isAccountAuthInvalidated(account) &&
-					!this.isAccountCoolingDown(account) &&
-					this.isCircuitAvailable(account);
-				return {
-					index: account.index,
-					trackerKey: getRuntimeTrackerKey(account),
-					isAvailable,
-					lastUsed: account.lastUsed,
-				};
-			})
-			.filter((a): a is AccountWithMetrics => a !== null);
+		const accountsWithMetrics: AccountWithMetrics[] = [];
+		for (const account of this.accounts) {
+			if (!account) continue;
+			if (account.enabled === false) continue;
+			if (!this.hasEnabledWorkspaces(account)) continue;
+			const isAvailable =
+				!isRateLimitedForFamily(account, family, model) &&
+				!this.isAccountAuthInvalidated(account) &&
+				!this.isAccountCoolingDown(account) &&
+				this.isCircuitAvailable(account);
+			accountsWithMetrics.push({
+				index: account.index,
+				trackerKey: getRuntimeTrackerKey(account),
+				isAvailable,
+				lastUsed: account.lastUsed,
+			});
+		}
 
 		const selected = selectHybridAccount(
 			accountsWithMetrics,
@@ -2128,7 +2120,6 @@ export class AccountManager {
 				!excludedIndexes?.has(account.index),
 		);
 		const available = enabledAccounts.filter((account) => {
-			clearExpiredRateLimits(account);
 			return (
 				!isRateLimitedForFamily(account, family, model) &&
 				!this.isAccountCoolingDown(account) &&
