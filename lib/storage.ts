@@ -2897,6 +2897,44 @@ export async function withFlaggedStorageTransaction<T>(
  * @param storage - Account storage data to save
  * @throws StorageError with platform-aware hints on failure
  */
+function setCloneProperty(
+	clone: Record<string, unknown>,
+	key: string,
+	value: unknown,
+): void {
+	if (key === "__proto__") {
+		Object.defineProperty(clone, key, {
+			value,
+			writable: true,
+			enumerable: true,
+			configurable: true,
+		});
+		return;
+	}
+	clone[key] = value;
+}
+
+function cloneJsonCompatibleValue<T>(value: T): T {
+	if (value === null || typeof value !== "object") return value;
+	if (Array.isArray(value)) {
+		const clone = new Array(value.length) as unknown[];
+		for (let index = 0; index < value.length; index += 1) {
+			clone[index] = cloneJsonCompatibleValue(value[index]);
+		}
+		return clone as T;
+	}
+	const source = value as Record<string, unknown>;
+	const prototype = Object.getPrototypeOf(source) as object | null;
+	if (prototype !== Object.prototype && prototype !== null) {
+		return structuredClone(value);
+	}
+	const clone = Object.create(prototype) as Record<string, unknown>;
+	for (const key of Object.keys(source)) {
+		setCloneProperty(clone, key, cloneJsonCompatibleValue(source[key]));
+	}
+	return clone as T;
+}
+
 /**
  * Clone a loaded working snapshot without losing its optimistic-concurrency baseline.
  *
@@ -2913,9 +2951,9 @@ export async function withFlaggedStorageTransaction<T>(
  * to keep the merge armed.
  */
 export function cloneTrackedAccountStorage(storage: AccountStorageV3): AccountStorageV3 {
- const clone = structuredClone(storage);
+ const clone = cloneJsonCompatibleValue(storage);
  const baseline = loadedAccountSnapshots.get(storage);
- if (baseline) loadedAccountSnapshots.set(clone, structuredClone(baseline));
+ if (baseline) loadedAccountSnapshots.set(clone, cloneJsonCompatibleValue(baseline));
  return clone;
 }
 

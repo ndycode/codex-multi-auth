@@ -276,7 +276,7 @@ lib/
 - Runtime rotation should fail open to normal official Codex forwarding when startup helpers are unavailable.
 - Proxy upstream policy is fail-closed: `https` always; `http` only on numeric loopback (`127.0.0.0/8`/`[::1]`) with explicit port; no credentials/query/fragment; redirects are hard errors.
 - Account health is 0-100 and should be updated through the account manager APIs.
-- Account saves are baseline merges: `saveAccounts` reads the fresh primary, merges `baseline→current→proposed` via `snapshot-merge`, and mutates `proposed` in place. `cloneTrackedAccountStorage` (structuredClone + baseline re-register) is the ONLY supported pool copy.
+- Account saves are baseline merges: `saveAccounts` reads the fresh primary, merges `baseline→current→proposed` via `snapshot-merge`, and mutates `proposed` in place. `cloneTrackedAccountStorage` (deep clone + baseline re-register) is the ONLY supported pool copy.
 - Backup rotation is throttled (≥30s/path default, `CODEX_AUTH_STORAGE_BACKUP_MIN_INTERVAL_MS`, `0` = every save); the `.bak` chain is depth 3, staged via `*.rotate.<nonce>.tmp`.
 - Governance JSON stores (config/settings, account policies, budget guards, routing profiles, client tokens, quota cache) write through `json-store-lock` (per-path queue → wx lockfile → mtime CAS → temp+rename) and merge **upsert-only** on `updatedAt >=`; deletes are not supported.
 - Settings hub remains split under `codex-manager/settings-hub/`; keep the top-level stub as a compatibility re-export.
