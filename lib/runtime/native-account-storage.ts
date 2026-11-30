@@ -15,6 +15,14 @@ async function pendingAuthSignature(storagePath: string): Promise<string> {
 	}
 }
 
+async function loadPrimaryWithPendingAuth(storagePath: string): Promise<{ storage: AccountStorageV3 | null; overlaid: AccountStorageV3 | null }> {
+	const storage = (await loadAccountsFromPath(storagePath, { normalizeAccountStorage, isRecord })).normalized;
+	return {
+		storage,
+		overlaid: storage ? await applyPendingAuth(storagePath, cloneTrackedAccountStorage(storage)) : null,
+	};
+}
+
 export interface NativeAccountSnapshot {
     storage: AccountStorageV3 | null;
     verified: boolean;
@@ -51,7 +59,7 @@ export function createNativeAccountStorageReader(read?: () => Promise<AccountSto
                         // account-file lock; never hand back pre-sync credentials then.
                         const currentOverlaid = (await pendingAuthSignature(path)) === pendingBeforeSync
                             ? overlaid
-                            : await applyPendingAuth(path, cloneTrackedAccountStorage(cached));
+                            : (await loadPrimaryWithPendingAuth(path)).overlaid;
                         lastSuccess = Date.now();
                         return { storage: currentOverlaid, verified: true };
                         }
@@ -67,7 +75,10 @@ export function createNativeAccountStorageReader(read?: () => Promise<AccountSto
                     overlaid = storage ? await applyPendingAuth(path, cloneTrackedAccountStorage(storage)) : null;
                     nextSignature = undefined;
                 } else if (!read && storage && pendingBeforeSync !== undefined && (await pendingAuthSignature(path)) !== pendingBeforeSync) {
-                    overlaid = await applyPendingAuth(path, cloneTrackedAccountStorage(storage));
+                    const reloaded = await loadPrimaryWithPendingAuth(path);
+                    storage = reloaded.storage;
+                    overlaid = reloaded.overlaid;
+                    nextSignature = undefined;
                 }
                 // The parsed primary is never exposed after this point: callers receive
                 // the overlaid clone, so it can be retained directly as the cache base.

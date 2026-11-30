@@ -3,7 +3,7 @@ import { mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createNativeAccountStorageReader } from "../lib/runtime/native-account-storage.js";
-import { recordPendingAuth } from "../lib/storage/pending-auth.js";
+import { getPendingAuthPath, recordPendingAuth } from "../lib/storage/pending-auth.js";
 import { setStoragePathDirect } from "../lib/storage.js";
 import * as parser from "../lib/storage/storage-parser.js";
 const syncNativeLoginMock = vi.hoisted(() => vi.fn());
@@ -78,6 +78,32 @@ it("re-reads the pending-auth journal when rotation lands during a cold-load log
             expiresAt: Date.now() + 3_600_000,
             at: Date.now(),
         });
+        return false;
+    });
+
+    const result = await createNativeAccountStorageReader(undefined, path)();
+    expect(result.verified).toBe(true);
+    expect(result.storage?.accounts[0]?.refreshToken).toBe("new-refresh");
+    expect(result.storage?.accounts[0]?.accessToken).toBe("new-access");
+});
+it("reloads the primary when a concurrent save prunes the journal during login sync", async () => {
+    const root = await mkdtemp(join(tmpdir(), "native-pruned-journal-"));
+    roots.push(root);
+    const path = join(root, "accounts.json");
+    setStoragePathDirect(path);
+    const oldRow = { accountId: "example", email: "example@example.test", accessToken: "old-access", refreshToken: "old-refresh", addedAt: 1, lastUsed: 1 };
+    const newRow = { ...oldRow, accessToken: "new-access", refreshToken: "new-refresh" };
+    await writeFile(path, JSON.stringify({ version: 3, activeIndex: 0, accounts: [oldRow] }));
+    await recordPendingAuth(path, {
+        priorRefreshToken: "old-refresh",
+        refreshToken: "new-refresh",
+        accessToken: "new-access",
+        expiresAt: Date.now() + 3_600_000,
+        at: Date.now(),
+    });
+    syncNativeLoginMock.mockImplementationOnce(async () => {
+        await writeFile(path, JSON.stringify({ version: 3, activeIndex: 0, accounts: [newRow] }));
+        await rm(getPendingAuthPath(path), { force: true });
         return false;
     });
 
