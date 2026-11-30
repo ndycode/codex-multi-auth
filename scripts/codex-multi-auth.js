@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import { AUTH_SUBCOMMANDS } from "./codex-routing.js";
 
 const versionFlags = new Set(["--version", "-v"]);
+const helpFlags = new Set(["--help", "-h"]);
 
 function resolveCliVersion() {
 	const require = createRequire(import.meta.url);
@@ -43,8 +44,32 @@ if (version.length > 0) {
 }
 
 const firstArg = args[0] ?? "";
+const isUsageRequest =
+	args.length === 0 ||
+	helpFlags.has(firstArg) ||
+	(firstArg === "auth" && helpFlags.has(args[1] ?? ""));
+let usagePrinted = false;
 
-if (args.length === 1 && versionFlags.has(firstArg)) {
+if (isUsageRequest) {
+	// Help output is static, but the full dispatcher eagerly imports every command
+	// module. Load just the help module when it is available; partial test/install
+	// trees fall through to the dispatcher-compatible path below.
+	const helpModuleSpecifier = "../dist/lib/codex-manager/help.js";
+	try {
+		const { printUsage } = await import(helpModuleSpecifier);
+		if (typeof printUsage === "function") {
+			printUsage();
+			process.exitCode = 0;
+			usagePrinted = true;
+		}
+	} catch {
+		// Fall through to the full dispatcher in partial install/test trees.
+	}
+}
+
+if (usagePrinted) {
+	// Already handled above without loading the command graph.
+} else if (args.length === 1 && versionFlags.has(firstArg)) {
 	if (version.length > 0) {
 		process.stdout.write(`${version}\n`);
 		process.exitCode = 0;
