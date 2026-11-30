@@ -34,6 +34,17 @@ it('restores streamed output order when terminal output arrives unordered',()=>{
 });
 
 
+
+it('keeps first-insertion precedence for duplicate streamed ids',()=>{
+ const history=new ResponseOutputHistory(10_000);
+ const indexFive={id:'duplicate',type:'message',content:'index-five'};
+ const indexOne={id:'duplicate',type:'message',content:'index-one'};
+ history.observe({type:'response.output_item.done',output_index:5,item:indexFive});
+ history.observe({type:'response.output_item.done',output_index:1,item:indexOne});
+ const replacement={id:'duplicate',type:'message',content:'terminal'};
+ expect(history.finish([replacement])).toEqual([indexOne,replacement]);
+});
+
 it('deduplicates repeated terminal ids that were absent from the stream',()=>{
  const history=new ResponseOutputHistory(10_000);
  const partial={id:'terminal',type:'message',content:[]};
