@@ -4723,6 +4723,29 @@ describe("AccountManager", () => {
 			expect(secondCall?.index).not.toBe(selected?.index);
 		});
 
+		it("compacts reused hybrid metrics when later selections have fewer candidates", () => {
+			const now = Date.now();
+			const stored = {
+				version: 3 as const,
+				activeIndex: 0,
+				activeIndexByFamily: { codex: 0 },
+				accounts: [
+					{ refreshToken: "token-1", email: "one@example.com", addedAt: now, lastUsed: now },
+					{ refreshToken: "token-2", email: "two@example.com", addedAt: now, lastUsed: now - 5_000 },
+					{ refreshToken: "token-3", email: "three@example.com", addedAt: now, lastUsed: now - 10_000 },
+				],
+			};
+			const manager = new AccountManager(undefined, stored as never);
+
+			expect(manager.getCurrentOrNextForFamilyHybrid("codex")).not.toBeNull();
+			manager.setAccountEnabled(0, false);
+			manager.setAccountEnabled(1, false);
+
+			const selected = manager.getCurrentOrNextForFamilyHybrid("codex");
+			expect(selected?.index).toBe(2);
+			expect(selected?.refreshToken).toBe("token-3");
+		});
+
 		it("skips accounts whose circuit breaker is open", () => {
 			const now = Date.now();
 			const stored = {
