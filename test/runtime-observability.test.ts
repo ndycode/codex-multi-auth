@@ -148,6 +148,27 @@ describe("runtime observability snapshot versioning", () => {
 		expect(written).toEqual([10, 20]);
 	});
 
+	it("drains an in-flight snapshot write before resetting scheduler state", async () => {
+		process.env.VITEST = "";
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => { release = resolve; });
+		writeFileMock.mockImplementationOnce(async () => { await gate; });
+		renameMock.mockResolvedValue(undefined);
+		const mod = await import("../lib/runtime/runtime-observability.js");
+		mod.mutateRuntimeObservabilitySnapshot((snapshot) => { snapshot.responsesRequests = 1; });
+		await vi.waitFor(() => expect(writeFileMock).toHaveBeenCalledTimes(1));
+		const reset = mod.resetRuntimeObservabilityWriteSchedulerForTests();
+		let settled = false;
+		void reset.then(() => { settled = true; });
+		await Promise.resolve();
+		expect(settled).toBe(false);
+		release();
+		await reset;
+		mod.mutateRuntimeObservabilitySnapshot((snapshot) => { snapshot.responsesRequests = 2; });
+		await vi.waitFor(() => expect(writeFileMock).toHaveBeenCalledTimes(2));
+		await mod.resetRuntimeObservabilityWriteSchedulerForTests();
+	});
+
 	it("does not chmod the dir on win32 and still persists the snapshot", async () => {
 		// The 0o700 re-assert is POSIX-only (win32 perms are ACL-based, mode is a
 		// no-op). Persistence must still succeed without calling chmod.

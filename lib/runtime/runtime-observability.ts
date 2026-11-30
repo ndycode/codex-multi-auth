@@ -75,8 +75,8 @@ const RETRYABLE_SNAPSHOT_ERRORS = new Set(["EBUSY", "EPERM"]);
 
 let snapshotState: RuntimeObservabilitySnapshot | null = null;
 let pendingWrite: Promise<void> | null = null;
-/** Latest snapshot waiting behind the in-flight write; newer mutations replace it. */
-let queuedSnapshot: RuntimeObservabilitySnapshot | null = null;
+let snapshotMutationVersion = 0;
+let snapshotWriteInFlight = false;
 const inferenceActivity = createInferenceActivityWriter(undefined, 1000, () =>
 	createLogger("runtime-observability").warn("Inference activity could not be saved"));
 
@@ -319,6 +319,36 @@ async function writeSnapshot(snapshot: RuntimeObservabilitySnapshot): Promise<vo
 	}
 }
 
+function scheduleSnapshotWrite(snapshot: RuntimeObservabilitySnapshot): void {
+	if (snapshotWriteInFlight) return;
+	snapshotWriteInFlight = true;
+	pendingWrite = (pendingWrite ?? Promise.resolve())
+		.catch(() => undefined)
+		.then(async () => {
+			const writtenVersion = snapshotMutationVersion;
+			const next = structuredClone(snapshot);
+			try {
+				await writeSnapshot(next);
+			} finally {
+				snapshotWriteInFlight = false;
+				if (snapshotMutationVersion !== writtenVersion) {
+					scheduleSnapshotWrite(snapshot);
+				}
+			}
+		})
+		.catch(() => undefined);
+}
+
+/** Drain and clear scheduler state so concurrency tests do not leak writes across module lifecycles. */
+export async function resetRuntimeObservabilityWriteSchedulerForTests(): Promise<void> {
+	while (snapshotWriteInFlight) {
+		await (pendingWrite ?? Promise.resolve()).catch(() => undefined);
+	}
+	pendingWrite = null;
+	snapshotMutationVersion = 0;
+	snapshotWriteInFlight = false;
+}
+
 export function getRuntimeObservabilitySnapshot(): RuntimeObservabilitySnapshot {
 	return structuredClone(ensureSnapshotState());
 }
@@ -332,19 +362,10 @@ export function mutateRuntimeObservabilitySnapshot(
 	if (!PERSIST_RUNTIME_SNAPSHOT) {
 		return;
 	}
-	// At most one write in flight and one queued: a burst of per-request
-	// mutations collapses into the latest snapshot instead of an unbounded chain.
-	const alreadyQueued = queuedSnapshot !== null;
-	queuedSnapshot = structuredClone(snapshot);
-	if (alreadyQueued) return;
-	pendingWrite = (pendingWrite ?? Promise.resolve())
-		.catch(() => undefined)
-		.then(() => {
-			const next = queuedSnapshot;
-			queuedSnapshot = null;
-			return next ? writeSnapshot(next) : undefined;
-		})
-		.catch(() => undefined);
+	// Clone when a write actually starts, not on every mutation. A burst then
+	// costs one snapshot copy for the latest state instead of one per request.
+	snapshotMutationVersion += 1;
+	scheduleSnapshotWrite(snapshot);
 }
 
 export function recordRuntimePoolExhaustion(params: {
