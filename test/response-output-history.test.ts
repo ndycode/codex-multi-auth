@@ -33,6 +33,14 @@ it('restores streamed output order when terminal output arrives unordered',()=>{
  expect(history.finish([second,first])).toEqual([first,second]);
 });
 
+
+it('deduplicates repeated terminal ids that were absent from the stream',()=>{
+ const history=new ResponseOutputHistory(10_000);
+ const partial={id:'terminal',type:'message',content:[]};
+ const complete={id:'terminal',type:'message',content:[{type:'output_text',text:'done'}]};
+ expect(history.finish([partial,complete])).toEqual([complete]);
+});
+
 it('drops an item discarded by a native interrupt so the chain stays replayable',()=>{
  const history=new ResponseOutputHistory(10_000);
  const kept={id:'kept',type:'message',role:'assistant',content:[{type:'output_text',text:'done'}]};

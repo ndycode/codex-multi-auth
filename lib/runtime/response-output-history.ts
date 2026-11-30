@@ -47,6 +47,9 @@ export class ResponseOutputHistory {
 				}
 				this.put(index, item, true);
 				if (this.invalid) break;
+				if (typeof item.id === "string" && !indexById.has(item.id)) {
+					indexById.set(item.id, index);
+				}
 			}
 		}
 		if (this.invalid || [...this.items.values()].some(entry => !entry.complete)) return undefined;
