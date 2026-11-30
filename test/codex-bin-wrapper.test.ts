@@ -8997,6 +8997,88 @@ describe("codex bin wrapper", () => {
 		]);
 	});
 
+	it.each(["--help", "-h"])("uses the fast auth help path without loading the manager (%s)", (flag) => {
+		const fixtureRoot = createWrapperFixture();
+		const distLibDir = join(fixtureRoot, "dist", "lib");
+		mkdirSync(join(distLibDir, "runtime"), { recursive: true });
+		mkdirSync(join(distLibDir, "codex-manager"), { recursive: true });
+		writeFileSync(
+			join(distLibDir, "runtime", "first-run-state.js"),
+			"export function isFirstRunSetupSettled() { return true; }\n",
+			"utf8",
+		);
+		writeFileSync(
+			join(distLibDir, "codex-manager", "help.js"),
+			"export function printUsage() { console.log('FAST_AUTH_HELP'); }\n",
+			"utf8",
+		);
+		writeFileSync(
+			join(distLibDir, "codex-manager.js"),
+			"throw new Error('full manager should not load');\n",
+			"utf8",
+		);
+
+		const result = runWrapper(fixtureRoot, ["auth", flag]);
+
+		expect(result.status).toBe(0);
+		expect(result.stdout).toContain("FAST_AUTH_HELP");
+		expect(combinedOutput(result)).not.toContain("full manager should not load");
+	});
+
+	it("falls back to the full manager when first-run setup is unsettled", () => {
+		const fixtureRoot = createWrapperFixture();
+		const distLibDir = join(fixtureRoot, "dist", "lib");
+		mkdirSync(join(distLibDir, "runtime"), { recursive: true });
+		mkdirSync(join(distLibDir, "codex-manager"), { recursive: true });
+		writeFileSync(
+			join(distLibDir, "runtime", "first-run-state.js"),
+			"export function isFirstRunSetupSettled() { return false; }\n",
+			"utf8",
+		);
+		writeFileSync(
+			join(distLibDir, "codex-manager", "help.js"),
+			"export function printUsage() { console.log('FAST_AUTH_HELP'); }\n",
+			"utf8",
+		);
+		writeFileSync(
+			join(distLibDir, "codex-manager.js"),
+			[
+				"export async function runCodexMultiAuthCli(args) {",
+				"\tconsole.log(`LOCAL:${args.join(' ')}`);",
+				"\treturn 0;",
+				"}",
+			].join("\n"),
+			"utf8",
+		);
+
+		const result = runWrapper(fixtureRoot, ["auth", "--help"]);
+
+		expect(result.status).toBe(0);
+		expect(result.stdout).toContain("LOCAL:auth --help");
+		expect(result.stdout).not.toContain("FAST_AUTH_HELP");
+	});
+
+	it("falls back to the full manager when lightweight help modules are missing", () => {
+		const fixtureRoot = createWrapperFixture();
+		const distLibDir = join(fixtureRoot, "dist", "lib");
+		mkdirSync(distLibDir, { recursive: true });
+		writeFileSync(
+			join(distLibDir, "codex-manager.js"),
+			[
+				"export async function runCodexMultiAuthCli(args) {",
+				"\tconsole.log(`LOCAL:${args.join(' ')}`);",
+				"\treturn 0;",
+				"}",
+			].join("\n"),
+			"utf8",
+		);
+
+		const result = runWrapper(fixtureRoot, ["auth", "--help"]);
+
+		expect(result.status).toBe(0);
+		expect(result.stdout).toContain("LOCAL:auth --help");
+	});
+
 	it("surfaces non-module-not-found loader failures", () => {
 		const fixtureRoot = createWrapperFixture();
 		const distLibDir = join(fixtureRoot, "dist", "lib");
