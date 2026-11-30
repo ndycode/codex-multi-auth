@@ -356,7 +356,6 @@ function inspectSchema(root: Record<string, unknown>): SchemaInspection {
 		// the single read JSON.stringify performs, or throw on a later call —
 		// so any accessor (or a descriptor a proxy withholds) routes the tree
 		// to the legacy path before any getter can run.
-		const descs = Object.getOwnPropertyDescriptors(value);
 		if (isArr) {
 			// Arrays own `length` plus their indices; sparse slots or extra
 			// named keys serialize differently.
@@ -368,7 +367,7 @@ function inspectSchema(root: Record<string, unknown>): SchemaInspection {
 			// schemas by cleanupSchema's `for key in props` recursion.
 			const childMode = mode === 2 ? 1 : 0;
 			for (let i = 0; i < value.length; i++) {
-				const desc = descs[i];
+				const desc = Object.getOwnPropertyDescriptor(value, i);
 				if (!desc || "get" in desc || "set" in desc) {
 					jsonSerializable = false;
 					return;
@@ -391,7 +390,7 @@ function inspectSchema(root: Record<string, unknown>): SchemaInspection {
 			const childKeys: string[] = [];
 			const childValues: unknown[] = [];
 			for (const key of keys) {
-				const desc = descs[key];
+				const desc = Object.getOwnPropertyDescriptor(value, key);
 				if (!desc || "get" in desc || "set" in desc) {
 					jsonSerializable = false;
 					return;
@@ -407,8 +406,8 @@ function inspectSchema(root: Record<string, unknown>): SchemaInspection {
 			if (mode === 1) {
 				schemaNodes.push(value as Record<string, unknown>);
 			}
-			for (const [i, key] of childKeys.entries()) {
-				const child = childValues[i];
+			for (const [index, key] of childKeys.entries()) {
+				const child = childValues[index];
 				if (child === undefined) {
 					// JSON.stringify drops undefined-valued keys entirely.
 					jsonSerializable = false;
