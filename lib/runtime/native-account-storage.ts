@@ -1,9 +1,20 @@
 import { stat } from "node:fs/promises";
 import { cloneTrackedAccountStorage, getStoragePath, normalizeAccountStorage, type AccountStorageV3 } from "../storage.js";
 import { loadAccountsFromPath } from "../storage/storage-parser.js";
-import { applyPendingAuth } from "../storage/pending-auth.js";
+import { applyPendingAuth, getPendingAuthPath } from "../storage/pending-auth.js";
 import { isRecord } from "../utils.js";
 import { syncNativeLogin } from "./native-login-sync.js";
+
+async function pendingAuthSignature(storagePath: string): Promise<string> {
+	try {
+		const info = await stat(getPendingAuthPath(storagePath));
+		return `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return "missing";
+		return "unavailable";
+	}
+}
+
 export interface NativeAccountSnapshot {
     storage: AccountStorageV3 | null;
     verified: boolean;
@@ -29,15 +40,20 @@ export function createNativeAccountStorageReader(read?: () => Promise<AccountSto
                     if (cached && nextSignature === signature && Date.now() - Math.max(info.mtimeMs, info.ctimeMs) > 2000) {
                         // Clone and overlay once per cache hit. syncNativeLogin only reads
                         // the overlaid candidate; every return path needs the same copy.
+                        const pendingBeforeSync = await pendingAuthSignature(path);
                         const overlaid = await applyPendingAuth(path, cloneTrackedAccountStorage(cached));
                         let adopted = false;
                         try { adopted = path === getStoragePath() && overlaid !== null && await syncNativeLogin(overlaid); } catch { /* Keep the verified cached pool when adoption is temporarily unavailable. */ }
                         if (adopted) {
                             cached = null;
                         } else {
+                        // The journal can rotate while syncNativeLogin waits on the
+                        // account-file lock; never hand back pre-sync credentials then.
+                        const currentOverlaid = (await pendingAuthSignature(path)) === pendingBeforeSync
+                            ? overlaid
+                            : await applyPendingAuth(path, cloneTrackedAccountStorage(cached));
                         lastSuccess = Date.now();
-                        // The pending journal can change without touching the primary.
-                        return { storage: overlaid, verified: true };
+                        return { storage: currentOverlaid, verified: true };
                         }
                     }
                 }
