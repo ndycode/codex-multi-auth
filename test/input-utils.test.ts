@@ -372,10 +372,10 @@ describe("Tool Output Normalization", () => {
 			expect(normalizeAndInjectToolOutputs(input)).toEqual(sequential);
 		});
 
-		it("injects cancellation when an incompatible orphan output is converted", () => {
+		it("injects cancellation when an incompatible local-shell orphan output is converted", () => {
 			const input: InputItem[] = [
 				{ type: "function_call", call_id: "shared", name: "read_file" } as InputItem,
-				{ type: "custom_tool_call_output", call_id: "shared", output: "wrong type" } as InputItem,
+				{ type: "local_shell_call_output", call_id: "shared", output: "wrong type" } as InputItem,
 			];
 			const result = normalizeAndInjectToolOutputs(input);
 			expect(result).toEqual(injectMissingToolOutputs(normalizeOrphanedToolOutputs(input)));
