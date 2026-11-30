@@ -581,7 +581,9 @@ export async function rotateUsageLedger(options: {
 } = {}): Promise<string | null> {
 	const { dir, current } = getUsageLedgerPaths();
 	return runWithAppendQueue(async () => {
-		await ensureUsageDir(dir);
+		// Rotation must recreate a directory removed after this process prepared it.
+		await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+		markUsageDirPrepared(dir);
 		const release = await acquireAppendLock(`${current}.lock`);
 		try {
 			if (!existsSync(current)) {
