@@ -72,12 +72,22 @@ describe("account policy key/tag property invariants", () => {
 					// policy file keyed by hash precisely to avoid that).
 					if (email) expect(key.includes(email)).toBe(false);
 
-					// accountId wins over email; email matches case-insensitively;
-					// no identity at all degrades to the shared "unknown" bucket.
-					if (accountId?.trim()) {
+					// A known pair keys by composite workspace+member identity:
+					// seats sharing one accountId split by email (#773), the email
+					// still matches case-insensitively, an accountId without an
+					// email keys by itself, and no identity at all degrades to the
+					// shared "unknown" bucket.
+					if (accountId?.trim() && email) {
+						expect(
+							getAccountPolicyKey({ accountId, email: casing(email) }),
+						).toBe(key);
 						expect(
 							getAccountPolicyKey({ accountId, email: "different@x.test" }),
-						).toBe(key);
+						).not.toBe(key);
+					} else if (accountId?.trim()) {
+						expect(
+							getAccountPolicyKey({ accountId: "zz-unrelated-id" }),
+						).not.toBe(key);
 					} else if (email) {
 						expect(
 							getAccountPolicyKey({ accountId: undefined, email: casing(email) }),
