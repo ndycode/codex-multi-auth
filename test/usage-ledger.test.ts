@@ -247,6 +247,70 @@ describe("usage ledger core", () => {
 		expect(ids).not.toContain(appended.id);
 	});
 
+	it("retries transient stat failures before reading ledger rows", async () => {
+		const { getUsageLedgerPaths, readUsageLedgerRows } = await import("../lib/usage/index.js");
+		const { dir, current } = getUsageLedgerPaths();
+		await fs.mkdir(dir, { recursive: true });
+		await fs.writeFile(current, `${JSON.stringify({
+			version: 1,
+			id: "transient-stat-row",
+			createdAt: 1,
+			source: "runtime-proxy",
+			operation: "responses",
+			outcome: "success",
+			model: "gpt-5",
+			projectKey: null,
+			account: null,
+			requestId: null,
+			statusCode: 200,
+			errorCode: null,
+			durationMs: 1,
+			tokens: { inputTokens: 1, outputTokens: 1, cachedInputTokens: 0, reasoningTokens: 0, totalTokens: 2 },
+			costUsd: 0,
+		})}
+`);
+		const statSpy = vi.spyOn(fs, "stat");
+		statSpy.mockImplementationOnce(async () => {
+			const error = new Error("busy") as NodeJS.ErrnoException;
+			error.code = "EPERM";
+			throw error;
+		});
+		try {
+			expect((await readUsageLedgerRows()).map((row) => row.id)).toEqual(["transient-stat-row"]);
+		} finally {
+			statSpy.mockRestore();
+		}
+	});
+
+	it("does not retain parsed rows for ledgers beyond the cache byte budget", async () => {
+		const { getUsageLedgerPaths, readUsageLedgerRows } = await import("../lib/usage/index.js");
+		const { dir, current } = getUsageLedgerPaths();
+		await fs.mkdir(dir, { recursive: true });
+		const row = {
+			version: 1,
+			id: "oversized-ledger-row",
+			createdAt: 1,
+			source: "runtime-proxy",
+			operation: "responses",
+			outcome: "success",
+			model: "gpt-5",
+			projectKey: null,
+			account: null,
+			requestId: null,
+			statusCode: 200,
+			errorCode: null,
+			durationMs: 1,
+			tokens: { inputTokens: 1, outputTokens: 1, cachedInputTokens: 0, reasoningTokens: 0, totalTokens: 2 },
+			costUsd: 0,
+		};
+		await fs.writeFile(current, `${JSON.stringify(row)}
+`.repeat(50_000));
+		const first = await readUsageLedgerRows();
+		first[0]!.id = "mutated-caller-row";
+		const second = await readUsageLedgerRows();
+		expect(second[0]?.id).toBe("oversized-ledger-row");
+	});
+
 	it("rescans archives when rotation hides the active ledger mid-read", async () => {
 		const { getUsageLedgerPaths, readUsageLedgerRows } = await import("../lib/usage/index.js");
 		const { dir, current } = getUsageLedgerPaths();

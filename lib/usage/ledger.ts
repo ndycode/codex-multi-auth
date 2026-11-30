@@ -30,6 +30,7 @@ const LOCK_RETRYABLE_FS_CODES = new Set(["EACCES", "EBUSY", "EEXIST", "EPERM"]);
 const LOCK_STALE_MS = 30_000;
 const LOCK_MAX_WAIT_MS = 10_000;
 const USAGE_LEDGER_FILE_CACHE_MAX_ENTRIES = 32;
+const USAGE_LEDGER_FILE_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 let appendQueue: Promise<void> = Promise.resolve();
 const preparedUsageDirs = new Set<string>();
 const PREPARED_USAGE_DIRS_MAX_ENTRIES = 128;
@@ -44,9 +45,11 @@ interface UsageLedgerFileCacheEntry {
 }
 
 const usageLedgerFileCache = new Map<string, UsageLedgerFileCacheEntry>();
+let usageLedgerFileCacheBytes = 0;
 
 export function resetUsageLedgerReadCacheForTests(): void {
 	usageLedgerFileCache.clear();
+	usageLedgerFileCacheBytes = 0;
 }
 
 const VALID_SOURCES = new Set<UsageLedgerSource>([
@@ -125,7 +128,7 @@ async function unlinkWithRetry(path: string): Promise<void> {
 
 async function removeStaleLockIfNeeded(lockPath: string): Promise<boolean> {
 	try {
-		const stat = await fs.stat(lockPath);
+		const stat = await statWithRetry(lockPath);
 		if (Date.now() - stat.mtimeMs < LOCK_STALE_MS) {
 			return false;
 		}
@@ -245,7 +248,7 @@ async function appendFileWithRetry(path: string, line: string): Promise<UsageLed
 			try {
 				const hadCachedRows = usageLedgerFileCache.has(path);
 				const beforeStats = hadCachedRows
-					? await fs.stat(path).catch(() => null)
+					? await statWithRetry(path).catch(() => null)
 					: null;
 				await fs.appendFile(path, line, { encoding: "utf8", mode: 0o600 });
 				// A post-append stat failure must not re-enter the retry loop: the
@@ -254,7 +257,7 @@ async function appendFileWithRetry(path: string, line: string): Promise<UsageLed
 				// in-place cache update. No stat is needed at all when this process
 				// has no parsed rows cached for the file.
 				const afterStats = hadCachedRows
-					? await fs.stat(path).catch(() => null)
+					? await statWithRetry(path).catch(() => null)
 					: null;
 				return {
 					beforeSignature: beforeStats ? usageLedgerFileSignature(beforeStats) : null,
@@ -304,6 +307,24 @@ async function readFileWithRetry(path: string): Promise<string> {
 	throw lastError instanceof Error
 		? lastError
 		: new Error("usage ledger read retry exhausted");
+}
+
+async function statWithRetry(path: string) {
+	let lastError: unknown;
+	for (let attempt = 0; attempt < 5; attempt += 1) {
+		try {
+			return await fs.stat(path);
+		} catch (error) {
+			lastError = error;
+			if (!isRetryableFsError(error) || attempt >= 4) {
+				throw error;
+			}
+			await sleep(10 * 2 ** attempt);
+		}
+	}
+	throw lastError instanceof Error
+		? lastError
+		: new Error("usage ledger stat retry exhausted");
 }
 
 async function renameWithRetry(from: string, to: string): Promise<void> {
@@ -547,21 +568,40 @@ function cloneUsageLedgerRow(row: UsageLedgerRow): UsageLedgerRow {
 	};
 }
 
+function removeCachedUsageLedgerRows(file: string): void {
+	const existing = usageLedgerFileCache.get(file);
+	if (!existing) return;
+	usageLedgerFileCache.delete(file);
+	usageLedgerFileCacheBytes -= existing.size;
+}
+
 function cacheUsageLedgerRows(
 	file: string,
 	entry: UsageLedgerFileCacheEntry,
 ): void {
-	if (usageLedgerFileCache.has(file)) usageLedgerFileCache.delete(file);
-	// A cyclic scan larger than the cache would evict the next file it is
-	// about to read, turning LRU into a complete miss on every pass. Keep the
-	// bounded working set instead: files that fit stay cached, and overflow
-	// files are simply read through.
-	if (usageLedgerFileCache.size >= USAGE_LEDGER_FILE_CACHE_MAX_ENTRIES) return;
+	const existing = usageLedgerFileCache.get(file);
+	const existingBytes = existing?.size ?? 0;
+	const prospectiveBytes =
+		usageLedgerFileCacheBytes - existingBytes + entry.size;
+	// Bound retained history as well as file count: rows are much larger in
+	// memory than their JSONL bytes, so uncached rereads are safer than keeping
+	// an unbounded active ledger alive for the process lifetime. Files beyond
+	// either limit are read through rather than evicting a cyclic scan's next
+	// hit and turning the cache into a complete miss on every pass.
+	if (
+		(!existing && usageLedgerFileCache.size >= USAGE_LEDGER_FILE_CACHE_MAX_ENTRIES) ||
+		prospectiveBytes > USAGE_LEDGER_FILE_CACHE_MAX_BYTES
+	) {
+		removeCachedUsageLedgerRows(file);
+		return;
+	}
+	if (existing) removeCachedUsageLedgerRows(file);
 	usageLedgerFileCache.set(file, entry);
+	usageLedgerFileCacheBytes += entry.size;
 }
 
 async function readUsageLedgerFileRows(file: string): Promise<UsageLedgerRow[]> {
-	const stats = await fs.stat(file);
+	const stats = await statWithRetry(file);
 	const signature = usageLedgerFileSignature(stats);
 	const cached = usageLedgerFileCache.get(file);
 	if (cached?.signature === signature) {
@@ -744,7 +784,7 @@ export async function rotateUsageLedger(options: {
 			if (!existsSync(current)) {
 				return null;
 			}
-			const stat = await fs.stat(current);
+			const stat = await statWithRetry(current);
 			if (
 				typeof options.ifLargerThanBytes === "number" &&
 				stat.size <= options.ifLargerThanBytes
