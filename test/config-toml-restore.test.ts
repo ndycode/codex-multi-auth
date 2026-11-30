@@ -337,4 +337,32 @@ describe("native OpenAI shadow config", () => {
 		expect(rewritten).toContain('experimental_realtime_ws_base_url = "http://127.0.0.1:9999"');
 		expect(rewritten).toContain("[profiles.default]");
 	});
+
+	it("handles quoted keys and commented table headers as valid TOML", () => {
+		const rewritten = rewriteConfigTomlForNativeOpenaiProvider(
+			[
+				'"model_provider" = "custom-provider"',
+				'"openai_base_url" = "https://api.openai.com/v1"',
+				"[profiles.default] # user comment",
+				'model = "gpt-5"',
+				"",
+			].join("\n"),
+			"http://127.0.0.1:9999",
+		);
+
+		expect(rewritten.match(/^(?:"model_provider"|model_provider)\s*=/gm)).toHaveLength(1);
+		expect(rewritten.match(/^(?:"openai_base_url"|openai_base_url)\s*=/gm)).toHaveLength(1);
+		expect(rewritten).toContain('model_provider = "openai"');
+		expect(rewritten).toContain('openai_base_url = "http://127.0.0.1:9999"');
+		expect(rewritten.slice(0, rewritten.indexOf("[profiles.default]"))).toContain("openai_base_url");
+	});
+
+	it("inserts a missing root base URL before a commented table header", () => {
+		const rewritten = rewriteConfigTomlForNativeOpenaiProvider(
+			'[profiles.default] # user comment\nmodel = "gpt-5"\n',
+			"http://127.0.0.1:9999",
+		);
+
+		expect(rewritten.indexOf('openai_base_url = "http://127.0.0.1:9999"')).toBeLessThan(rewritten.indexOf("[profiles.default]"));
+	});
 });

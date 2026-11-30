@@ -24,7 +24,7 @@ export function tomlStringLiteral(value: string): string {
 }
 
 function readTomlTableName(line: string): string | null {
-	const match = /^\s*\[{1,2}\s*([^\]]+?)\s*\]{1,2}\s*$/.exec(line);
+	const match = /^\s*\[{1,2}\s*([^\]]+?)\s*\]{1,2}\s*(?:#.*)?$/.exec(line);
 	return match?.[1]?.trim() ?? null;
 }
 
@@ -313,7 +313,10 @@ function rewriteTopLevelAssignment(
 	const lineEnding = rawConfig.includes("\r\n") ? "\r\n" : "\n";
 	const lines = rawConfig.length > 0 ? rawConfig.split(/\r?\n/) : [];
 	const output: string[] = [];
-	const keyPattern = new RegExp(`^\\s*${key}\\s*=`);
+	const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	const keyPattern = new RegExp(
+		`^\\s*(?:${escapedKey}|"${escapedKey}"|'${escapedKey}')\\s*=`,
+	);
 	let replaced = false;
 	let inTopLevel = true;
 
