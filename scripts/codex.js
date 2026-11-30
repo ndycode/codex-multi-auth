@@ -6309,7 +6309,7 @@ function resolveForwardedWorkingDirectory(rawArgs, baseCwd = process.cwd()) {
 			continue;
 		}
 		if (typeof arg === "string" && arg.startsWith("-C") && arg.length > 2) {
-			cwd = resolvePath(baseCwd, arg.slice(2));
+			cwd = resolvePath(baseCwd, arg.slice(2).replace(/^=/, ""));
 		}
 	}
 	return cwd;
@@ -7194,7 +7194,7 @@ export function getResumePickerRequest(args, cwd = process.cwd()) {
 		if (arg === "--include-non-interactive") includeNonInteractive = true;
 		if (arg === "-C" || arg === "--cd") cwd = resolvePath(baseCwd, args[i + 1]);
 		else if (arg.startsWith("--cd=")) cwd = resolvePath(baseCwd, arg.slice(5));
-		else if (arg.startsWith("-C") && arg.length > 2) cwd = resolvePath(baseCwd, arg.slice(2));
+		else if (arg.startsWith("-C") && arg.length > 2) cwd = resolvePath(baseCwd, arg.slice(2).replace(/^=/, ""));
 		if (["-c", "--config", "-p", "--profile", "--enable", "--disable"].includes(arg)) {
 			configArgs.push(arg, args[i + 1]);
 		} else if (/^--(config|profile|enable|disable)=/.test(arg) || /^-[cp].+/.test(arg)) {

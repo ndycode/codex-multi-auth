@@ -5815,7 +5815,7 @@ describe("codex bin wrapper", () => {
 		expect(output).not.toContain('model_provider="openai"');
 	});
 
-	it("uses the `--cd` directory when probing exec resume --last", () => {
+	it("uses the `-C` directory when probing exec resume --last", () => {
 		const fixtureRoot = createWrapperFixture();
 		createRuntimeRotationProxyFixtureModule(fixtureRoot);
 		const fakeBin = createCustomFakeCodexBin(fixtureRoot, [
@@ -5839,7 +5839,7 @@ describe("codex bin wrapper", () => {
 		utimesSync(foreignPath, now, now);
 		utimesSync(targetPath, new Date(now.getTime() - 60_000), new Date(now.getTime() - 60_000));
 
-		const result = runWrapper(fixtureRoot, ["exec", "resume", "--last", "--cd", targetCwd], {
+		const result = runWrapper(fixtureRoot, ["exec", `-C=${targetCwd}`, "resume", "--last"], {
 			CODEX_MULTI_AUTH_REAL_CODEX_BIN: fakeBin,
 			CODEX_HOME: originalHome,
 			ORIGINAL_CODEX_HOME: originalHome,
