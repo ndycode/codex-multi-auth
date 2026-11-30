@@ -1,6 +1,6 @@
 import { getStoragePathState, runWithStoragePathState } from "../storage/path-state.js";
 import { AccountManager, resolveAccountRecordId } from "../accounts.js";
-import { getAccountPolicyKey, loadAccountPolicyStore } from "../account-policy.js";
+import { loadAccountPolicyStore, resolveAccountPolicy } from "../account-policy.js";
 import { getStoragePath, type AccountMetadataV3 } from "../storage.js";
 import { fetchCodexQuotaSnapshot, type CodexQuotaSnapshot } from "../quota-probe.js";
 import { loadQuotaCache, saveQuotaCache } from "../quota-cache.js";
@@ -38,7 +38,7 @@ export function createAutomaticSubscriptionCheck(observe?: Observer) {
                 // A refresh is an I/O boundary: revalidate removal, policy, auth and workspace changes.
                 const disk = await read();
                 const current = disk.verified ? disk.storage?.accounts.find(row => resolveAccountRecordId(row) === resolveAccountRecordId(fresh.account)) : undefined;
-                const policy = current ? (await loadAccountPolicyStore({ strict: true })).accounts[getAccountPolicyKey(current)] : undefined;
+                const policy = current ? resolveAccountPolicy(await loadAccountPolicyStore({ strict: true }), current) : undefined;
                 if (!disk.storage || !current || current.refreshToken !== fresh.account.refreshToken || current.accessToken !== fresh.accessToken || !policy?.autoPrime || policy.paused || policy.drained || policy.emergencyOnly || current.enabled === false || current.authInvalidatedAt || (current.coolingDownUntil ?? 0) > Date.now())
                     return;
                 if (automaticCheckWorkspaceId(current) !== targetId || signal.aborted)

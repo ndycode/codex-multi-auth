@@ -203,6 +203,7 @@ Read by `scripts/codex.js` (the `codex-multi-auth-codex` wrapper) or the runtime
 | `CODEX_MULTI_AUTH_BYPASS` | `1` skips local auth handling and forwards everything to official Codex |
 | `CODEX_MULTI_AUTH_FORCE_ACCOUNT` | Force one account for a single forwarded run (`index`, email, or id). Ephemeral and fail-hard; equivalent to `--account` (flag wins when both are set). Requires the runtime rotation proxy |
 | `CODEX_MULTI_AUTH_RUNTIME_ROTATION_PROXY` | Per-process override of `pluginConfig.codexRuntimeRotationProxy` |
+| `CODEX_MULTI_AUTH_NATIVE_OPENAI` | `1` keeps forwarded wrapper sessions on Codex's built-in `openai` provider and points `openai_base_url` at the loopback rotation proxy, preserving resume compatibility with non-rotated sessions. Also remains the native packaged-app bind marker |
 | `CODEX_MULTI_AUTH_RUNTIME_PROXY_UPSTREAM_BASE_URL` | Pin the proxy upstream to an explicit-port `http://<numeric-loopback>:<port>` URL. Setting it when the forwarded command does not route through the proxy fails closed rather than silently ignoring it. Applies to wrapper sessions; the packaged-app router uses `rotation bind-app --upstream <url>` instead |
 | `CODEX_MULTI_AUTH_MODEL_CAPACITY_RETRY_MS` | Wait-and-retry window when every account signals model capacity pressure (default `600000`, cap `3600000`, `0` disables; unparseable values fall back to the default rather than disabling) |
 | `CODEX_MULTI_AUTH_SYNC_CODEX_CLI` | `0`/`1` toggle for active-account sync into official Codex CLI files (default on). Legacy `CODEX_AUTH_SYNC_CODEX_CLI` is read only when the canonical name is unset and logs a deprecation warning |
@@ -261,7 +262,6 @@ Read by `scripts/codex.js` (the `codex-multi-auth-codex` wrapper) or the runtime
 | `CODEX_MULTI_AUTH_APP_SERVER_CONFIG_ARGS_JSON` | JSON array of `-c` provider overrides the app-server preload replays on the canonical-home path |
 | `CODEX_MULTI_AUTH_RUNTIME_SHADOW_COPY_GENERATED_DIRS` | `1`/`true`/`yes` allows copying generated runtime dirs into a shadow `CODEX_HOME` when they cannot be linked (off by default: the wrapper skips rather than duplicates active runtime data) |
 | `CODEX_MULTI_AUTH_WRAPPER_IMPORT_ONLY` | Import `scripts/codex.js` without running its main entrypoint (preload shim) |
-| `CODEX_MULTI_AUTH_NATIVE_OPENAI` | `1` marks the bound packaged app provider as native OpenAI in app-bind status (`lib/runtime/app-bind.ts`) |
 | `CODEX_CLI_PATH` | Propagated to helper children that spawn their own `codex app-server` |
 | `NODE_OPTIONS` / `OPENAI_API_KEY` / `RUST_LOG` | Propagated to forwarded/helper processes (`OPENAI_API_KEY` is a random per-process proxy client key, not a real key) |
 

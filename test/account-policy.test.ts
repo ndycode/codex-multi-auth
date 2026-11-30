@@ -194,6 +194,89 @@ describe("account policy store", () => {
 		expect(getAccountPolicyKey(withId)).not.toBe(getAccountPolicyKey(withEmail));
 	});
 
+	it("keys seats of one shared workspace account by member email", async () => {
+		const { getAccountPolicyKey, getLegacyAccountPolicyKey } = await import("../lib/account-policy.js");
+		const first = { accountId: "workspace-shared", email: "first@example.com" };
+		const second = { accountId: "workspace-shared", email: "second@example.com" };
+
+		expect(getAccountPolicyKey(first)).not.toBe(getAccountPolicyKey(second));
+		expect(getAccountPolicyKey(first)).not.toBe(getLegacyAccountPolicyKey(first));
+		expect(getLegacyAccountPolicyKey(first)).toBe(getLegacyAccountPolicyKey(second));
+	});
+
+	it("resolves and migrates a legacy workspace policy to a member seat key", async () => {
+		const {
+			getAccountPolicyKey,
+			getLegacyAccountPolicyKey,
+			migrateAccountPolicyToSeatKey,
+			resolveAccountPolicy,
+		} = await import("../lib/account-policy.js");
+		const account = { accountId: "workspace-shared", email: "member@example.com" };
+		const legacyKey = getLegacyAccountPolicyKey(account);
+		const seatKey = getAccountPolicyKey(account);
+		const store = {
+			version: 1 as const,
+			accounts: {
+				[legacyKey]: {
+					accountKey: legacyKey,
+					tags: ["legacy"],
+					weight: 3,
+					priority: 4,
+					autoPrime: false,
+					emergencyOnly: false,
+					paused: true,
+					drained: false,
+					note: "workspace note",
+					updatedAt: 10,
+				},
+			},
+		};
+
+		expect(resolveAccountPolicy(store, account)?.paused).toBe(true);
+		expect(migrateAccountPolicyToSeatKey(store, account)).toBe(true);
+		expect(store.accounts[seatKey]).toMatchObject({
+			accountKey: seatKey,
+			paused: true,
+			note: "workspace note",
+		});
+		expect(migrateAccountPolicyToSeatKey(store, account)).toBe(false);
+	});
+
+	it("copies one legacy workspace row to every current member seat", async () => {
+		const {
+			getAccountPolicyKey,
+			getLegacyAccountPolicyKey,
+			migrateSharedWorkspaceAccountPolicies,
+		} = await import("../lib/account-policy.js");
+		const seats = [
+			{ accountId: "workspace-shared", email: "first@example.com" },
+			{ accountId: "workspace-shared", email: "second@example.com" },
+		];
+		const legacyKey = getLegacyAccountPolicyKey(seats[0]!);
+		const store = {
+			version: 1 as const,
+			accounts: {
+				[legacyKey]: {
+					accountKey: legacyKey,
+					tags: [],
+					weight: 1,
+					priority: 2,
+					autoPrime: false,
+					emergencyOnly: false,
+					paused: false,
+					drained: false,
+					note: null,
+					updatedAt: 10,
+				},
+			},
+		};
+
+		expect(migrateSharedWorkspaceAccountPolicies(store, seats)).toBe(2);
+		for (const seat of seats) {
+			expect(store.accounts[getAccountPolicyKey(seat)]?.priority).toBe(2);
+		}
+	});
+
 	it("namespaces the refresh token so it cannot collide with an email", async () => {
 		const { getAccountPolicyKey } = await import("../lib/account-policy.js");
 

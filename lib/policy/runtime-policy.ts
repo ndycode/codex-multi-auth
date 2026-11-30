@@ -3,6 +3,8 @@ import { logDebug } from "../logger.js";
 import { resolveEntitlementAccountKey } from "../entitlement-cache.js";
 import {
 	getAccountPolicyKey,
+	getLegacyAccountPolicyKey,
+	resolveAccountPolicy,
 	type AccountPolicyStore,
 } from "../account-policy.js";
 import {
@@ -254,7 +256,11 @@ export async function evaluateRuntimePolicy(input: {
 			},
 			account.index,
 		);
-		const accountPolicy = input.state.accountPolicies.accounts[accountKey];
+		const accountPolicy = resolveAccountPolicy(input.state.accountPolicies, {
+			accountId: account.accountId ?? undefined,
+			email: account.email ?? undefined,
+			refreshToken: account.refreshToken ?? undefined,
+		}, account.index);
 		priorityByAccount[account.index] = accountPolicy?.priority ?? 1;
 		if (accountPolicy?.emergencyOnly) emergencyAccountIndexes.add(account.index);
 		let boost = 0;
@@ -285,8 +291,19 @@ export async function evaluateRuntimePolicy(input: {
 		) {
 			boost -= 8;
 		}
-		if (profile?.accountWeightByKey[accountKey] !== undefined) {
-			boost += (profile.accountWeightByKey[accountKey] ?? 0) * 2;
+		const legacyAccountKey = getLegacyAccountPolicyKey(
+			{
+				accountId: account.accountId ?? undefined,
+				email: account.email ?? undefined,
+				refreshToken: account.refreshToken ?? undefined,
+			},
+			account.index,
+		);
+		const profileWeight =
+			profile?.accountWeightByKey[accountKey] ??
+			profile?.accountWeightByKey[legacyAccountKey];
+		if (profileWeight !== undefined) {
+			boost += profileWeight * 2;
 		}
 		// quota-forecast-01: the capability store is WRITTEN under the entitlement
 		// key (resolveEntitlementAccountKey) at the recordUnsupported sites, so the

@@ -2088,6 +2088,30 @@ export class AccountManager {
 	}
 
 	/**
+	 * Shortest client-side token-bucket refill wait among accounts that are
+	 * otherwise selectable. The token bucket is intentionally not part of
+	 * `getMinWaitTimeForFamily`'s upstream/circuit accounting, but a local 429
+	 * still needs a Retry-After when it is the only live blocker.
+	 */
+	getTokenBucketWaitTimeForFamily(
+		family: ModelFamily,
+		model?: string | null,
+		excludedIndexes?: ReadonlySet<number>,
+	): number {
+		const tokenTracker = getTokenTracker();
+		const quotaKey = model ? `${family}:${model}` : family;
+		let minimum: number | null = null;
+		for (const account of this.accounts) {
+			if (excludedIndexes?.has(account.index)) continue;
+			if (this.getManagedAccountRuntimeSkipReason(account, family, model) !== null) continue;
+			const waitMs = tokenTracker.getTimeUntilNextToken(getRuntimeTrackerKey(account), quotaKey);
+			if (waitMs === null || waitMs <= 0) return 0;
+			minimum = minimum === null ? waitMs : Math.min(minimum, waitMs);
+		}
+		return minimum ?? 0;
+	}
+
+	/**
 	 * Accounts in `excludedIndexes` (policy-blocked or reserved for this request)
 	 * are not capacity the caller can retry into, so they never shorten the wait.
 	 */
