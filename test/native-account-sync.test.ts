@@ -43,6 +43,17 @@ describe("native account credential reload", () => {
 		expect(syncNativeAccountCredentials(manager, storage)).toBe(false);
 		expect(snapshots).not.toHaveBeenCalled();
 	});
+	it("ignores ambiguous duplicate identity rows when syncing workspaces", () => {
+		const storage = fixture();
+		delete storage.accounts[0]!.recordId;
+		storage.accounts[0]!.workspaces = [{ id: "personal", enabled: true }];
+		const manager = new AccountManager(undefined, storage);
+		const disk = structuredClone(storage);
+		disk.accounts.push({ ...structuredClone(disk.accounts[0]!), refreshToken: "other-refresh" });
+		for (const row of disk.accounts) row.workspaces = [{ id: "changed", enabled: true }];
+		expect(syncNativeAccountCredentials(manager, disk)).toBe(false);
+		expect(manager.getAccountByIndex(0)!.workspaces?.[0]?.id).toBe("personal");
+	});
 	it("prefers an exact record id over an earlier identity-only row", () => {
 		const storage = fixture();
 		delete storage.accounts[0]!.email;
