@@ -58,6 +58,7 @@ export function createNativeAccountStorageReader(read?: () => Promise<AccountSto
                     }
                 }
                 let storage = read ? await read() : (await loadAccountsFromPath(path, { normalizeAccountStorage, isRecord })).normalized;
+                const pendingBeforeSync = !read && storage ? await pendingAuthSignature(path) : undefined;
                 let overlaid = storage ? await applyPendingAuth(path, cloneTrackedAccountStorage(storage)) : null;
                 let adopted = false;
                 try { adopted = !read && overlaid !== null && path === getStoragePath() && await syncNativeLogin(overlaid); } catch { /* Keep the freshly loaded pool when adoption is temporarily unavailable. */ }
@@ -65,6 +66,8 @@ export function createNativeAccountStorageReader(read?: () => Promise<AccountSto
                     storage = (await loadAccountsFromPath(path, { normalizeAccountStorage, isRecord })).normalized;
                     overlaid = storage ? await applyPendingAuth(path, cloneTrackedAccountStorage(storage)) : null;
                     nextSignature = undefined;
+                } else if (!read && storage && pendingBeforeSync !== undefined && (await pendingAuthSignature(path)) !== pendingBeforeSync) {
+                    overlaid = await applyPendingAuth(path, cloneTrackedAccountStorage(storage));
                 }
                 // The parsed primary is never exposed after this point: callers receive
                 // the overlaid clone, so it can be retained directly as the cache base.

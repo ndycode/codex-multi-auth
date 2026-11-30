@@ -64,6 +64,28 @@ it("re-reads the pending-auth journal when rotation lands during login sync", as
     expect(result.storage?.accounts[0]?.refreshToken).toBe("new-refresh");
     expect(result.storage?.accounts[0]?.accessToken).toBe("new-access");
 });
+it("re-reads the pending-auth journal when rotation lands during a cold-load login sync", async () => {
+    const root = await mkdtemp(join(tmpdir(), "native-cold-journal-"));
+    roots.push(root);
+    const path = join(root, "accounts.json");
+    setStoragePathDirect(path);
+    await writeFile(path, JSON.stringify({ version: 3, activeIndex: 0, accounts: [{ accountId: "example", email: "example@example.test", accessToken: "old-access", refreshToken: "old-refresh", addedAt: 1, lastUsed: 1 }] }));
+    syncNativeLoginMock.mockImplementationOnce(async () => {
+        await recordPendingAuth(path, {
+            priorRefreshToken: "old-refresh",
+            refreshToken: "new-refresh",
+            accessToken: "new-access",
+            expiresAt: Date.now() + 3_600_000,
+            at: Date.now(),
+        });
+        return false;
+    });
+
+    const result = await createNativeAccountStorageReader(undefined, path)();
+    expect(result.verified).toBe(true);
+    expect(result.storage?.accounts[0]?.refreshToken).toBe("new-refresh");
+    expect(result.storage?.accounts[0]?.accessToken).toBe("new-access");
+});
 it("bounds the fallback grace and never labels cached credentials as verified", async () => {
     let now = 10000;
     vi.spyOn(Date, "now").mockImplementation(() => now);
