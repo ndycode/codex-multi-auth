@@ -348,6 +348,7 @@ export interface ManagedAccount {
 export class AccountManager {
 	private persistenceBaseline: AccountStorageV3 | null = null;
 	private accounts: ManagedAccount[] = [];
+	private readonly hybridSelectionMetrics: AccountWithMetrics[] = [];
 	private readonly persistedWorkspaceSelections = new WeakMap<ManagedAccount, string | undefined>();
 	private readonly persistedWorkspaces = new WeakMap<ManagedAccount, Workspace[] | undefined>();
 	private hadPersistedStorage = false;
@@ -1177,24 +1178,38 @@ export class AccountManager {
 		const quotaKey = model ? `${family}:${model}` : family;
 		const healthTracker = getHealthTracker();
 		const tokenTracker = getTokenTracker();
+		const selectionNow = nowMs();
 
-		const accountsWithMetrics: AccountWithMetrics[] = [];
+		const accountsWithMetrics = this.hybridSelectionMetrics;
+		let metricsCount = 0;
 		for (const account of this.accounts) {
 			if (!account) continue;
 			if (account.enabled === false) continue;
 			if (!this.hasEnabledWorkspaces(account)) continue;
 			const isAvailable =
-				!isRateLimitedForFamily(account, family, model) &&
+				!isRateLimitedForFamily(account, family, model, selectionNow) &&
 				!this.isAccountAuthInvalidated(account) &&
-				!this.isAccountCoolingDown(account) &&
-				this.isCircuitAvailable(account);
-			accountsWithMetrics.push({
-				index: account.index,
-				trackerKey: getRuntimeTrackerKey(account),
-				isAvailable,
-				lastUsed: account.lastUsed,
-			});
+				!this.isAccountCoolingDown(account, selectionNow) &&
+				this.isCircuitAvailable(account, selectionNow);
+			const trackerKey = getRuntimeTrackerKey(account);
+			let metrics = accountsWithMetrics[metricsCount];
+			if (metrics) {
+				metrics.index = account.index;
+				metrics.trackerKey = trackerKey;
+				metrics.isAvailable = isAvailable;
+				metrics.lastUsed = account.lastUsed;
+			} else {
+				metrics = {
+					index: account.index,
+					trackerKey,
+					isAvailable,
+					lastUsed: account.lastUsed,
+				};
+				accountsWithMetrics[metricsCount] = metrics;
+			}
+			metricsCount += 1;
 		}
+		accountsWithMetrics.length = metricsCount;
 
 		const selected = selectHybridAccount(
 			accountsWithMetrics,
@@ -1575,9 +1590,9 @@ export class AccountManager {
 		account.cooldownReason = reason;
 	}
 
-	isAccountCoolingDown(account: ManagedAccount): boolean {
+	isAccountCoolingDown(account: ManagedAccount, now = nowMs()): boolean {
 		if (account.coolingDownUntil === undefined) return false;
-		if (nowMs() >= account.coolingDownUntil) {
+		if (now >= account.coolingDownUntil) {
 			this.clearAccountCooldown(account);
 			return false;
 		}
@@ -1589,8 +1604,8 @@ export class AccountManager {
 		delete account.cooldownReason;
 	}
 
-	private isCircuitAvailable(account: ManagedAccount): boolean {
-		return getCircuitBreaker(getAccountCircuitKey(account)).isAvailable();
+	private isCircuitAvailable(account: ManagedAccount, now?: number): boolean {
+		return getCircuitBreaker(getAccountCircuitKey(account)).isAvailable(now);
 	}
 
 	/**

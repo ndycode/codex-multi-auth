@@ -112,17 +112,16 @@ export class HealthScoreTracker {
 		setNestedTrackerEntry(this.entries, accountKey, quotaKey, entry);
 	}
 
-	private applyPassiveRecovery(entry: HealthEntry): number {
-		const now = Date.now();
+	private applyPassiveRecovery(entry: HealthEntry, now = Date.now()): number {
 		const hoursSinceUpdate = (now - entry.lastUpdated) / (1000 * 60 * 60);
 		const recovery = hoursSinceUpdate * this.config.passiveRecoveryPerHour;
 		return Math.min(entry.score + recovery, this.config.maxScore);
 	}
 
-	getScore(accountKey: TrackerKey, quotaKey?: string): number {
+	getScore(accountKey: TrackerKey, quotaKey?: string, now = Date.now()): number {
 		const entry = this.getEntry(accountKey, quotaKey);
 		if (!entry) return this.config.maxScore;
-		return this.applyPassiveRecovery(entry);
+		return this.applyPassiveRecovery(entry, now);
 	}
 
 	getConsecutiveFailures(accountKey: TrackerKey, quotaKey?: string): number {
@@ -254,17 +253,16 @@ export class TokenBucketTracker {
 		setNestedTrackerEntry(this.buckets, accountKey, quotaKey, entry);
 	}
 
-	private refillTokens(entry: TokenBucketEntry): number {
-		const now = Date.now();
+	private refillTokens(entry: TokenBucketEntry, now = Date.now()): number {
 		const minutesSinceRefill = (now - entry.lastRefill) / (1000 * 60);
 		const tokensToAdd = minutesSinceRefill * this.config.tokensPerMinute;
 		return Math.min(entry.tokens + tokensToAdd, this.config.maxTokens);
 	}
 
-	getTokens(accountKey: TrackerKey, quotaKey?: string): number {
+	getTokens(accountKey: TrackerKey, quotaKey?: string, now = Date.now()): number {
 		const entry = this.getEntry(accountKey, quotaKey);
 		if (!entry) return this.config.maxTokens;
-		return this.refillTokens(entry);
+		return this.refillTokens(entry, now);
 	}
 
 	/** Milliseconds until the bucket next reaches one token; 0 when one is available. */
@@ -520,8 +518,8 @@ export function selectHybridAccount(
 		firstAvailable ??= account;
 
 		const trackerKey = account.trackerKey ?? account.index;
-		const health = resolvedHealthTracker.getScore(trackerKey, resolvedQuotaKey);
-		const tokens = resolvedTokenTracker.getTokens(trackerKey, resolvedQuotaKey);
+		const health = resolvedHealthTracker.getScore(trackerKey, resolvedQuotaKey, now);
+		const tokens = resolvedTokenTracker.getTokens(trackerKey, resolvedQuotaKey, now);
 		const hoursSinceUsed = (now - account.lastUsed) / (1000 * 60 * 60);
 
 		const capabilityBoost =
@@ -564,8 +562,8 @@ export function selectHybridAccount(
 
 	if (bestAccount) {
 		const trackerKey = bestAccount.trackerKey ?? bestAccount.index;
-		const health = resolvedHealthTracker.getScore(trackerKey, resolvedQuotaKey);
-		const tokens = resolvedTokenTracker.getTokens(trackerKey, resolvedQuotaKey);
+		const health = resolvedHealthTracker.getScore(trackerKey, resolvedQuotaKey, now);
+		const tokens = resolvedTokenTracker.getTokens(trackerKey, resolvedQuotaKey, now);
 		log.debug("Selected account", {
 			index: bestAccount.index,
 			health: Math.round(health),
