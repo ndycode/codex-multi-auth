@@ -30,6 +30,8 @@ const LOCK_RETRYABLE_FS_CODES = new Set(["EACCES", "EBUSY", "EEXIST", "EPERM"]);
 const LOCK_STALE_MS = 30_000;
 const LOCK_MAX_WAIT_MS = 10_000;
 let appendQueue: Promise<void> = Promise.resolve();
+const preparedUsageDirs = new Set<string>();
+const PREPARED_USAGE_DIRS_MAX_ENTRIES = 128;
 
 const VALID_SOURCES = new Set<UsageLedgerSource>([
 	"runtime-proxy",
@@ -185,6 +187,22 @@ async function acquireAppendLock(lockPath: string): Promise<() => Promise<void>>
 	}
 }
 
+
+function markUsageDirPrepared(dir: string): void {
+	preparedUsageDirs.delete(dir);
+	preparedUsageDirs.add(dir);
+	const oldest = preparedUsageDirs.size > PREPARED_USAGE_DIRS_MAX_ENTRIES
+		? preparedUsageDirs.keys().next().value
+		: undefined;
+	if (oldest !== undefined) preparedUsageDirs.delete(oldest);
+}
+
+async function ensureUsageDir(dir: string): Promise<void> {
+	if (preparedUsageDirs.has(dir)) return;
+	await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+	markUsageDirPrepared(dir);
+}
+
 async function appendFileWithRetry(path: string, line: string): Promise<void> {
 	const release = await acquireAppendLock(`${path}.lock`);
 	let lastError: unknown;
@@ -270,8 +288,18 @@ export async function appendUsageLedgerRow(
 	const { dir, current } = getUsageLedgerPaths();
 	const line = usageRowToJsonLine(row);
 	await runWithAppendQueue(async () => {
-		await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-		await appendFileWithRetry(current, line);
+		await ensureUsageDir(dir);
+		try {
+			await appendFileWithRetry(current, line);
+		} catch (error) {
+			if (!isMissingFileError(error)) throw error;
+			// The directory may have been removed after this process prepared it.
+			// Re-create once, then surface any remaining failure unchanged.
+			preparedUsageDirs.delete(dir);
+			await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+			markUsageDirPrepared(dir);
+			await appendFileWithRetry(current, line);
+		}
 	});
 	return row;
 }
@@ -553,7 +581,9 @@ export async function rotateUsageLedger(options: {
 } = {}): Promise<string | null> {
 	const { dir, current } = getUsageLedgerPaths();
 	return runWithAppendQueue(async () => {
+		// Rotation must recreate a directory removed after this process prepared it.
 		await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+		markUsageDirPrepared(dir);
 		const release = await acquireAppendLock(`${current}.lock`);
 		try {
 			if (!existsSync(current)) {
@@ -581,4 +611,5 @@ export async function rotateUsageLedger(options: {
 
 export function resetUsageLedgerQueueForTests(): void {
 	appendQueue = Promise.resolve();
+	preparedUsageDirs.clear();
 }
