@@ -6,6 +6,41 @@ import { getCodexMultiAuthDir } from "../runtime-paths.js";
 export const FIRST_RUN_MARKER_FILE = "first-run-setup.json";
 export const FIRST_RUN_MARKER_VERSION = 2;
 
+const TRUE_VALUES = new Set(["1", "true", "yes"]);
+const FALSE_VALUES = new Set(["0", "false", "no"]);
+const CI_ENV_KEYS = [
+	"CI",
+	"GITHUB_ACTIONS",
+	"GITLAB_CI",
+	"CIRCLECI",
+	"BUILDKITE",
+	"TF_BUILD",
+	"TEAMCITY_VERSION",
+	"JENKINS_URL",
+	"TRAVIS",
+	"APPVEYOR",
+	"BITBUCKET_BUILD_NUMBER",
+];
+
+export function readOptionalBoolean(value: string | undefined): boolean | null {
+	if (value === undefined || value.trim().length === 0) return null;
+	const normalized = value.trim().toLowerCase();
+	if (TRUE_VALUES.has(normalized)) return true;
+	if (FALSE_VALUES.has(normalized)) return false;
+	return null;
+}
+
+function isEnabledEnvFlag(env: NodeJS.ProcessEnv, key: string): boolean {
+	const value = env[key];
+	if (value === undefined || value.trim().length === 0) return false;
+	return readOptionalBoolean(value) !== false;
+}
+
+export function isCiEnvironment(env: NodeJS.ProcessEnv = process.env): boolean {
+	if (readOptionalBoolean(env.npm_config_ignore_scripts) === true) return true;
+	return CI_ENV_KEYS.some((key) => isEnabledEnvFlag(env, key));
+}
+
 /**
  * Cheap steady-state check used by the lightweight bin fast path. A missing,
  * unreadable, or pre-current marker falls back to the full CLI dispatcher,
@@ -43,5 +78,9 @@ export function isInstalledPackageContext(
 }
 
 export function isFirstRunSetupSettled(): boolean {
-	return hasCurrentFirstRunMarker() || !isInstalledPackageContext();
+	return (
+		hasCurrentFirstRunMarker() ||
+		!isInstalledPackageContext() ||
+		isCiEnvironment()
+	);
 }

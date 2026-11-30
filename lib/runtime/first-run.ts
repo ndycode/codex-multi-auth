@@ -31,28 +31,14 @@ import { bindCodexAppRuntimeRotation, getAppBindStatus } from "./app-bind.js";
 import {
 	FIRST_RUN_MARKER_FILE,
 	FIRST_RUN_MARKER_VERSION,
+	isCiEnvironment,
 	isInstalledPackageContext,
+	readOptionalBoolean,
 } from "./first-run-state.js";
 
-export { FIRST_RUN_MARKER_VERSION, isInstalledPackageContext };
+export { FIRST_RUN_MARKER_VERSION, isCiEnvironment, isInstalledPackageContext };
 
 const log = createLogger("first-run");
-
-const TRUE_VALUES = new Set(["1", "true", "yes"]);
-const FALSE_VALUES = new Set(["0", "false", "no"]);
-const CI_ENV_KEYS = [
-	"CI",
-	"GITHUB_ACTIONS",
-	"GITLAB_CI",
-	"CIRCLECI",
-	"BUILDKITE",
-	"TF_BUILD",
-	"TEAMCITY_VERSION",
-	"JENKINS_URL",
-	"TRAVIS",
-	"APPVEYOR",
-	"BITBUCKET_BUILD_NUMBER",
-];
 
 export type FirstRunStepStatus = "completed" | "skipped" | "failed";
 
@@ -94,25 +80,6 @@ export interface FirstRunSetupDeps {
 	enforceAuthStore?: () => Promise<FirstRunStepStatus>;
 	notify?: (message: string) => void;
 	now?: () => number;
-}
-
-function readOptionalBoolean(value: string | undefined): boolean | null {
-	if (value === undefined || value.trim().length === 0) return null;
-	const normalized = value.trim().toLowerCase();
-	if (TRUE_VALUES.has(normalized)) return true;
-	if (FALSE_VALUES.has(normalized)) return false;
-	return null;
-}
-
-function isEnabledEnvFlag(env: NodeJS.ProcessEnv, key: string): boolean {
-	const value = env[key];
-	if (value === undefined || value.trim().length === 0) return false;
-	return readOptionalBoolean(value) !== false;
-}
-
-export function isCiEnvironment(env: NodeJS.ProcessEnv = process.env): boolean {
-	if (readOptionalBoolean(env.npm_config_ignore_scripts) === true) return true;
-	return CI_ENV_KEYS.some((key) => isEnabledEnvFlag(env, key));
 }
 
 function directoryContainsEntryWithPrefix(
