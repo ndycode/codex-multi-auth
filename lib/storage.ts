@@ -2897,6 +2897,23 @@ export async function withFlaggedStorageTransaction<T>(
  * @param storage - Account storage data to save
  * @throws StorageError with platform-aware hints on failure
  */
+function setCloneProperty(
+	clone: Record<string, unknown>,
+	key: string,
+	value: unknown,
+): void {
+	if (key === "__proto__") {
+		Object.defineProperty(clone, key, {
+			value,
+			writable: true,
+			enumerable: true,
+			configurable: true,
+		});
+		return;
+	}
+	clone[key] = value;
+}
+
 function cloneJsonCompatibleValue<T>(value: T): T {
 	if (value === null || typeof value !== "object") return value;
 	if (Array.isArray(value)) {
@@ -2913,7 +2930,7 @@ function cloneJsonCompatibleValue<T>(value: T): T {
 	}
 	const clone = Object.create(prototype) as Record<string, unknown>;
 	for (const key of Object.keys(source)) {
-		clone[key] = cloneJsonCompatibleValue(source[key]);
+		setCloneProperty(clone, key, cloneJsonCompatibleValue(source[key]));
 	}
 	return clone as T;
 }

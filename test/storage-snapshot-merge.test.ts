@@ -1,7 +1,17 @@
 import { expect, it } from "vitest";
 import { mergeAccountSnapshot } from "../lib/storage/snapshot-merge.js";
+import { cloneTrackedAccountStorage } from "../lib/storage.js";
 import type { AccountStorageV3 } from "../lib/storage/public-types.js";
 const fixture = (): AccountStorageV3 => ({ version: 3, activeIndex: 0, accounts: [{ recordId: "a", accountId: "a", refreshToken: "fixture-a", addedAt: 1, lastUsed: 1, workspaces: [{ id: "personal", enabled: true }, { id: "business", enabled: true }], currentWorkspaceIndex: 0 }] });
+
+it("preserves own __proto__ data keys when cloning tracked storage", () => {
+    type LegacyStorage = AccountStorageV3 & { legacyMetadata?: Record<string, unknown> };
+    const storage = fixture() as LegacyStorage;
+    storage.legacyMetadata = JSON.parse('{"__proto__":{"source":"legacy"}}') as Record<string, unknown>;
+    const cloned = cloneTrackedAccountStorage(storage) as LegacyStorage;
+    expect(Object.prototype.hasOwnProperty.call(cloned.legacyMetadata, "__proto__")).toBe(true);
+    expect((cloned.legacyMetadata as Record<string, unknown>).__proto__).toEqual({ source: "legacy" });
+});
 it("preserves independently added accounts and workspace edits during an old runtime save", () => {
     const base = fixture(), disk = structuredClone(base), local = structuredClone(base);
     disk.accounts.push({ recordId: "b", accountId: "b", refreshToken: "fixture-b", addedAt: 2, lastUsed: 2 });
