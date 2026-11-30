@@ -85,11 +85,12 @@ export function chooseTranscriptionAccount(params: {
 		if (fallback) return fallback;
 	}
 
-	let candidates = accountManager.getAccountsSnapshot().filter((account) =>
+	const accountSnapshot = accountManager.getAccountsSnapshot();
+	let candidates = accountSnapshot.filter((account) =>
 		credentialReason(account.index) === null,
 	);
 	if (!candidates.length) {
-		for (const account of accountManager.getAccountsSnapshot()) {
+		for (const account of accountSnapshot) {
 			const reason = credentialReason(account.index);
 			if (reason) skipReasons?.set(account.index, reason);
 		}
@@ -157,6 +158,8 @@ export function chooseAccount(params: {
 	stickyBoostByAccount?: Record<number, number>;
 	pidOffsetEnabled?: boolean;
 	schedulingStrategy?: "hybrid" | "sequential";
+	/** Internal recursive-pass snapshot; selection is synchronous, so one copy is consistent. */
+	accountSnapshot?: ManagedAccount[];
 	/**
 	 * Admit a pinned account that is only blocked by its own cooldown.
 	 *
@@ -201,18 +204,20 @@ export function chooseAccount(params: {
 
  const fallbackPin = params.fallbackPinnedIndex;
  const quotaByAccount = params.subscriptionQuotaByAccount;
- const hasNonReserve = quotaByAccount && accountManager.getAccountsSnapshot().some(a =>
+ let accountSnapshot = params.accountSnapshot;
+ const getAccountSnapshot = () => accountSnapshot ??= accountManager.getAccountsSnapshot();
+ const hasNonReserve = quotaByAccount && getAccountSnapshot().some(a =>
   a.enabled !== false && !attemptedIndexes.has(a.index) && !policy?.blockedAccountIndexes.has(a.index) &&
   !accountManager.getAccountRuntimeSkipReason(a.index,family,model) && !quotaByAccount[a.index]?.exhausted && !usesSubscriptionReserve(quotaByAccount[a.index]));
  if (pinnedIndex === null && typeof fallbackPin === "number" && !attemptedIndexes.has(fallbackPin) &&
   !quotaByAccount?.[fallbackPin]?.exhausted && !(hasNonReserve && usesSubscriptionReserve(quotaByAccount?.[fallbackPin]))) {
-  const selected = chooseAccount({...params, pinnedIndex: fallbackPin, allowPinnedCooldown: false});
+  const selected = chooseAccount({...params, pinnedIndex: fallbackPin, allowPinnedCooldown: false, accountSnapshot: getAccountSnapshot()});
   if (selected) return selected;
  }
 
 	if (pinnedIndex === null && policy?.priorityByAccount) {
 		const priorities = policy.priorityByAccount;
-		let candidates = accountManager.getAccountsSnapshot().filter(account => {
+		let candidates = getAccountSnapshot().filter(account => {
 			if (account.enabled === false || attemptedIndexes.has(account.index) || policy.blockedAccountIndexes.has(account.index)) return false;
 			const reason = accountManager.getAccountRuntimeSkipReason(account.index, family, model);
 			if (reason) skipReasons?.set(account.index, reason);
@@ -256,7 +261,7 @@ export function chooseAccount(params: {
 				blockedAccountIndexes: new Set([
 					...policy.blockedAccountIndexes,
 					// A retry alone must not make a healthy sequential primary unusable.
-					...accountManager.getAccountsSnapshot().filter(a => !tierIndexes.has(a.index) && (
+					...getAccountSnapshot().filter(a => !tierIndexes.has(a.index) && (
 						schedulingStrategy !== "sequential" || !attemptedIndexes.has(a.index) ||
 						quotaByAccount?.[a.index]?.exhausted ||
 						(hasNonReserve && usesSubscriptionReserve(quotaByAccount?.[a.index]))
@@ -265,6 +270,7 @@ export function chooseAccount(params: {
 			},
 			fallbackPinnedIndex: null,
 			pinnedIndex: typeof preferred === "number" && tierIndexes.has(preferred) ? preferred : null,
+			accountSnapshot: getAccountSnapshot(),
 		});
 		if (selected && schedulingStrategy === "sequential") selected.lastUsed = now;
 		return selected;
@@ -345,6 +351,7 @@ export function chooseAccount(params: {
 			policy,
 			skipReasons,
 			advanceActivePointer: false,
+			accountSnapshot,
 		});
 	}
 
@@ -405,6 +412,7 @@ export function chooseAccount(params: {
 		attemptedIndexes,
 		policy,
 		skipReasons,
+		accountSnapshot,
 	});
 }
 
@@ -435,6 +443,7 @@ function chooseLinearScanFallback(params: {
 	policy: RuntimePolicyDecision | null;
 	skipReasons?: Map<number, string>;
 	advanceActivePointer?: boolean;
+	accountSnapshot?: ManagedAccount[];
 }): ManagedAccount | null {
 	const {
 		accountManager,
@@ -444,9 +453,10 @@ function chooseLinearScanFallback(params: {
 		policy,
 		skipReasons,
 		advanceActivePointer = true,
+		accountSnapshot = accountManager.getAccountsSnapshot(),
 	} = params;
 
-	for (const account of accountManager.getAccountsSnapshot()) {
+	for (const account of accountSnapshot) {
 		if (attemptedIndexes.has(account.index)) {
 			skipReasons?.set(account.index, "already-attempted");
 			continue;
