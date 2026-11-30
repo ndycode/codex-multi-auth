@@ -389,6 +389,28 @@ describe("preemptive quota scheduler", () => {
 		});
 	});
 
+	it("drops an expired reset when fresh usage replaces the window", () => {
+		const merged = mergeQuotaSchedulerSnapshotWindows({
+			status: 200,
+			primary: { usedPercent: 99, windowMinutes: 300, resetAtMs: 4_000 },
+			secondary: {},
+			updatedAt: 1_000,
+		}, {
+			status: 200,
+			primary: { usedPercent: 96 },
+			secondary: {},
+			updatedAt: 5_000,
+		});
+		const scheduler = new PreemptiveQuotaScheduler({
+			remainingPercentThresholdPrimary: 5,
+			maxDeferralMs: 30_000,
+		});
+		scheduler.update("acc:model", merged);
+
+		expect(merged.primary.resetAtMs).toBeUndefined();
+		expect(scheduler.getDeferral("acc:model", 5_100).waitMs).toBe(30_000);
+	});
+
 	it("keeps short primary-slot windows on the 5h threshold", () => {
 		const scheduler = new PreemptiveQuotaScheduler({
 			remainingPercentThresholdPrimary: 5,

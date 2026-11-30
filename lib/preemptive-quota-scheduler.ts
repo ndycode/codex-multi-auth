@@ -189,11 +189,20 @@ export function mergeQuotaSchedulerSnapshotWindows(
 	const mergeWindow = (
 		previousWindow: QuotaSchedulerWindow | undefined,
 		currentWindow: QuotaSchedulerWindow,
-	): QuotaSchedulerWindow => ({
-		usedPercent: currentWindow.usedPercent ?? previousWindow?.usedPercent,
-		windowMinutes: currentWindow.windowMinutes ?? previousWindow?.windowMinutes,
-		resetAtMs: currentWindow.resetAtMs ?? previousWindow?.resetAtMs,
-	});
+	): QuotaSchedulerWindow => {
+		const previousResetAtMs = previousWindow?.resetAtMs;
+		const carryPreviousReset =
+			typeof previousResetAtMs === "number" &&
+			// Fresh usage without a reset timestamp belongs to the current
+			// window. An expired reset only remains useful as a staleness marker
+			// when the frame carried no usage replacement at all.
+			(currentWindow.usedPercent === undefined || previousResetAtMs > current.updatedAt);
+		return {
+			usedPercent: currentWindow.usedPercent ?? previousWindow?.usedPercent,
+			windowMinutes: currentWindow.windowMinutes ?? previousWindow?.windowMinutes,
+			resetAtMs: currentWindow.resetAtMs ?? (carryPreviousReset ? previousResetAtMs : undefined),
+		};
+	};
 	return {
 		...current,
 		primary: mergeWindow(previous?.primary, current.primary),
