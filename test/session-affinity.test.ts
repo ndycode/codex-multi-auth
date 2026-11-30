@@ -42,6 +42,32 @@ describe("SessionAffinityStore", () => {
 	});
 
 
+	it("treats response-id updates as most recent when evicting at capacity", () => {
+		const store = new SessionAffinityStore({ ttlMs: 60_000, maxEntries: 2 });
+		store.remember("s1", 0, 1_000);
+		store.remember("s2", 1, 2_000);
+		store.updateLastResponseId("s1", "response-1", 3_000);
+		store.remember("s3", 2, 4_000);
+
+		expect(store.getPreferredAccountIndex("s1", 4_100)).toBe(0);
+		expect(store.getPreferredAccountIndex("s2", 4_100)).toBeNull();
+		expect(store.getPreferredAccountIndex("s3", 4_100)).toBe(2);
+	});
+
+	it("does not refresh eviction recency for a rejected older write version", () => {
+		const store = new SessionAffinityStore({ ttlMs: 60_000, maxEntries: 2 });
+		store.rememberWithVersion("s1", 0, 1_000, 10);
+		store.rememberWithVersion("s2", 1, 2_000, 11);
+		store.updateLastResponseId("s1", "response-1", 3_000, 9);
+
+		expect(store.getLastResponseId("s1", 3_100)).toBeNull();
+		store.remember("s3", 2, 4_000);
+
+		expect(store.getPreferredAccountIndex("s1", 4_100)).toBeNull();
+		expect(store.getPreferredAccountIndex("s2", 4_100)).toBe(1);
+		expect(store.getPreferredAccountIndex("s3", 4_100)).toBe(2);
+	});
+
 	it("preserves insertion-order eviction when updated timestamps tie", () => {
 		const store = new SessionAffinityStore({ ttlMs: 60_000, maxEntries: 2 });
 		store.remember("s1", 0, 1_000);
