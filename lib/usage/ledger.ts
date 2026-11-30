@@ -604,10 +604,27 @@ export async function readUsageLedgerRows(
 	query: UsageLedgerQuery = {},
 ): Promise<UsageLedgerRow[]> {
 	const rows: UsageLedgerRow[] = [];
-	for (const file of await listLedgerFiles(query.includeArchives === true)) {
+	const includeArchives = query.includeArchives === true;
+	const { current } = getUsageLedgerPaths();
+	const pendingFiles = await listLedgerFiles(includeArchives);
+	const queuedFiles = new Set(pendingFiles);
+	for (let index = 0; index < pendingFiles.length; index += 1) {
+		const file = pendingFiles[index]!;
 		try {
 			rows.push(...(await readUsageLedgerFileRows(file)).map(cloneUsageLedgerRow));
 		} catch (error) {
+			if (includeArchives && file === current && isMissingFileError(error)) {
+				// Rotation renames the active file atomically. If that rename lands
+				// after the initial directory scan, the active path disappears before
+				// it can be read while the new archive was never queued. Rescan once
+				// for each such miss and append newly discovered files so rotated
+				// usage is not silently dropped from budget/report queries.
+				for (const candidate of await listLedgerFiles(true)) {
+					if (queuedFiles.has(candidate)) continue;
+					queuedFiles.add(candidate);
+					pendingFiles.push(candidate);
+				}
+			}
 			logWarn(
 				`Failed to read usage ledger ${basename(file)}: ${
 					error instanceof Error ? error.message : String(error)

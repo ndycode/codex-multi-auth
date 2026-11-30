@@ -247,6 +247,48 @@ describe("usage ledger core", () => {
 		expect(ids).not.toContain(appended.id);
 	});
 
+	it("rescans archives when rotation hides the active ledger mid-read", async () => {
+		const { getUsageLedgerPaths, readUsageLedgerRows } = await import("../lib/usage/index.js");
+		const { dir, current } = getUsageLedgerPaths();
+		await fs.mkdir(dir, { recursive: true });
+		await fs.writeFile(current, `${JSON.stringify({
+			version: 1,
+			id: "rotated-during-read",
+			createdAt: 1,
+			source: "runtime-proxy",
+			operation: "responses",
+			outcome: "success",
+			model: "gpt-5",
+			projectKey: null,
+			account: null,
+			requestId: null,
+			statusCode: 200,
+			errorCode: null,
+			durationMs: 1,
+			tokens: { inputTokens: 1, outputTokens: 1, cachedInputTokens: 0, reasoningTokens: 0, totalTokens: 2 },
+			costUsd: 0,
+		})}
+`);
+		const originalStat = fs.stat;
+		const statSpy = vi.spyOn(fs, "stat");
+		statSpy.mockImplementationOnce(async (path, options) => {
+			if (String(path) === current) {
+				await fs.rename(current, join(dir, "usage-ledger.20240101T000000000Z.jsonl"));
+				const error = new Error("missing") as NodeJS.ErrnoException;
+				error.code = "ENOENT";
+				throw error;
+			}
+			return originalStat(path, options);
+		});
+		try {
+			expect((await readUsageLedgerRows({ includeArchives: true })).map((row) => row.id)).toEqual([
+				"rotated-during-read",
+			]);
+		} finally {
+			statSpy.mockRestore();
+		}
+	});
+
 	it("keeps cached archived rows usable when a scan exceeds the cache capacity", async () => {
 		const { getUsageLedgerPaths, readUsageLedgerRows } = await import("../lib/usage/index.js");
 		const { dir, current } = getUsageLedgerPaths();
