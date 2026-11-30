@@ -52,15 +52,19 @@ let usagePrinted = false;
 
 if (isUsageRequest) {
 	// Help output is static, but the full dispatcher eagerly imports every command
-	// module. Load just the help module when it is available; partial test/install
-	// trees fall through to the dispatcher-compatible path below.
+	// module. Use the lightweight path only when first-run setup is complete or
+	// irrelevant; a missing/stale durable-install marker falls through for setup.
+	const firstRunStateSpecifier = "../dist/lib/runtime/first-run-state.js";
 	const helpModuleSpecifier = "../dist/lib/codex-manager/help.js";
 	try {
-		const { printUsage } = await import(helpModuleSpecifier);
-		if (typeof printUsage === "function") {
-			printUsage();
-			process.exitCode = 0;
-			usagePrinted = true;
+		const { isFirstRunSetupSettled } = await import(firstRunStateSpecifier);
+		if (typeof isFirstRunSetupSettled === "function" && isFirstRunSetupSettled()) {
+			const { printUsage } = await import(helpModuleSpecifier);
+			if (typeof printUsage === "function") {
+				printUsage();
+				process.exitCode = 0;
+				usagePrinted = true;
+			}
 		}
 	} catch {
 		// Fall through to the full dispatcher in partial install/test trees.
