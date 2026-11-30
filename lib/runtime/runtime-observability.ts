@@ -157,12 +157,43 @@ function normalizeInferenceTimes(value: unknown): Record<string, number> {
   .sort((a,b)=>b[1]-a[1]).slice(0,1000));
 }
 
+const inferenceTimesNormalized = Symbol("inferenceTimesNormalized");
+type InferenceTimes = Record<string, number> & { [inferenceTimesNormalized]?: true };
+
+function updatedInferenceTimes(value: unknown, accountKey: string, at: number): Record<string, number> {
+	// A replacement object is normalized once; afterwards this bounded in-memory
+	// record can be updated in place instead of sorting all 1000 entries again.
+	const candidate = value && typeof value === "object" && !Array.isArray(value)
+		? value as InferenceTimes
+		: undefined;
+	const trusted = candidate?.[inferenceTimesNormalized] === true;
+	const times = trusted ? candidate : normalizeInferenceTimes(candidate) as InferenceTimes;
+	if (!trusted) {
+		Object.defineProperty(times, inferenceTimesNormalized, { value: true });
+	}
+	times[accountKey] = Math.max(times[accountKey] ?? 0, at);
+	let size = Object.keys(times).length;
+	while (size > 1000) {
+		let oldestKey: string | undefined;
+		let oldest = Number.POSITIVE_INFINITY;
+		for (const key in times) {
+			const timestamp = times[key] ?? Number.POSITIVE_INFINITY;
+			if (timestamp < oldest) {
+				oldest = timestamp;
+				oldestKey = key;
+			}
+		}
+		if (!oldestKey) break;
+		delete times[oldestKey];
+		size -= 1;
+	}
+	return times;
+}
+
 export function recordRuntimeInferenceRequest(accountKey: string, at: number): void {
  if (!/^sha256:[a-f0-9]{64}$/.test(accountKey) || !Number.isFinite(at) || at <= 0) return;
  mutateRuntimeObservabilitySnapshot(snapshot => {
-  const times = normalizeInferenceTimes(snapshot.lastInferenceRequestAtByAccount);
-  times[accountKey] = Math.max(times[accountKey] ?? 0, at);
-  snapshot.lastInferenceRequestAtByAccount = normalizeInferenceTimes(times);
+  snapshot.lastInferenceRequestAtByAccount = updatedInferenceTimes(snapshot.lastInferenceRequestAtByAccount, accountKey, at);
  });
  if (PERSIST_RUNTIME_SNAPSHOT) inferenceActivity.record(accountKey, at);
 }
