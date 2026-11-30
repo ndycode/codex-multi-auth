@@ -27,14 +27,17 @@ export function createNativeAccountStorageReader(read?: () => Promise<AccountSto
                     const info = await stat(path);
                     nextSignature = `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`;
                     if (cached && nextSignature === signature && Date.now() - Math.max(info.mtimeMs, info.ctimeMs) > 2000) {
+                        // Clone and overlay once per cache hit. syncNativeLogin only reads
+                        // the overlaid candidate; every return path needs the same copy.
+                        const overlaid = await applyPendingAuth(path, cloneTrackedAccountStorage(cached));
                         let adopted = false;
-                        try { adopted = path === getStoragePath() && await syncNativeLogin(await applyPendingAuth(path, cloneTrackedAccountStorage(cached)) ?? cached); } catch { /* Keep the verified cached pool when adoption is temporarily unavailable. */ }
+                        try { adopted = path === getStoragePath() && overlaid !== null && await syncNativeLogin(overlaid); } catch { /* Keep the verified cached pool when adoption is temporarily unavailable. */ }
                         if (adopted) {
                             cached = null;
                         } else {
                         lastSuccess = Date.now();
                         // The pending journal can change without touching the primary.
-                        return { storage: await applyPendingAuth(path, cloneTrackedAccountStorage(cached)), verified: true };
+                        return { storage: overlaid, verified: true };
                         }
                     }
                 }
