@@ -221,20 +221,36 @@ describe("codex-multi-auth bin wrapper", () => {
 		expect(result.stdout).toContain("FAST_FEATURES:1:Fast feature");
 	});
 
-	it("falls back to the full manager for lightweight commands with locale overrides", () => {
+	it.each([
+		["equals form", ["--locale=en"]],
+		["separate value form", ["--locale", "en"]],
+	])("falls back to the full manager for locale overrides in %s", (_label, localeArgs) => {
 		const fixtureRoot = createWrapperFixture();
 		const distLibDir = join(fixtureRoot, "dist", "lib");
 		mkdirSync(join(distLibDir, "runtime"), { recursive: true });
+		mkdirSync(join(distLibDir, "codex-manager", "commands"), { recursive: true });
 		writeFileSync(
 			join(distLibDir, "runtime", "first-run-state.js"),
 			"export function isFirstRunSetupSettled() { return true; }\n",
 			"utf8",
 		);
-		writeRuntimeArgAssertion(fixtureRoot, ["auth", "features", "--locale=en"]);
+		writeFileSync(
+			join(distLibDir, "codex-manager", "commands", "features.js"),
+			[
+				"export const IMPLEMENTED_FEATURES = [];",
+				"export function runFeaturesCommand() {",
+				"	console.log('LIGHTWEIGHT_SHOULD_NOT_RUN');",
+				"	return 99;",
+				"}",
+			].join("\n"),
+			"utf8",
+		);
+		writeRuntimeArgAssertion(fixtureRoot, ["auth", "features", ...localeArgs]);
 
-		const result = runWrapper(fixtureRoot, ["auth", "features", "--locale=en"]);
+		const result = runWrapper(fixtureRoot, ["auth", "features", ...localeArgs]);
 
 		expect(result.status).toBe(0);
+		expect(result.stdout).not.toContain("LIGHTWEIGHT_SHOULD_NOT_RUN");
 	});
 
 	it("lets login use the standalone auth shortcut", () => {
