@@ -1,6 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { InputItem } from "../lib/types.js";
 
+const HOST_PROMPT = "HOST CODEX PROMPT FIXTURE TEXT";
+vi.mock("../lib/prompts/host-codex-prompt.js", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../lib/prompts/host-codex-prompt.js")>();
+	return {
+		...actual,
+		getHostCodexPrompt: async () => HOST_PROMPT,
+	};
+});
+
 interface LogCall {
 	level: string;
 	message: string;
@@ -9,6 +18,8 @@ interface LogCall {
 async function loadTransformerWithLogging(env: Record<string, string>) {
 	vi.resetModules();
 	vi.unstubAllEnvs();
+	vi.stubEnv("DEBUG_CODEX_PLUGIN", "0");
+	vi.stubEnv("ENABLE_PLUGIN_REQUEST_LOGGING", "0");
 	for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
 	const logger = await import("../lib/logger.js");
 	const calls: LogCall[] = [];
