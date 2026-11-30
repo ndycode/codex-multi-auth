@@ -36,7 +36,10 @@ const PREPARED_USAGE_DIRS_MAX_ENTRIES = 128;
 
 interface UsageLedgerFileCacheEntry {
 	signature: string;
+	dev: number;
+	ino: number;
 	size: number;
+	endsWithNewline: boolean;
 	rows: UsageLedgerRow[];
 }
 
@@ -218,6 +221,8 @@ async function ensureUsageDir(dir: string): Promise<void> {
 
 interface UsageLedgerAppendFileResult {
 	afterSignature: string | null;
+	afterDev: number | null;
+	afterIno: number | null;
 	afterSize: number | null;
 }
 
@@ -248,6 +253,8 @@ async function appendFileWithRetry(path: string, line: string): Promise<UsageLed
 					: null;
 				return {
 					afterSignature: afterStats ? usageLedgerFileSignature(afterStats) : null,
+					afterDev: afterStats?.dev ?? null,
+					afterIno: afterStats?.ino ?? null,
 					afterSize: afterStats?.size ?? null,
 				};
 			} catch (error) {
@@ -322,14 +329,20 @@ function updateUsageLedgerCacheAfterAppend(
 	const cached = usageLedgerFileCache.get(file);
 	if (
 		!cached ||
+		!cached.endsWithNewline ||
 		!result.afterSignature ||
+		result.afterDev !== cached.dev ||
+		result.afterIno !== cached.ino ||
 		result.afterSize !== cached.size + Buffer.byteLength(line, "utf8")
 	) {
 		return;
 	}
 	cacheUsageLedgerRows(file, {
 		signature: result.afterSignature,
+		dev: cached.dev,
+		ino: cached.ino,
 		size: result.afterSize,
+		endsWithNewline: true,
 		rows: [...cached.rows, cloneUsageLedgerRow(row)],
 	});
 }
@@ -555,7 +568,14 @@ async function readUsageLedgerFileRows(file: string): Promise<UsageLedgerRow[]> 
 	// sees the newer stat and reparses. This keeps cache maintenance correct
 	// without turning read-only reports into lock-taking writers.
 	if (Buffer.byteLength(content, "utf8") === stats.size) {
-		cacheUsageLedgerRows(file, { signature, size: stats.size, rows });
+		cacheUsageLedgerRows(file, {
+			signature,
+			dev: stats.dev,
+			ino: stats.ino,
+			size: stats.size,
+			endsWithNewline: content.length === 0 || content.endsWith("\n"),
+			rows,
+		});
 	}
 	return rows;
 }

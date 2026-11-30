@@ -166,6 +166,87 @@ describe("usage ledger core", () => {
 		expect((await readUsageLedgerRows()).map((row) => row.id)).toContain("external-row");
 	});
 
+	it("does not extend stale rows after ledger rotation recreates the current file", async () => {
+		const { appendUsageLedgerRow, getUsageLedgerPaths, readUsageLedgerRows } = await import("../lib/usage/index.js");
+		const makeLine = (id: string) => `${JSON.stringify({
+			version: 1,
+			id,
+			createdAt: 1,
+			source: "runtime-proxy",
+			operation: "responses",
+			outcome: "success",
+			model: "gpt-5",
+			projectKey: null,
+			account: null,
+			requestId: null,
+			statusCode: 200,
+			errorCode: null,
+			durationMs: 1,
+			tokens: { inputTokens: 1, outputTokens: 1, cachedInputTokens: 0, reasoningTokens: 0, totalTokens: 2 },
+			costUsd: 0,
+		})}
+`;
+		const { dir, current } = getUsageLedgerPaths();
+		await fs.mkdir(dir, { recursive: true });
+		const firstLine = makeLine("rotated-row");
+		await fs.writeFile(current, firstLine);
+		await readUsageLedgerRows({ includeArchives: true });
+		await fs.rename(current, join(dir, "usage-ledger.20240101T000000000Z.jsonl"));
+
+		let replacementId = "r";
+		while (makeLine(replacementId).length < firstLine.length) {
+			replacementId += "x";
+		}
+		expect(makeLine(replacementId).length).toBe(firstLine.length);
+		await fs.writeFile(current, makeLine(replacementId));
+		const appended = await appendUsageLedgerRow({
+			source: "runtime-proxy",
+			operation: "responses",
+			outcome: "success",
+			model: "gpt-5.3-codex",
+		});
+
+		const rows = await readUsageLedgerRows({ includeArchives: true });
+		expect(rows.filter((row) => row.id === "rotated-row")).toHaveLength(1);
+		expect(rows.some((row) => row.id === replacementId)).toBe(true);
+		expect(rows.some((row) => row.id === appended.id)).toBe(true);
+	});
+
+	it("does not extend the cache onto an unterminated partial row", async () => {
+		const { appendUsageLedgerRow, getUsageLedgerPaths, readUsageLedgerRows } = await import("../lib/usage/index.js");
+		const partialLine = JSON.stringify({
+			version: 1,
+			id: "partial-row",
+			createdAt: 1,
+			source: "runtime-proxy",
+			operation: "responses",
+			outcome: "success",
+			model: "gpt-5",
+			projectKey: null,
+			account: null,
+			requestId: null,
+			statusCode: 200,
+			errorCode: null,
+			durationMs: 1,
+			tokens: { inputTokens: 1, outputTokens: 1, cachedInputTokens: 0, reasoningTokens: 0, totalTokens: 2 },
+			costUsd: 0,
+		});
+		const { dir, current } = getUsageLedgerPaths();
+		await fs.mkdir(dir, { recursive: true });
+		await fs.writeFile(current, partialLine);
+		expect((await readUsageLedgerRows()).map((row) => row.id)).toEqual(["partial-row"]);
+		const appended = await appendUsageLedgerRow({
+			source: "runtime-proxy",
+			operation: "responses",
+			outcome: "success",
+			model: "gpt-5.3-codex",
+		});
+
+		const ids = (await readUsageLedgerRows()).map((row) => row.id);
+		expect(ids).not.toContain("partial-row");
+		expect(ids).not.toContain(appended.id);
+	});
+
 	it("keeps cached archived rows usable when a scan exceeds the cache capacity", async () => {
 		const { getUsageLedgerPaths, readUsageLedgerRows } = await import("../lib/usage/index.js");
 		const { dir, current } = getUsageLedgerPaths();
