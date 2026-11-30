@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const readFileMock = vi.fn();
@@ -47,6 +48,33 @@ describe("runtime observability snapshot versioning", () => {
 		} else {
 			process.env.VITEST = originalVitestEnv;
 		}
+	});
+
+	it("keeps only the newest 1000 inference timestamps without resorting every update", async () => {
+		const mod = await import("../lib/runtime/runtime-observability.js");
+		const keyFor = (index: number) => `sha256:${createHash("sha256").update(String(index)).digest("hex")}`;
+		for (let index = 0; index <= 1000; index += 1) {
+			mod.recordRuntimeInferenceRequest(keyFor(index), index + 1);
+		}
+		const times = mod.getRuntimeObservabilitySnapshot().lastInferenceRequestAtByAccount ?? {};
+		expect(Object.keys(times)).toHaveLength(1000);
+		expect(times[keyFor(0)]).toBeUndefined();
+		expect(times[keyFor(1)]).toBe(2);
+		expect(times[keyFor(1000)]).toBe(1001);
+	});
+
+	it("preserves stable cutoff behavior for tied inference timestamps", async () => {
+		const mod = await import("../lib/runtime/runtime-observability.js");
+		const keyFor = (index: number) => `sha256:${createHash("sha256").update(String(index)).digest("hex")}`;
+		for (let index = 0; index < 1000; index += 1) {
+			mod.recordRuntimeInferenceRequest(keyFor(index), 1);
+		}
+		mod.recordRuntimeInferenceRequest(keyFor(1000), 1);
+		const times = mod.getRuntimeObservabilitySnapshot().lastInferenceRequestAtByAccount ?? {};
+		expect(Object.keys(times)).toHaveLength(1000);
+		expect(times[keyFor(0)]).toBe(1);
+		expect(times[keyFor(999)]).toBe(1);
+		expect(times[keyFor(1000)]).toBeUndefined();
 	});
 
 	it("normalizes legacy unversioned snapshots", async () => {
@@ -118,6 +146,27 @@ describe("runtime observability snapshot versioning", () => {
 		expect(writeFileMock).toHaveBeenCalledTimes(2);
 		const written = (writeFileMock.mock.calls as unknown[][]).map((call) => JSON.parse(String(call[1])).responsesRequests);
 		expect(written).toEqual([10, 20]);
+	});
+
+	it("drains an in-flight snapshot write before resetting scheduler state", async () => {
+		process.env.VITEST = "";
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => { release = resolve; });
+		writeFileMock.mockImplementationOnce(async () => { await gate; });
+		renameMock.mockResolvedValue(undefined);
+		const mod = await import("../lib/runtime/runtime-observability.js");
+		mod.mutateRuntimeObservabilitySnapshot((snapshot) => { snapshot.responsesRequests = 1; });
+		await vi.waitFor(() => expect(writeFileMock).toHaveBeenCalledTimes(1));
+		const reset = mod.resetRuntimeObservabilityWriteSchedulerForTests();
+		let settled = false;
+		void reset.then(() => { settled = true; });
+		await Promise.resolve();
+		expect(settled).toBe(false);
+		release();
+		await reset;
+		mod.mutateRuntimeObservabilitySnapshot((snapshot) => { snapshot.responsesRequests = 2; });
+		await vi.waitFor(() => expect(writeFileMock).toHaveBeenCalledTimes(2));
+		await mod.resetRuntimeObservabilityWriteSchedulerForTests();
 	});
 
 	it("does not chmod the dir on win32 and still persists the snapshot", async () => {

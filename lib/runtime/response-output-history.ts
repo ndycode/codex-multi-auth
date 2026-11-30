@@ -28,11 +28,18 @@ export class ResponseOutputHistory {
 	finish(output: unknown): Item[] | undefined {
 		if (this.invalid) return undefined;
 		if (Array.isArray(output)) {
+			// Match terminal rows in one pass over the streamed history. Scanning
+			// the whole map for every output row made continuation of a long stream
+			// quadratic; duplicate ids keep first-insertion precedence here exactly
+			// as they did in the scan.
+			const indexById = new Map<string, number>();
+			for (const [index, entry] of this.items) {
+				const id = entry.item.id;
+				if (typeof id === "string" && !indexById.has(id)) indexById.set(id, index);
+			}
 			for (const [position, item] of output.entries()) {
 				if (!isRecord(item)) { this.invalidate(); break; }
-				const match = typeof item.id === "string"
-					? [...this.items].find(([, entry]) => entry.item.id === item.id)?.[0]
-					: undefined;
+				const match = typeof item.id === "string" ? indexById.get(item.id) : undefined;
 				let index = match ?? position;
 				const existing = this.items.get(index);
 				if (match === undefined && existing && existing.item.id !== item.id) {
@@ -40,6 +47,9 @@ export class ResponseOutputHistory {
 				}
 				this.put(index, item, true);
 				if (this.invalid) break;
+				if (typeof item.id === "string" && !indexById.has(item.id)) {
+					indexById.set(item.id, index);
+				}
 			}
 		}
 		if (this.invalid || [...this.items.values()].some(entry => !entry.complete)) return undefined;

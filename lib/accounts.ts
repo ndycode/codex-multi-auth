@@ -101,7 +101,6 @@ import {
 	workspaceQuotaKey,
 	clampNonNegativeInt,
 	getQuotaKey,
-	clearExpiredRateLimits,
 	clearAllRateLimits,
 	isRateLimitedForFamily,
 	formatWaitTime,
@@ -349,6 +348,7 @@ export interface ManagedAccount {
 export class AccountManager {
 	private persistenceBaseline: AccountStorageV3 | null = null;
 	private accounts: ManagedAccount[] = [];
+	private readonly hybridSelectionMetrics: AccountWithMetrics[] = [];
 	private readonly persistedWorkspaceSelections = new WeakMap<ManagedAccount, string | undefined>();
 	private readonly persistedWorkspaces = new WeakMap<ManagedAccount, Workspace[] | undefined>();
 	private hadPersistedStorage = false;
@@ -740,20 +740,45 @@ export class AccountManager {
 		this.rememberWorkspaceSelections();
 	}
 
+	private workspacesEqual(left: Workspace[] | undefined, right: Workspace[] | undefined): boolean {
+		if (left === right) return true;
+		if (!left || !right || left.length !== right.length) return false;
+		for (let index = 0; index < left.length; index += 1) {
+			const a = left[index], b = right[index];
+			if (!a || !b || a.id !== b.id || a.name !== b.name || a.enabled !== b.enabled || a.disabledAt !== b.disabledAt || a.isDefault !== b.isDefault) return false;
+		}
+		return true;
+	}
+
 	/** Reconcile external workspace policy by ID, preserving health changes not superseded on disk. */
 	syncWorkspaceSelections(current: AccountStorageV3 | null): boolean {
 		if (!current) return false;
+		const rowsByRecordId = new Map<string, typeof current.accounts>();
+		const rowsByIdentity = new Map<string, typeof current.accounts>();
+		for (const row of current.accounts) {
+			if (row.recordId) {
+				const rows = rowsByRecordId.get(row.recordId);
+				if (rows) rows.push(row);
+				else rowsByRecordId.set(row.recordId, [row]);
+			}
+			const identity = getAccountIdentityKey(row);
+			if (identity) {
+				const rows = rowsByIdentity.get(identity);
+				if (rows) rows.push(row);
+				else rowsByIdentity.set(identity, [row]);
+			}
+		}
 		let changed = false;
 		for (const account of this.accounts) {
-			const matches = current.accounts.filter(disk => disk.recordId && disk.recordId === account.recordId);
+			const matches = account.recordId ? rowsByRecordId.get(account.recordId) ?? [] : [];
 			const key = getAccountIdentityKey(account);
-			const candidates = matches.length ? matches : current.accounts.filter(disk => key && getAccountIdentityKey(disk) === key);
+			const candidates = matches.length ? matches : key ? rowsByIdentity.get(key) ?? [] : [];
 			if (candidates.length !== 1) continue;
 			const disk = candidates[0];
 			if (!disk) continue;
 			const localSelectedId = account.workspaces?.[account.currentWorkspaceIndex ?? 0]?.id;
 			const baseline = this.persistedWorkspaces.get(account);
-			if (JSON.stringify(disk.workspaces) !== JSON.stringify(baseline)) {
+			if (!this.workspacesEqual(disk.workspaces, baseline)) {
 				account.workspaces = disk.workspaces?.map(workspace => {
 					const previous = baseline?.find(item => item.id === workspace.id);
 					const local = account.workspaces?.find(item => item.id === workspace.id);
@@ -857,7 +882,6 @@ export class AccountManager {
 		if (!account) return false;
 		if (account.enabled === false) return false;
 		if (!this.hasEnabledWorkspaces(account)) return false;
-		clearExpiredRateLimits(account);
 		return (
 			!isRateLimitedForFamily(account, family, model) &&
 			!this.isAccountAuthInvalidated(account) &&
@@ -890,7 +914,6 @@ export class AccountManager {
 		if (account.enabled === false) return "disabled";
 		if (!this.hasEnabledWorkspaces(account)) return "workspace-disabled";
 		if (this.isAccountAuthInvalidated(account)) return AUTH_INVALIDATION_MARKER;
-		clearExpiredRateLimits(account);
 		if (isRateLimitedForFamily(account, family, model)) return "rate-limited";
 		if (this.isAccountCoolingDown(account)) {
 			return account.cooldownReason
@@ -1039,7 +1062,6 @@ export class AccountManager {
 			if (account.enabled === false) continue;
 			if (!this.hasEnabledWorkspaces(account)) continue;
 
-			clearExpiredRateLimits(account);
 			if (
 				isRateLimitedForFamily(account, family, model) ||
 				this.isAccountAuthInvalidated(account) ||
@@ -1074,7 +1096,6 @@ export class AccountManager {
 			if (account.enabled === false) continue;
 			if (!this.hasEnabledWorkspaces(account)) continue;
 
-			clearExpiredRateLimits(account);
 			if (
 				isRateLimitedForFamily(account, family, model) ||
 				this.isAccountAuthInvalidated(account) ||
@@ -1132,7 +1153,6 @@ export class AccountManager {
 			if (account.enabled === false) return false;
 			if (blockedIndexes?.has(account.index)) return false;
 			if (!this.hasEnabledWorkspaces(account)) return false;
-			clearExpiredRateLimits(account);
 			return (
 				!isRateLimitedForFamily(account, family, model) &&
 				!this.isAccountAuthInvalidated(account) &&
@@ -1183,26 +1203,38 @@ export class AccountManager {
 		const quotaKey = model ? `${family}:${model}` : family;
 		const healthTracker = getHealthTracker();
 		const tokenTracker = getTokenTracker();
+		const selectionNow = nowMs();
 
-		const accountsWithMetrics: AccountWithMetrics[] = this.accounts
-			.map((account): AccountWithMetrics | null => {
-				if (!account) return null;
-				if (account.enabled === false) return null;
-				if (!this.hasEnabledWorkspaces(account)) return null;
-				clearExpiredRateLimits(account);
-				const isAvailable =
-					!isRateLimitedForFamily(account, family, model) &&
-					!this.isAccountAuthInvalidated(account) &&
-					!this.isAccountCoolingDown(account) &&
-					this.isCircuitAvailable(account);
-				return {
+		const accountsWithMetrics = this.hybridSelectionMetrics;
+		let metricsCount = 0;
+		for (const account of this.accounts) {
+			if (!account) continue;
+			if (account.enabled === false) continue;
+			if (!this.hasEnabledWorkspaces(account)) continue;
+			const isAvailable =
+				!isRateLimitedForFamily(account, family, model, selectionNow) &&
+				!this.isAccountAuthInvalidated(account) &&
+				!this.isAccountCoolingDown(account, selectionNow) &&
+				this.isCircuitAvailable(account, selectionNow);
+			const trackerKey = getRuntimeTrackerKey(account);
+			let metrics = accountsWithMetrics[metricsCount];
+			if (metrics) {
+				metrics.index = account.index;
+				metrics.trackerKey = trackerKey;
+				metrics.isAvailable = isAvailable;
+				metrics.lastUsed = account.lastUsed;
+			} else {
+				metrics = {
 					index: account.index,
-					trackerKey: getRuntimeTrackerKey(account),
+					trackerKey,
 					isAvailable,
 					lastUsed: account.lastUsed,
 				};
-			})
-			.filter((a): a is AccountWithMetrics => a !== null);
+				accountsWithMetrics[metricsCount] = metrics;
+			}
+			metricsCount += 1;
+		}
+		accountsWithMetrics.length = metricsCount;
 
 		const selected = selectHybridAccount(
 			accountsWithMetrics,
@@ -1583,9 +1615,9 @@ export class AccountManager {
 		account.cooldownReason = reason;
 	}
 
-	isAccountCoolingDown(account: ManagedAccount): boolean {
+	isAccountCoolingDown(account: ManagedAccount, now = nowMs()): boolean {
 		if (account.coolingDownUntil === undefined) return false;
-		if (nowMs() >= account.coolingDownUntil) {
+		if (now >= account.coolingDownUntil) {
 			this.clearAccountCooldown(account);
 			return false;
 		}
@@ -1597,8 +1629,8 @@ export class AccountManager {
 		delete account.cooldownReason;
 	}
 
-	private isCircuitAvailable(account: ManagedAccount): boolean {
-		return getCircuitBreaker(getAccountCircuitKey(account)).isAvailable();
+	private isCircuitAvailable(account: ManagedAccount, now?: number): boolean {
+		return getCircuitBreaker(getAccountCircuitKey(account)).isAvailable(now);
 	}
 
 	/**
@@ -2128,7 +2160,6 @@ export class AccountManager {
 				!excludedIndexes?.has(account.index),
 		);
 		const available = enabledAccounts.filter((account) => {
-			clearExpiredRateLimits(account);
 			return (
 				!isRateLimitedForFamily(account, family, model) &&
 				!this.isAccountCoolingDown(account) &&

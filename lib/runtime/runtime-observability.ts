@@ -75,8 +75,8 @@ const RETRYABLE_SNAPSHOT_ERRORS = new Set(["EBUSY", "EPERM"]);
 
 let snapshotState: RuntimeObservabilitySnapshot | null = null;
 let pendingWrite: Promise<void> | null = null;
-/** Latest snapshot waiting behind the in-flight write; newer mutations replace it. */
-let queuedSnapshot: RuntimeObservabilitySnapshot | null = null;
+let snapshotMutationVersion = 0;
+let snapshotWriteInFlight = false;
 const inferenceActivity = createInferenceActivityWriter(undefined, 1000, () =>
 	createLogger("runtime-observability").warn("Inference activity could not be saved"));
 
@@ -157,12 +157,45 @@ function normalizeInferenceTimes(value: unknown): Record<string, number> {
   .sort((a,b)=>b[1]-a[1]).slice(0,1000));
 }
 
+const inferenceTimesNormalized = Symbol("inferenceTimesNormalized");
+type InferenceTimes = Record<string, number> & { [inferenceTimesNormalized]?: true };
+
+function updatedInferenceTimes(value: unknown, accountKey: string, at: number): Record<string, number> {
+	// A replacement object is normalized once; afterwards this bounded in-memory
+	// record can be updated in place instead of sorting all 1000 entries again.
+	const candidate = value && typeof value === "object" && !Array.isArray(value)
+		? value as InferenceTimes
+		: undefined;
+	const trusted = candidate?.[inferenceTimesNormalized] === true;
+	const times = trusted ? candidate : normalizeInferenceTimes(candidate) as InferenceTimes;
+	if (!trusted) {
+		Object.defineProperty(times, inferenceTimesNormalized, { value: true });
+	}
+	times[accountKey] = Math.max(times[accountKey] ?? 0, at);
+	let size = Object.keys(times).length;
+	while (size > 1000) {
+		let oldestKey: string | undefined;
+		let oldest = Number.POSITIVE_INFINITY;
+		for (const key in times) {
+			const timestamp = times[key] ?? Number.POSITIVE_INFINITY;
+			// Match the previous stable descending sort: when timestamps tie,
+			// the later insertion is the one cut off at the 1000-entry bound.
+			if (timestamp <= oldest) {
+				oldest = timestamp;
+				oldestKey = key;
+			}
+		}
+		if (!oldestKey) break;
+		delete times[oldestKey];
+		size -= 1;
+	}
+	return times;
+}
+
 export function recordRuntimeInferenceRequest(accountKey: string, at: number): void {
  if (!/^sha256:[a-f0-9]{64}$/.test(accountKey) || !Number.isFinite(at) || at <= 0) return;
  mutateRuntimeObservabilitySnapshot(snapshot => {
-  const times = normalizeInferenceTimes(snapshot.lastInferenceRequestAtByAccount);
-  times[accountKey] = Math.max(times[accountKey] ?? 0, at);
-  snapshot.lastInferenceRequestAtByAccount = normalizeInferenceTimes(times);
+  snapshot.lastInferenceRequestAtByAccount = updatedInferenceTimes(snapshot.lastInferenceRequestAtByAccount, accountKey, at);
  });
  if (PERSIST_RUNTIME_SNAPSHOT) inferenceActivity.record(accountKey, at);
 }
@@ -286,6 +319,36 @@ async function writeSnapshot(snapshot: RuntimeObservabilitySnapshot): Promise<vo
 	}
 }
 
+function scheduleSnapshotWrite(snapshot: RuntimeObservabilitySnapshot): void {
+	if (snapshotWriteInFlight) return;
+	snapshotWriteInFlight = true;
+	pendingWrite = (pendingWrite ?? Promise.resolve())
+		.catch(() => undefined)
+		.then(async () => {
+			const writtenVersion = snapshotMutationVersion;
+			const next = structuredClone(snapshot);
+			try {
+				await writeSnapshot(next);
+			} finally {
+				snapshotWriteInFlight = false;
+				if (snapshotMutationVersion !== writtenVersion) {
+					scheduleSnapshotWrite(snapshot);
+				}
+			}
+		})
+		.catch(() => undefined);
+}
+
+/** Drain and clear scheduler state so concurrency tests do not leak writes across module lifecycles. */
+export async function resetRuntimeObservabilityWriteSchedulerForTests(): Promise<void> {
+	while (snapshotWriteInFlight) {
+		await (pendingWrite ?? Promise.resolve()).catch(() => undefined);
+	}
+	pendingWrite = null;
+	snapshotMutationVersion = 0;
+	snapshotWriteInFlight = false;
+}
+
 export function getRuntimeObservabilitySnapshot(): RuntimeObservabilitySnapshot {
 	return structuredClone(ensureSnapshotState());
 }
@@ -299,19 +362,10 @@ export function mutateRuntimeObservabilitySnapshot(
 	if (!PERSIST_RUNTIME_SNAPSHOT) {
 		return;
 	}
-	// At most one write in flight and one queued: a burst of per-request
-	// mutations collapses into the latest snapshot instead of an unbounded chain.
-	const alreadyQueued = queuedSnapshot !== null;
-	queuedSnapshot = structuredClone(snapshot);
-	if (alreadyQueued) return;
-	pendingWrite = (pendingWrite ?? Promise.resolve())
-		.catch(() => undefined)
-		.then(() => {
-			const next = queuedSnapshot;
-			queuedSnapshot = null;
-			return next ? writeSnapshot(next) : undefined;
-		})
-		.catch(() => undefined);
+	// Clone when a write actually starts, not on every mutation. A burst then
+	// costs one snapshot copy for the latest state instead of one per request.
+	snapshotMutationVersion += 1;
+	scheduleSnapshotWrite(snapshot);
 }
 
 export function recordRuntimePoolExhaustion(params: {

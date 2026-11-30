@@ -19,7 +19,7 @@ import {
 } from "node:fs";
 import { open, rename, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, join } from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { ensureCodexCliFileAuthStore } from "../codex-cli/writer.js";
@@ -28,28 +28,17 @@ import { withFileOperationRetry } from "../fs-retry.js";
 import { createLogger } from "../logger.js";
 import { getCodexMultiAuthDir } from "../runtime-paths.js";
 import { bindCodexAppRuntimeRotation, getAppBindStatus } from "./app-bind.js";
+import {
+	FIRST_RUN_MARKER_FILE,
+	FIRST_RUN_MARKER_VERSION,
+	isCiEnvironment,
+	isInstalledPackageContext,
+	readOptionalBoolean,
+} from "./first-run-state.js";
+
+export { FIRST_RUN_MARKER_VERSION, isCiEnvironment, isInstalledPackageContext };
 
 const log = createLogger("first-run");
-
-const FIRST_RUN_MARKER_FILE = "first-run-setup.json";
-// v2 adds the `authStore` step to the marker payload.
-export const FIRST_RUN_MARKER_VERSION = 2;
-
-const TRUE_VALUES = new Set(["1", "true", "yes"]);
-const FALSE_VALUES = new Set(["0", "false", "no"]);
-const CI_ENV_KEYS = [
-	"CI",
-	"GITHUB_ACTIONS",
-	"GITLAB_CI",
-	"CIRCLECI",
-	"BUILDKITE",
-	"TF_BUILD",
-	"TEAMCITY_VERSION",
-	"JENKINS_URL",
-	"TRAVIS",
-	"APPVEYOR",
-	"BITBUCKET_BUILD_NUMBER",
-];
 
 export type FirstRunStepStatus = "completed" | "skipped" | "failed";
 
@@ -91,25 +80,6 @@ export interface FirstRunSetupDeps {
 	enforceAuthStore?: () => Promise<FirstRunStepStatus>;
 	notify?: (message: string) => void;
 	now?: () => number;
-}
-
-function readOptionalBoolean(value: string | undefined): boolean | null {
-	if (value === undefined || value.trim().length === 0) return null;
-	const normalized = value.trim().toLowerCase();
-	if (TRUE_VALUES.has(normalized)) return true;
-	if (FALSE_VALUES.has(normalized)) return false;
-	return null;
-}
-
-function isEnabledEnvFlag(env: NodeJS.ProcessEnv, key: string): boolean {
-	const value = env[key];
-	if (value === undefined || value.trim().length === 0) return false;
-	return readOptionalBoolean(value) !== false;
-}
-
-export function isCiEnvironment(env: NodeJS.ProcessEnv = process.env): boolean {
-	if (readOptionalBoolean(env.npm_config_ignore_scripts) === true) return true;
-	return CI_ENV_KEYS.some((key) => isEnabledEnvFlag(env, key));
 }
 
 function directoryContainsEntryWithPrefix(
@@ -223,34 +193,6 @@ export function shouldInstallCodexAppLauncherOnFirstRun(
 	if (installOverride !== null) return installOverride;
 
 	return options.rotationEnabled;
-}
-
-/**
- * First-run setup only fires for a durable, global-style install. The old
- * postinstall gate was `npm_config_global`, which does not exist at CLI
- * runtime, so this approximates it from the module location instead:
- *
- * - must live under a `node_modules` segment (a dev checkout or the test
- *   suite runs straight from the repository tree and stays side-effect-free)
- * - must NOT be an npx cache run (`.../_npx/<hash>/node_modules/...`):
- *   someone trying the tool once must not get app bind/launcher mutations,
- *   and must not burn the once-only marker before a real install
- * - must NOT be a project-local install (module path inside the invoking
- *   working directory): `npm install` into an app's node_modules is not a
- *   machine-level install either
- */
-export function isInstalledPackageContext(
-	modulePath: string = fileURLToPath(import.meta.url),
-	cwd: string = process.cwd(),
-): boolean {
-	const segments = modulePath.split(sep);
-	if (!segments.includes("node_modules")) return false;
-	if (segments.includes("_npx")) return false;
-	const fromCwd = relative(cwd, modulePath);
-	if (fromCwd && !fromCwd.startsWith("..") && !isAbsolute(fromCwd)) {
-		return false;
-	}
-	return true;
 }
 
 function getFirstRunMarkerPath(): string {

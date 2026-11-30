@@ -11,6 +11,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
 	type FeaturesCommandDeps,
 	runFeaturesCommand,
+} from "../lib/codex-manager/commands/features.js";
+import {
 	runStatusCommand,
 	type StatusCommandDeps,
 } from "../lib/codex-manager/commands/status.js";

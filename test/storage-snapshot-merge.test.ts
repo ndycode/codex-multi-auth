@@ -1,7 +1,37 @@
 import { expect, it } from "vitest";
 import { mergeAccountSnapshot } from "../lib/storage/snapshot-merge.js";
+import { cloneTrackedAccountStorage } from "../lib/storage.js";
 import type { AccountStorageV3 } from "../lib/storage/public-types.js";
 const fixture = (): AccountStorageV3 => ({ version: 3, activeIndex: 0, accounts: [{ recordId: "a", accountId: "a", refreshToken: "fixture-a", addedAt: 1, lastUsed: 1, workspaces: [{ id: "personal", enabled: true }, { id: "business", enabled: true }], currentWorkspaceIndex: 0 }] });
+
+it("preserves own __proto__ data keys when cloning tracked storage", () => {
+    type LegacyStorage = AccountStorageV3 & { legacyMetadata?: Record<string, unknown> };
+    const storage = fixture() as LegacyStorage;
+    storage.legacyMetadata = JSON.parse('{"__proto__":{"source":"legacy"}}') as Record<string, unknown>;
+    const cloned = cloneTrackedAccountStorage(storage) as LegacyStorage;
+    expect(Object.prototype.hasOwnProperty.call(cloned.legacyMetadata, "__proto__")).toBe(true);
+    expect((cloned.legacyMetadata as Record<string, unknown>).__proto__).toEqual({ source: "legacy" });
+});
+it("isolates nested workspace and rate-limit state in tracked clones", () => {
+    const storage = fixture();
+    const cloned = cloneTrackedAccountStorage(storage);
+    cloned.accounts[0]!.workspaces![1]!.enabled = false;
+    cloned.accounts[0]!.rateLimitResetTimes = { codex: 123 };
+    expect(storage.accounts[0]!.workspaces![1]!.enabled).toBe(true);
+    expect(storage.accounts[0]!.rateLimitResetTimes).toBeUndefined();
+    expect(cloned.accounts[0]!.workspaces).not.toBe(storage.accounts[0]!.workspaces);
+});
+it("uses the non-plain-object fallback for legacy structured metadata", () => {
+    type LegacyStorage = AccountStorageV3 & { legacyMetadata?: unknown };
+    const storage = fixture() as LegacyStorage;
+    const customPrototype = { marker: "legacy" };
+    const metadata = Object.create(customPrototype) as Record<string, unknown>;
+    metadata.nested = { value: "kept" };
+    storage.legacyMetadata = metadata;
+    const cloned = cloneTrackedAccountStorage(storage) as LegacyStorage;
+    expect(cloned.legacyMetadata).not.toBe(metadata);
+    expect((cloned.legacyMetadata as Record<string, unknown>).nested).toEqual({ value: "kept" });
+});
 it("preserves independently added accounts and workspace edits during an old runtime save", () => {
     const base = fixture(), disk = structuredClone(base), local = structuredClone(base);
     disk.accounts.push({ recordId: "b", accountId: "b", refreshToken: "fixture-b", addedAt: 2, lastUsed: 2 });

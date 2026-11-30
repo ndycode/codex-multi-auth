@@ -33,7 +33,9 @@ vi.mock("../lib/account-policy.js", async (importOriginal) => {
 			const write = accountPolicyReadFaults.writeAfterRead;
 			if (write) {
 				accountPolicyReadFaults.writeAfterRead = null;
-				await fsPromises.writeFile(write.path, write.contents, "utf8");
+				const replacementPath = `${write.path}.race-${process.pid}`;
+				await fsPromises.writeFile(replacementPath, write.contents, "utf8");
+				await fsPromises.rename(replacementPath, write.path);
 			}
 			return value;
 		},
@@ -384,8 +386,12 @@ describe("runtime policy cache", () => {
 		expect(rootless.projectKey).toBeNull();
 
 		// A marker created in the startDir bumps that directory's mtime, which
-		// invalidates the cached rootless answer before the TTL elapses.
+		// invalidates the cached rootless answer before the TTL elapses. Pin the
+		// directory clock forward so this does not depend on the host filesystem's
+		// timestamp granularity.
 		await fs.writeFile(join(plainDir, "package.json"), "{}", "utf8");
+		const markerCreatedAt = new Date(Date.now() + 10_000);
+		await fs.utimes(plainDir, markerCreatedAt, markerCreatedAt);
 		const resolved = await resolveProjectRoutingProfileCached(plainDir);
 		expect(resolved.projectRoot).toBe(plainDir);
 		expect(resolved.projectKey).toMatch(/^plain-/);
@@ -393,6 +399,8 @@ describe("runtime policy cache", () => {
 		// Removing the marker bumps the directory mtime again and returns the
 		// resolution to rootless.
 		await fs.unlink(join(plainDir, "package.json"));
+		const markerRemovedAt = new Date(Date.now() + 20_000);
+		await fs.utimes(plainDir, markerRemovedAt, markerRemovedAt);
 		const removed = await resolveProjectRoutingProfileCached(plainDir);
 		expect(removed.projectRoot).toBeNull();
 		expect(removed.projectKey).toBeNull();

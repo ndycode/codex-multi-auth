@@ -28,6 +28,146 @@ describe("SessionAffinityStore", () => {
 		expect(store.getPreferredAccountIndex("s3", 3_100)).toBe(2);
 	});
 
+
+	it("treats an updated entry as most recent when evicting at capacity", () => {
+		const store = new SessionAffinityStore({ ttlMs: 60_000, maxEntries: 2 });
+		store.remember("s1", 0, 1_000);
+		store.remember("s2", 1, 2_000);
+		store.remember("s1", 0, 3_000);
+		store.remember("s3", 2, 4_000);
+
+		expect(store.getPreferredAccountIndex("s1", 4_100)).toBe(0);
+		expect(store.getPreferredAccountIndex("s2", 4_100)).toBeNull();
+		expect(store.getPreferredAccountIndex("s3", 4_100)).toBe(2);
+	});
+
+
+	it("treats response-id updates as most recent when evicting at capacity", () => {
+		const store = new SessionAffinityStore({ ttlMs: 60_000, maxEntries: 2 });
+		store.remember("s1", 0, 1_000);
+		store.remember("s2", 1, 2_000);
+		store.updateLastResponseId("s1", "response-1", 3_000);
+		store.remember("s3", 2, 4_000);
+
+		expect(store.getPreferredAccountIndex("s1", 4_100)).toBe(0);
+		expect(store.getPreferredAccountIndex("s2", 4_100)).toBeNull();
+		expect(store.getPreferredAccountIndex("s3", 4_100)).toBe(2);
+	});
+
+	it("does not refresh eviction recency for a rejected older write version", () => {
+		const store = new SessionAffinityStore({ ttlMs: 60_000, maxEntries: 2 });
+		store.rememberWithVersion("s1", 0, 1_000, 10);
+		store.rememberWithVersion("s2", 1, 2_000, 11);
+		store.updateLastResponseId("s1", "response-1", 3_000, 9);
+
+		expect(store.getLastResponseId("s1", 3_100)).toBeNull();
+		store.remember("s3", 2, 4_000);
+
+		expect(store.getPreferredAccountIndex("s1", 4_100)).toBeNull();
+		expect(store.getPreferredAccountIndex("s2", 4_100)).toBe(1);
+		expect(store.getPreferredAccountIndex("s3", 4_100)).toBe(2);
+	});
+
+	it("preserves insertion-order eviction when updated timestamps tie", () => {
+		const store = new SessionAffinityStore({ ttlMs: 60_000, maxEntries: 2 });
+		store.remember("s1", 0, 1_000);
+		store.remember("s2", 1, 1_000);
+		store.remember("s2", 1, 2_000);
+		store.remember("s1", 0, 2_000);
+		store.remember("s3", 2, 3_000);
+
+		expect(store.getPreferredAccountIndex("s1", 3_100)).toBeNull();
+		expect(store.getPreferredAccountIndex("s2", 3_100)).toBe(1);
+		expect(store.getPreferredAccountIndex("s3", 3_100)).toBe(2);
+	});
+
+	it("uses write timestamps rather than insertion order after a backward clock move", () => {
+		const store = new SessionAffinityStore({ ttlMs: 60_000, maxEntries: 2 });
+		store.remember("s1", 0, 10_000);
+		store.remember("s2", 1, 5_000);
+		store.remember("s3", 2, 6_000);
+
+		expect(store.getPreferredAccountIndex("s1", 6_100)).toBe(0);
+		expect(store.getPreferredAccountIndex("s2", 6_100)).toBeNull();
+		expect(store.getPreferredAccountIndex("s3", 6_100)).toBe(2);
+	});
+
+
+	it("matches scan-based eviction ordering across tied and backward timestamps", () => {
+		for (let seed = 1; seed <= 12; seed += 1) {
+			let state = seed;
+			const random = (bound: number) => {
+				state = (state * 1664525 + 1013904223) >>> 0;
+				return Math.floor((state / 2 ** 32) * bound);
+			};
+			const store = new SessionAffinityStore({ ttlMs: 60_000, maxEntries: 7 });
+			const reference = new Map<string, { accountIndex: number; updatedAt: number }>();
+			const rememberReference = (key: string, accountIndex: number, updatedAt: number) => {
+				if (!reference.has(key) && reference.size >= 7) {
+					let oldestKey: string | undefined;
+					let oldestTimestamp = Number.POSITIVE_INFINITY;
+					for (const [candidateKey, candidate] of reference.entries()) {
+						if (candidate.updatedAt < oldestTimestamp) {
+							oldestTimestamp = candidate.updatedAt;
+							oldestKey = candidateKey;
+						}
+					}
+					if (oldestKey !== undefined) reference.delete(oldestKey);
+				}
+				reference.set(key, { accountIndex, updatedAt });
+			};
+
+			for (let step = 0; step < 160; step += 1) {
+				const key = `s${random(16)}`;
+				const action = random(20);
+				if (action === 0) {
+					store.forgetSession(key);
+					reference.delete(key);
+				} else if (action === 1) {
+					const accountIndex = random(4);
+					store.forgetAccount(accountIndex);
+					for (const [candidateKey, candidate] of reference.entries()) {
+						if (candidate.accountIndex === accountIndex) reference.delete(candidateKey);
+					}
+				} else if (action === 2) {
+					const updatedAt = random(30);
+					store.updateLastResponseId(key, `response-${step}`, updatedAt);
+					const existing = reference.get(key);
+					if (existing) {
+						reference.set(key, { ...existing, updatedAt });
+					}
+				} else {
+					const accountIndex = random(4);
+					const updatedAt = random(30);
+					store.remember(key, accountIndex, updatedAt);
+					rememberReference(key, accountIndex, updatedAt);
+				}
+			}
+
+			expect(store.size()).toBe(reference.size);
+			for (let index = 0; index < 16; index += 1) {
+				const key = `s${index}`;
+				expect(store.getPreferredAccountIndex(key, 10_000)).toBe(reference.get(key)?.accountIndex ?? null);
+			}
+		}
+	});
+
+
+	it("preserves eviction order when account indexes shift after removal", () => {
+		const store = new SessionAffinityStore({ ttlMs: 60_000, maxEntries: 3 });
+		store.remember("s1", 0, 1_000);
+		store.remember("s2", 2, 2_000);
+		store.remember("s3", 1, 3_000);
+		store.updateLastResponseId("s1", "response-1", 4_000);
+		store.reindexAfterRemoval(0);
+		store.remember("s4", 0, 5_000);
+
+		expect(store.getPreferredAccountIndex("s1", 5_100)).toBe(0);
+		expect(store.getPreferredAccountIndex("s2", 5_100)).toBeNull();
+		expect(store.getPreferredAccountIndex("s3", 5_100)).toBe(0);
+		expect(store.getPreferredAccountIndex("s4", 5_100)).toBe(0);
+	});
+
 	it("forgets all sessions mapped to account", () => {
 		const store = new SessionAffinityStore({ ttlMs: 60_000, maxEntries: 10 });
 		store.remember("s1", 0);

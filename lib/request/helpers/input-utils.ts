@@ -198,6 +198,10 @@ const collectCallIds = (input: InputItem[]) => {
 	const functionCallIds = new Set<string>();
 	const localShellCallIds = new Set<string>();
 	const customToolCallIds = new Set<string>();
+	const outputCallIds = new Set<string>();
+	const functionOutputIds = new Set<string>();
+	const localShellOutputIds = new Set<string>();
+	const customToolOutputIds = new Set<string>();
 
 	for (const item of input) {
 		const callId = getCallId(item);
@@ -212,12 +216,43 @@ const collectCallIds = (input: InputItem[]) => {
 			case "custom_tool_call":
 				customToolCallIds.add(callId);
 				break;
+			case "function_call_output":
+				outputCallIds.add(callId);
+				functionOutputIds.add(callId);
+				break;
+			case "local_shell_call_output":
+				outputCallIds.add(callId);
+				localShellOutputIds.add(callId);
+				break;
+			case "custom_tool_call_output":
+				outputCallIds.add(callId);
+				customToolOutputIds.add(callId);
+				break;
 			default:
 				break;
 		}
 	}
 
-	return { functionCallIds, localShellCallIds, customToolCallIds };
+	const normalizedOutputCallIds = new Set<string>();
+	for (const callId of functionOutputIds) {
+		if (functionCallIds.has(callId) || localShellCallIds.has(callId)) {
+			normalizedOutputCallIds.add(callId);
+		}
+	}
+	for (const callId of localShellOutputIds) {
+		if (localShellCallIds.has(callId)) normalizedOutputCallIds.add(callId);
+	}
+	for (const callId of customToolOutputIds) {
+		if (customToolCallIds.has(callId)) normalizedOutputCallIds.add(callId);
+	}
+
+	return {
+		functionCallIds,
+		localShellCallIds,
+		customToolCallIds,
+		outputCallIds,
+		normalizedOutputCallIds,
+	};
 };
 
 export const normalizeOrphanedToolOutputs = (
@@ -268,23 +303,8 @@ export const normalizeOrphanedToolOutputs = (
 
 const CANCELLED_TOOL_OUTPUT = "Operation cancelled by user";
 
-const collectOutputCallIds = (input: InputItem[]): Set<string> => {
-	const outputCallIds = new Set<string>();
-	for (const item of input) {
-		if (
-			item.type === "function_call_output" ||
-			item.type === "local_shell_call_output" ||
-			item.type === "custom_tool_call_output"
-		) {
-			const callId = getCallId(item);
-			if (callId) outputCallIds.add(callId);
-		}
-	}
-	return outputCallIds;
-};
-
 export const injectMissingToolOutputs = (input: InputItem[]): InputItem[] => {
-	const outputCallIds = collectOutputCallIds(input);
+	const { outputCallIds } = collectCallIds(input);
 	// Copy-on-write: items pass through by reference; the result array is only
 	// materialized when a synthetic output is actually injected.
 	let result: InputItem[] | null = null;
@@ -325,3 +345,70 @@ export const injectMissingToolOutputs = (input: InputItem[]): InputItem[] => {
 };
 
 
+
+/**
+ * Combined hot-path form of normalizeOrphanedToolOutputs followed by
+ * injectMissingToolOutputs. The two steps use the same call/output correlation
+ * facts, so collecting them once avoids two full scans of long inputs.
+ */
+export const normalizeAndInjectToolOutputs = (input: InputItem[]): InputItem[] => {
+	const {
+		functionCallIds,
+		localShellCallIds,
+		customToolCallIds,
+		normalizedOutputCallIds,
+	} = collectCallIds(input);
+	let result: InputItem[] | null = null;
+
+	for (let i = 0; i < input.length; i++) {
+		const item = input[i] as InputItem;
+		let converted = item;
+
+		if (item.type === "function_call_output") {
+			const callId = getCallId(item);
+			const hasMatch =
+				!!callId &&
+				(functionCallIds.has(callId) || localShellCallIds.has(callId));
+			if (!hasMatch) converted = convertOrphanedOutputToMessage(item, callId);
+		} else if (item.type === "custom_tool_call_output") {
+			const callId = getCallId(item);
+			const hasMatch = !!callId && customToolCallIds.has(callId);
+			if (!hasMatch) converted = convertOrphanedOutputToMessage(item, callId);
+		} else if (item.type === "local_shell_call_output") {
+			const callId = getCallId(item);
+			const hasMatch = !!callId && localShellCallIds.has(callId);
+			if (!hasMatch) converted = convertOrphanedOutputToMessage(item, callId);
+		}
+
+		if (result !== null) {
+			result.push(converted);
+		} else if (converted !== item) {
+			result = input.slice(0, i);
+			result.push(converted);
+		}
+
+		if (
+			item.type === "function_call" ||
+			item.type === "local_shell_call" ||
+			item.type === "custom_tool_call"
+		) {
+			const callId = getCallId(item);
+			if (callId && !normalizedOutputCallIds.has(callId)) {
+				const outputType =
+					item.type === "function_call"
+						? "function_call_output"
+						: item.type === "local_shell_call"
+							? "local_shell_call_output"
+							: "custom_tool_call_output";
+				if (result === null) result = input.slice(0, i + 1);
+				result.push({
+					type: outputType,
+					call_id: callId,
+					output: CANCELLED_TOOL_OUTPUT,
+				} as unknown as InputItem);
+			}
+		}
+	}
+
+	return result ?? input;
+};

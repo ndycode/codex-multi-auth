@@ -337,14 +337,32 @@ export function isProjectDirectory(dir: string): boolean {
 export function findProjectRoot(startDir: string): string | null {
 	let current = startDir;
 	let firstMarkerRoot: string | null = null;
+	const homeDirectory = normalizeCanonicalPathForIdentityCheck(
+		process.platform === "win32" &&
+		process.env.HOMEDRIVE &&
+		process.env.HOMEPATH
+			? join(process.env.HOMEDRIVE, process.env.HOMEPATH)
+			: homedir(),
+	);
 
 	while (current) {
 		if (existsSync(join(current, ".git"))) {
 			return current;
 		}
 
-		if (!firstMarkerRoot && isProjectDirectory(current)) {
-			firstMarkerRoot = current;
+		if (!firstMarkerRoot) {
+			const marker = PROJECT_MARKERS.find((candidate) =>
+				existsSync(join(current, candidate)),
+			);
+			// The global Codex home contains `.codex` by definition. It is
+			// application state, not a project marker for every child directory.
+			if (
+				marker &&
+				!(marker === ".codex" &&
+					normalizeCanonicalPathForIdentityCheck(current) === homeDirectory)
+			) {
+				firstMarkerRoot = current;
+			}
 		}
 
 		const parent = dirname(current);
