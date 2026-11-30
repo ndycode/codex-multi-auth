@@ -67,6 +67,76 @@ describe("usage ledger core", () => {
 		await expect(readUsageLedgerRows()).resolves.toEqual([row]);
 	});
 
+	it("isolates cached ledger rows from caller mutation", async () => {
+		const { appendUsageLedgerRow, readUsageLedgerRows } = await import("../lib/usage/index.js");
+		const row = await appendUsageLedgerRow({
+			source: "runtime-proxy",
+			operation: "responses",
+			outcome: "success",
+			model: "gpt-5.3-codex",
+			inputTokens: 1,
+			outputTokens: 1,
+		});
+
+		const first = await readUsageLedgerRows();
+		first[0]!.model = "mutated";
+		first[0]!.tokens.totalTokens = 999_999;
+		if (first[0]!.account) first[0]!.account.index = 99;
+
+		expect(await readUsageLedgerRows()).toEqual([row]);
+	});
+
+	it("observes appended rows without re-reading unchanged archived rows", async () => {
+		const { appendUsageLedgerRow, readUsageLedgerRows } = await import("../lib/usage/index.js");
+		const first = await appendUsageLedgerRow({
+			source: "runtime-proxy",
+			operation: "responses",
+			outcome: "success",
+			model: "gpt-5.3-codex",
+		});
+		expect((await readUsageLedgerRows()).map((row) => row.id)).toEqual([first.id]);
+		const second = await appendUsageLedgerRow({
+			source: "runtime-proxy",
+			operation: "responses",
+			outcome: "success",
+			model: "gpt-5.3-codex",
+		});
+		expect((await readUsageLedgerRows()).map((row) => row.id)).toEqual([first.id, second.id]);
+	});
+
+	it("detects atomic ledger replacement even when row sizes match", async () => {
+		const { getUsageLedgerPaths, readUsageLedgerRows } = await import("../lib/usage/index.js");
+		const makeRow = (id: string) => `${JSON.stringify({
+			version: 1,
+			id,
+			createdAt: 1,
+			source: "runtime-proxy",
+			operation: "responses",
+			outcome: "success",
+			model: "gpt-5",
+			projectKey: null,
+			account: null,
+			requestId: null,
+			statusCode: 200,
+			errorCode: null,
+			durationMs: 1,
+			tokens: { inputTokens: 1, outputTokens: 1, cachedInputTokens: 0, reasoningTokens: 0, totalTokens: 2 },
+			costUsd: 0,
+		})}
+`;
+		const first = makeRow("same-size-row-a");
+		const second = makeRow("same-size-row-b");
+		expect(second.length).toBe(first.length);
+		const { current } = getUsageLedgerPaths();
+		await fs.mkdir(join(tempDir, "usage"), { recursive: true });
+		await fs.writeFile(current, first);
+		expect((await readUsageLedgerRows())[0]?.id).toBe("same-size-row-a");
+		const replacement = `${current}.replacement`;
+		await fs.writeFile(replacement, second);
+		await fs.rename(replacement, current);
+		expect((await readUsageLedgerRows())[0]?.id).toBe("same-size-row-b");
+	});
+
 	it("round-trips image accounting without storing request bodies or raw identity", async () => {
 		const { appendUsageLedgerRow, readUsageLedgerRows, getUsageLedgerPaths } = await import("../lib/usage/index.js");
 		const row = await appendUsageLedgerRow({

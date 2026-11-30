@@ -29,9 +29,21 @@ const RETRYABLE_FS_CODES = new Set(["EBUSY", "EPERM"]);
 const LOCK_RETRYABLE_FS_CODES = new Set(["EACCES", "EBUSY", "EEXIST", "EPERM"]);
 const LOCK_STALE_MS = 30_000;
 const LOCK_MAX_WAIT_MS = 10_000;
+const USAGE_LEDGER_FILE_CACHE_MAX_ENTRIES = 32;
 let appendQueue: Promise<void> = Promise.resolve();
 const preparedUsageDirs = new Set<string>();
 const PREPARED_USAGE_DIRS_MAX_ENTRIES = 128;
+
+interface UsageLedgerFileCacheEntry {
+	signature: string;
+	rows: UsageLedgerRow[];
+}
+
+const usageLedgerFileCache = new Map<string, UsageLedgerFileCacheEntry>();
+
+export function resetUsageLedgerReadCacheForTests(): void {
+	usageLedgerFileCache.clear();
+}
 
 const VALID_SOURCES = new Set<UsageLedgerSource>([
 	"runtime-proxy",
@@ -456,6 +468,39 @@ async function listLedgerFiles(includeArchives: boolean): Promise<string[]> {
 		.map((entry) => join(dir, entry));
 }
 
+function cloneUsageLedgerRow(row: UsageLedgerRow): UsageLedgerRow {
+	return {
+		...row,
+		account: row.account ? { ...row.account } : null,
+		tokens: { ...row.tokens },
+	};
+}
+
+function cacheUsageLedgerRows(
+	file: string,
+	entry: UsageLedgerFileCacheEntry,
+): void {
+	if (usageLedgerFileCache.has(file)) usageLedgerFileCache.delete(file);
+	usageLedgerFileCache.set(file, entry);
+	while (usageLedgerFileCache.size > USAGE_LEDGER_FILE_CACHE_MAX_ENTRIES) {
+		const oldest = usageLedgerFileCache.keys().next().value;
+		if (oldest === undefined) break;
+		usageLedgerFileCache.delete(oldest);
+	}
+}
+
+async function readUsageLedgerFileRows(file: string): Promise<UsageLedgerRow[]> {
+	const stats = await fs.stat(file);
+	const signature = `${stats.dev}:${stats.ino}:${stats.mtimeMs}:${stats.ctimeMs}:${stats.size}`;
+	const cached = usageLedgerFileCache.get(file);
+	if (cached?.signature === signature) {
+		return cached.rows;
+	}
+	const rows = parseJsonlRows(await readFileWithRetry(file), basename(file));
+	cacheUsageLedgerRows(file, { signature, rows });
+	return rows;
+}
+
 function filterRows(
 	rows: UsageLedgerRow[],
 	query: UsageLedgerQuery,
@@ -475,7 +520,7 @@ export async function readUsageLedgerRows(
 	const rows: UsageLedgerRow[] = [];
 	for (const file of await listLedgerFiles(query.includeArchives === true)) {
 		try {
-			rows.push(...parseJsonlRows(await readFileWithRetry(file), basename(file)));
+			rows.push(...(await readUsageLedgerFileRows(file)).map(cloneUsageLedgerRow));
 		} catch (error) {
 			logWarn(
 				`Failed to read usage ledger ${basename(file)}: ${
@@ -540,14 +585,11 @@ function addRowToBucket(bucket: UsageSummaryBucket, row: UsageLedgerRow): void {
 	}
 }
 
-export function summarizeUsageRows(
-	rows: UsageLedgerRow[],
-	query: UsageSummaryQuery = {},
+function summarizeFilteredSortedRows(
+	filteredRows: UsageLedgerRow[],
+	query: UsageSummaryQuery,
 ): UsageSummary {
 	const by = query.by ?? "model";
-	const filteredRows = filterRows(rows, query).sort(
-		(a, b) => a.createdAt - b.createdAt,
-	);
 	const totals = createBucket("total");
 	const buckets = new Map<string, UsageSummaryBucket>();
 	for (const row of filteredRows) {
@@ -569,10 +611,22 @@ export function summarizeUsageRows(
 	};
 }
 
+export function summarizeUsageRows(
+	rows: UsageLedgerRow[],
+	query: UsageSummaryQuery = {},
+): UsageSummary {
+	const filteredRows = filterRows(rows, query).sort(
+		(a, b) => a.createdAt - b.createdAt,
+	);
+	return summarizeFilteredSortedRows(filteredRows, query);
+}
+
 export async function summarizeUsageLedger(
 	query: UsageSummaryQuery = {},
 ): Promise<UsageSummary> {
-	return summarizeUsageRows(await readUsageLedgerRows(query), query);
+	// readUsageLedgerRows already applies the same time filter and ordering;
+	// aggregating those rows directly avoids a second full filter+sort.
+	return summarizeFilteredSortedRows(await readUsageLedgerRows(query), query);
 }
 
 export async function rotateUsageLedger(options: {
