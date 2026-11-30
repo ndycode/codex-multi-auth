@@ -1118,6 +1118,21 @@ async function maybeInstallCodexAppLauncherAfterRotationEnable(args, exitCode) {
 	}
 }
 
+
+async function tryPrintMultiAuthUsageFast(args) {
+	if (args[0] !== "auth" || !new Set(["--help", "-h"]).has(args[1] ?? "")) return false;
+	try {
+		const { isFirstRunSetupSettled } = await import("../dist/lib/runtime/first-run-state.js");
+		if (typeof isFirstRunSetupSettled !== "function" || !isFirstRunSetupSettled()) return false;
+		const { printUsage } = await import("../dist/lib/codex-manager/help.js");
+		if (typeof printUsage !== "function") return false;
+		printUsage();
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 async function loadRunCodexMultiAuthCli() {
 	try {
 		const mod = await import("../dist/lib/codex-manager.js");
@@ -7221,6 +7236,7 @@ async function main() {
 
 	if (!bypass && shouldHandleMultiAuthAuth(normalizedArgs)) {
 		try {
+			if (await tryPrintMultiAuthUsageFast(normalizedArgs)) return 0;
 			const runCodexMultiAuthCli = await loadRunCodexMultiAuthCli();
 			if (!runCodexMultiAuthCli) {
 				return 1;
