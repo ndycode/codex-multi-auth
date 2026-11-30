@@ -1,6 +1,8 @@
 import {
 	getAccountPolicyKey,
 	loadAccountPolicyStore,
+	migrateSharedWorkspaceAccountPolicies,
+	resolveAccountPolicy,
 	normalizeAccountPolicyTag,
 	updateAccountPolicyStore,
 	upsertAccountPolicy,
@@ -61,7 +63,7 @@ function resolveAccount(
 function policySummary(store: AccountPolicyStore, storage: AccountStorageV3 | null) {
 	return (storage?.accounts ?? []).map((account, index) => {
 		const accountKey = getAccountPolicyKey(account, index);
-		const policy = store.accounts[accountKey];
+		const policy = resolveAccountPolicy(store, account, index);
 		return {
 			index: index + 1,
 			label: `Account ${index + 1}`,
@@ -93,7 +95,12 @@ export async function runAccountCommand(
 	deps.setStoragePath(null);
 	const storage = await deps.loadAccounts();
 	const loadStore = deps.loadPolicyStore ?? loadAccountPolicyStore;
-	const updateStore = deps.updatePolicyStore ?? updateAccountPolicyStore;
+	const baseUpdateStore = deps.updatePolicyStore ?? updateAccountPolicyStore;
+	const updateStore: typeof updateAccountPolicyStore = (mutate) =>
+		baseUpdateStore((store) => {
+			migrateSharedWorkspaceAccountPolicies(store, storage?.accounts ?? []);
+			return mutate(store);
+		});
 
 	if (command === "policy") {
 		const store = await loadStore();

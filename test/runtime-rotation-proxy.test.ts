@@ -706,9 +706,8 @@ it.each(["waits on its native read","rereads receipts"] as const)("lets a reques
  const now=Date.now();vi.spyOn(Date,"now").mockReturnValue(now);
  const family=getModelFamily("chat-fixture"),manager=new AccountManager(undefined,createStorage(now,1));
  const account=manager.getAccountByIndex(0)!,scope=workspaceModelScopes(account).find(s=>s.routable)!;
- // An expired quota rejection left the exact admission bucket empty, so both requests attempt and exclude the account.
- manager.markRateLimitedWithReason(account,0,family,"quota","chat-fixture",scope.id,{workspaceId:"acc_1"});
- getTokenTracker().drain(getRuntimeTrackerKey(account),`${family}:chat-fixture`,DEFAULT_TOKEN_BUCKET_CONFIG.maxTokens);
+ // A live quota rejection excludes the account until the confirmed reset recovery lifts it.
+ manager.markRateLimitedWithReason(account,60_000,family,"quota","chat-fixture",scope.id,{workspaceId:"acc_1"});
  const receipt={key:scope.id,at:now,outcome:"reset" as const,automatic:false,generation:1};
  let loads=0,bothChecking!:()=>void,firstServed!:()=>void;
  const checking=new Promise<void>(resolve=>{bothChecking=resolve;}),served=new Promise<void>(resolve=>{firstServed=resolve;});
@@ -2739,6 +2738,54 @@ describe("runtime rotation proxy", () => {
   expect(result.status).toBe(200);await result.text();
   expect(calls.filter(c=>c.url.endsWith('/responses'))).toHaveLength(1);
  });
+	it("does not let the local token bucket stall the only selectable account", async () => {
+		const manager = new AccountManager(undefined, createStorage(Date.now(), 1));
+		const account = manager.getAccountByIndex(0)!;
+		getTokenTracker().drain(
+			getRuntimeTrackerKey(account),
+			`${getModelFamily("gpt-6.1-sol")}:gpt-6.1-sol`,
+			DEFAULT_TOKEN_BUCKET_CONFIG.maxTokens,
+		);
+		const { calls, fetchImpl } = createRecordingFetch(() =>
+			textEventStream("data: sole-account\n\n"),
+		);
+		const proxy = await startProxy({ accountManager: manager, fetchImpl });
+
+		const response = await postResponses(proxy, {
+			model: "gpt-6.1-sol",
+			stream: true,
+			input: "fixture",
+		});
+
+		expect(response.status).toBe(200);
+		expect(await response.text()).toContain("sole-account");
+		expect(calls.filter((call) => call.url.endsWith("/responses"))).toHaveLength(1);
+	});
+	it("returns Retry-After when local token scoring exhausts every selectable account", async () => {
+		const manager = new AccountManager(undefined, createStorage(Date.now(), 2));
+		const quotaKey = `${getModelFamily("gpt-6.1-sol")}:gpt-6.1-sol`;
+		for (const account of manager.getAccountsSnapshot()) {
+			getTokenTracker().drain(
+				getRuntimeTrackerKey(account),
+				quotaKey,
+				DEFAULT_TOKEN_BUCKET_CONFIG.maxTokens,
+			);
+		}
+		const { calls, fetchImpl } = createRecordingFetch(() => textEventStream());
+		const proxy = await startProxy({ accountManager: manager, fetchImpl });
+
+		const response = await postResponses(proxy, {
+			model: "gpt-6.1-sol",
+			stream: true,
+			input: "fixture",
+		});
+
+		expect(response.status).toBe(429);
+		expect(Number(response.headers.get("retry-after"))).toBeGreaterThan(0);
+		const payload = (await response.json()) as { error: { retry_after_ms?: number } };
+		expect(payload.error.retry_after_ms).toBeGreaterThan(0);
+		expect(calls.filter((call) => call.url.endsWith("/responses"))).toHaveLength(0);
+	});
  it("rotates accounts after native quota rejection without using sibling workspaces",async()=>{
   const disk=createStorage(Date.now(),2);disk.accounts[0]!.workspaces=[{id:'acc_1',enabled:true},{id:'alternate',enabled:true}];
   const manager=new AccountManager(undefined,disk);const used:string[]=[];

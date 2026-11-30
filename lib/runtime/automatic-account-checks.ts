@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import { z } from "zod";
 import { resolveAccountRecordId } from "../accounts.js";
 import { extractAccountId, nativeWorkspaceIdentity } from "../auth/token-utils.js";
-import { getAccountPolicyKey, type AccountPolicyStore } from "../account-policy.js";
+import { resolveAccountPolicy, type AccountPolicyStore } from "../account-policy.js";
 import type { AccountMetadataV3, AccountStorageV3 } from "../storage.js";
 import { withFileTransactionLock } from "../storage/file-lock.js";
 import { withRetry } from "../fs-retry.js";
@@ -98,7 +98,7 @@ export async function runAutomaticAccountChecks(options: AutomaticAccountCheckOp
             const account = storage.accounts[index];
             if (!account)
                 continue;
-            const key = automaticAccountCheckKey(account), policy = policies.accounts[getAccountPolicyKey(account)], now = options.now?.() ?? Date.now();
+            const key = automaticAccountCheckKey(account), policy = resolveAccountPolicy(policies, account, index), now = options.now?.() ?? Date.now();
             if (!policy?.autoPrime || policy.paused || policy.drained || policy.emergencyOnly || account.enabled === false || account.authInvalidatedAt || (account.coolingDownUntil ?? 0) > now)
                 continue;
             const lastAttempt = attempts[key];

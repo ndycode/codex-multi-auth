@@ -91,6 +91,7 @@ const APP_RUNTIME_HELPER_INSTALL_APP_SERVER_SHIM_ENV =
 	"CODEX_MULTI_AUTH_APP_ROTATION_INSTALL_APP_SERVER_SHIM";
 const APP_RUNTIME_HELPER_PROVIDER_ID_ENV =
 	"CODEX_MULTI_AUTH_APP_ROTATION_PROVIDER_ID";
+const CLI_NATIVE_OPENAI_PROVIDER_ENV = "CODEX_MULTI_AUTH_NATIVE_OPENAI";
 const RUNTIME_ROTATION_PROXY_UPSTREAM_BASE_URL_ENV =
 	"CODEX_MULTI_AUTH_RUNTIME_PROXY_UPSTREAM_BASE_URL";
 const APP_SERVER_CONFIG_ARGS_ENV =
@@ -270,6 +271,12 @@ function createRuntimeRotationProxyOptions(clientApiKey, upstreamBaseUrl) {
 	return upstreamBaseUrl
 		? { clientApiKey, upstreamBaseUrl }
 		: { clientApiKey };
+}
+
+function isCliNativeOpenaiProviderEnabled(env = process.env) {
+	return ["1", "true", "yes", "on"].includes(
+		(env[CLI_NATIVE_OPENAI_PROVIDER_ENV] ?? "").trim().toLowerCase(),
+	);
 }
 
 async function loadRuntimeConstants() {
@@ -1294,6 +1301,7 @@ async function loadRuntimeConfigTomlModule() {
 		const mod = await import("../dist/lib/runtime/config-toml.js");
 		if (
 			typeof mod.rewriteConfigTomlForRuntimeRotationProvider !== "function" ||
+			typeof mod.rewriteConfigTomlForNativeOpenaiProvider !== "function" ||
 			typeof mod.tomlStringLiteral !== "function"
 		) {
 			return null;
@@ -4230,6 +4238,7 @@ function createRuntimeRotationProxyCodexHome(
 	proxyBaseUrl,
 	clientApiKey,
 	configTomlModule,
+	providerId = RUNTIME_ROTATION_PROXY_PROVIDER_ID,
 ) {
 	const originalCodexHome = resolveRuntimeRotationProxyOriginalCodexHome(baseEnv);
 	const shadowCodexHome = createRuntimeRotationShadowHome(originalCodexHome);
@@ -4266,12 +4275,18 @@ function createRuntimeRotationProxyCodexHome(
 		const rawConfig = existsSync(originalConfigPath)
 			? readFileSync(originalConfigPath, "utf8")
 			: "";
-		const runtimeConfig = mirrorRuntimeShadowHookTrustState(
-			configTomlModule.rewriteConfigTomlForRuntimeRotationProvider(
+		const rewrittenConfig = providerId === "openai"
+			? configTomlModule.rewriteConfigTomlForNativeOpenaiProvider(
+				rawConfig,
+				proxyBaseUrl,
+			)
+			: configTomlModule.rewriteConfigTomlForRuntimeRotationProvider(
 				rawConfig,
 				proxyBaseUrl,
 				clientApiKey,
-			),
+			);
+		const runtimeConfig = mirrorRuntimeShadowHookTrustState(
+			rewrittenConfig,
 			originalCodexHome,
 			shadowCodexHome,
 			configTomlModule.tomlStringLiteral,
@@ -5311,6 +5326,7 @@ async function runRuntimeRotationAppHelper(identityToken = "") {
 					proxyServer.baseUrl,
 					clientApiKey,
 					configTomlModule,
+					process.env[APP_RUNTIME_HELPER_PROVIDER_ID_ENV] ?? RUNTIME_ROTATION_PROXY_PROVIDER_ID,
 				);
 		// The shim only exists so a Codex process that spawns its own
 		// `codex app-server` through `CODEX_CLI_PATH` — the desktop app — gets that
@@ -5756,6 +5772,8 @@ async function createRuntimeRotationProxyContextIfEnabled(
 		return baseContext;
 	}
 
+	const cliNativeOpenaiProvider = isCliNativeOpenaiProviderEnabled(baseContext.env);
+
 	// A helper that cannot start is a hard failure for these branches — unlike the
 	// shadow path below, there is no rotation-off shape left to degrade into. Turn
 	// it into a diagnostic and a nonzero exit rather than an unhandled rejection,
@@ -5788,6 +5806,7 @@ async function createRuntimeRotationProxyContextIfEnabled(
 	// its whole life. Same reasoning that moved `resume`/`fork` in #648 (#659).
 	if (isCodexAppServerCommand(rawArgs)) {
 		return startAppHelperContext({
+			providerId: cliNativeOpenaiProvider ? "openai" : RUNTIME_ROTATION_PROXY_PROVIDER_ID,
 			// A resident server owns its proxy for its whole lifetime.
 			detachOnExit: false,
 			useCanonicalHome: true,
@@ -5799,7 +5818,9 @@ async function createRuntimeRotationProxyContextIfEnabled(
 		});
 	}
 	if (isCodexAppCommand(rawArgs)) {
-		return startAppHelperContext();
+		return startAppHelperContext({
+			providerId: cliNativeOpenaiProvider ? "openai" : RUNTIME_ROTATION_PROXY_PROVIDER_ID,
+		});
 	}
 	// Classify once: each predicate re-walks the whole argv, and the root-TUI
 	// answer is needed twice below.
@@ -5809,7 +5830,10 @@ async function createRuntimeRotationProxyContextIfEnabled(
 		return startAppHelperContext({
 			detachOnExit: true,
 			useCanonicalHome: true,
-			providerId: resumeProvider === "openai" ? "openai" : RUNTIME_ROTATION_PROXY_PROVIDER_ID,
+			providerId: resolveRuntimeRotationForwardProviderId(
+				cliNativeOpenaiProvider,
+				resumeProvider,
+			),
 			// Root TUI launches may carry the optional `[PROMPT]` positional
 			// (possibly forced by `--`); the provider overrides must stay on the
 			// option side of it. `resume`/`fork` keep the appended ordering their
@@ -5834,6 +5858,11 @@ async function createRuntimeRotationProxyContextIfEnabled(
 		return baseContext;
 	}
 
+	const resumeProvider = resolveResumeSessionProvider(rawArgs, baseContext.env);
+	const providerId = resolveRuntimeRotationForwardProviderId(
+		cliNativeOpenaiProvider,
+		resumeProvider,
+	);
 	let proxyServer;
 	let shadowContext;
 	try {
@@ -5849,6 +5878,7 @@ async function createRuntimeRotationProxyContextIfEnabled(
 			proxyServer.baseUrl,
 			clientApiKey,
 			configTomlModule,
+			providerId,
 		);
 	} catch (error) {
 		try {
@@ -5884,7 +5914,15 @@ async function createRuntimeRotationProxyContextIfEnabled(
 
 	const providerArgs = [
 		"-c",
-		`model_provider=${configTomlModule.tomlStringLiteral(RUNTIME_ROTATION_PROXY_PROVIDER_ID)}`,
+		`model_provider=${configTomlModule.tomlStringLiteral(providerId)}`,
+		...(providerId === "openai"
+			? [
+					"-c",
+					`openai_base_url=${configTomlModule.tomlStringLiteral(proxyServer.baseUrl)}`,
+					"-c",
+					"disable_response_storage=false",
+				]
+			: []),
 	];
 	return {
 		// Same separator rule as buildForwardArgs: everything after a `--`
@@ -6232,9 +6270,54 @@ function isCodexInteractiveResumeCommand(rawArgs) {
 // endpoint; account selection still happens inside the rotation proxy.
 // `fork` resolves the source session's provider the same way so a forked
 // native rollout keeps `model_provider=openai` instead of being re-labeled.
-function resolveResumeSessionProvider(rawArgs, env = process.env) {
+function findResumeLikeForwardedCommand(rawArgs) {
 	const command = findForwardedCommand(rawArgs);
-	if (command?.command !== "resume" && command?.command !== "fork") return null;
+	if (command?.command === "resume" || command?.command === "fork") return command;
+	if (command?.command !== "exec") return null;
+	for (let index = command.index + 1; index < rawArgs.length; index += 1) {
+		const arg = rawArgs[index];
+		if (arg === "--") break;
+		if (arg === "resume") return { command: "resume", index };
+		if (consumesNextArg(arg)) {
+			index += 1;
+			continue;
+		}
+		if (typeof arg === "string" && arg.startsWith("-")) continue;
+		return null;
+	}
+	return null;
+}
+
+function resolveRuntimeRotationForwardProviderId(nativeOpenaiEnabled, resumeProvider) {
+	if (resumeProvider === "openai") return "openai";
+	if (nativeOpenaiEnabled && resumeProvider === null) return "openai";
+	return RUNTIME_ROTATION_PROXY_PROVIDER_ID;
+}
+
+function resolveForwardedWorkingDirectory(rawArgs, baseCwd = process.cwd()) {
+	let cwd = baseCwd;
+	for (let index = 0; index < rawArgs.length; index += 1) {
+		const arg = rawArgs[index];
+		if (arg === "--") break;
+		if ((arg === "-C" || arg === "--cd") && typeof rawArgs[index + 1] === "string") {
+			cwd = resolvePath(baseCwd, rawArgs[index + 1]);
+			index += 1;
+			continue;
+		}
+		if (typeof arg === "string" && arg.startsWith("--cd=")) {
+			cwd = resolvePath(baseCwd, arg.slice(5));
+			continue;
+		}
+		if (typeof arg === "string" && arg.startsWith("-C") && arg.length > 2) {
+			cwd = resolvePath(baseCwd, arg.slice(2).replace(/^=/, ""));
+		}
+	}
+	return cwd;
+}
+
+function resolveResumeSessionProvider(rawArgs, env = process.env) {
+	const command = findResumeLikeForwardedCommand(rawArgs);
+	if (!command) return null;
 	let requestedId = null;
 	let useLast = false;
 	let showAll = false;
@@ -6261,7 +6344,7 @@ function resolveResumeSessionProvider(rawArgs, env = process.env) {
 	if (!requestedId && !useLast) return null;
 	const sessionsRoot = join(resolveCodexHomeDir(env), "sessions");
 	const targetSuffix = requestedId ? `-${requestedId}.jsonl`.toLowerCase() : null;
-	const currentDirectory = process.cwd();
+	const currentDirectory = resolveForwardedWorkingDirectory(rawArgs);
 	const candidates = [];
 	const collectRollouts = (directory) => {
 		let entries;
@@ -7111,7 +7194,7 @@ export function getResumePickerRequest(args, cwd = process.cwd()) {
 		if (arg === "--include-non-interactive") includeNonInteractive = true;
 		if (arg === "-C" || arg === "--cd") cwd = resolvePath(baseCwd, args[i + 1]);
 		else if (arg.startsWith("--cd=")) cwd = resolvePath(baseCwd, arg.slice(5));
-		else if (arg.startsWith("-C") && arg.length > 2) cwd = resolvePath(baseCwd, arg.slice(2));
+		else if (arg.startsWith("-C") && arg.length > 2) cwd = resolvePath(baseCwd, arg.slice(2).replace(/^=/, ""));
 		if (["-c", "--config", "-p", "--profile", "--enable", "--disable"].includes(arg)) {
 			configArgs.push(arg, args[i + 1]);
 		} else if (/^--(config|profile|enable|disable)=/.test(arg) || /^-[cp].+/.test(arg)) {

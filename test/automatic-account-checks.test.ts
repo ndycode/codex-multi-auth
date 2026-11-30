@@ -172,6 +172,7 @@ it("checks distinct records sharing an organization independently and keeps limi
     const f = fixture();
     f.storage.accounts = [0, 1].map(i => ({ recordId: `record-${i}`, accountId: "shared-org", email: `fixture-${i}@example.test`, refreshToken: `refresh-${i}`, addedAt: 1, lastUsed: 1 }));
     f.enable(0);
+    f.enable(1);
     await runAutomaticAccountChecks(f.options);
     expect(f.check.mock.calls.map(call => call[1])).toEqual([0, 1]);
     const journal = JSON.parse(await fs.readFile(f.options.path, "utf8"));

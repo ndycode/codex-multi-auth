@@ -300,6 +300,40 @@ function createRuntimeConfigTomlFixtureModule(fixtureRoot: string): string {
 			"  ];",
 			"  return `${withModelProvider}${lineEnding}${lineEnding}${providerBlock.join(lineEnding)}${lineEnding}`;",
 			"}",
+			"export function rewriteConfigTomlForNativeOpenaiProvider(rawConfig, baseUrl) {",
+			"  const lineEnding = rawConfig.includes('\\r\\n') ? '\\r\\n' : '\\n';",
+			"  const lines = removeProviderBlock(rawConfig).split(/\\r?\\n/);",
+			"  const assignment = `openai_base_url = ${tomlStringLiteral(baseUrl)}`;",
+			"  const output = [];",
+			"  let replaced = false;",
+			"  let providerReplaced = false;",
+			"  let inTopLevel = true;",
+			"  for (const line of lines) {",
+			"    if (readTomlTableName(line) !== null) {",
+			"      if (inTopLevel && !replaced) { output.push(assignment); replaced = true; }",
+			"      if (inTopLevel && !providerReplaced) { output.push('model_provider = \"openai\"'); providerReplaced = true; }",
+			"      inTopLevel = false;",
+			"      output.push(line);",
+			"      continue;",
+			"    }",
+			"    if (inTopLevel && /^\\s*openai_base_url\\s*=/.test(line)) {",
+			"      if (!replaced) { output.push(assignment); replaced = true; }",
+			"      continue;",
+			"    }",
+			"    if (inTopLevel && /^\\s*model_provider\\s*=/.test(line)) {",
+			"      if (!providerReplaced) { output.push('model_provider = \"openai\"'); providerReplaced = true; }",
+			"      continue;",
+			"    }",
+			"    if (inTopLevel && /^\\s*disable_response_storage\\s*=\\s*true/i.test(line)) {",
+			"      output.push('disable_response_storage = false');",
+			"      continue;",
+			"    }",
+			"    output.push(line);",
+			"  }",
+			"  if (!replaced) output.push(assignment);",
+			"  if (!providerReplaced) output.push('model_provider = \"openai\"');",
+			"  return `${output.join(lineEnding).replace(/[\\r\\n]*$/, '')}${lineEnding}`;",
+			"}",
 		].join("\n"),
 		"utf8",
 	);
@@ -5418,6 +5452,44 @@ describe("codex bin wrapper", () => {
 		await waitForFileText(markerPath, "start:http://127.0.0.1:4567\nclose\n");
 	});
 
+	it("keeps a rotation-provider rollout visible when native OpenAI mode is enabled", async () => {
+		const fixtureRoot = createWrapperFixture();
+		createRuntimeRotationProxyFixtureModule(fixtureRoot);
+		const fakeBin = createCustomFakeCodexBin(fixtureRoot, [
+			"#!/usr/bin/env node",
+			"const args = process.argv.slice(2);",
+			'if (args[0] === "app-server") process.exit(0);',
+			'const providerArg = args.find((arg) => arg.startsWith("model_provider=")) ?? "";',
+			"console.log(`PROVIDER_ARG:${providerArg}`);",
+			"process.exit(0);",
+		]);
+		const originalHome = join(fixtureRoot, "codex-home");
+		const markerPath = join(fixtureRoot, "proxy-marker.txt");
+		const sessionId = "019ddf47-2c01-7c73-9f81-ab0cd9c1d5b8";
+		mkdirSync(join(originalHome, "sessions", "2026", "10", "16"), { recursive: true });
+		writeFileSync(join(originalHome, "config.toml"), 'model_provider = "openai"\n', "utf8");
+		writeFileSync(
+			join(originalHome, "sessions", "2026", "10", "16", `rollout-2026-10-16T00-00-00-${sessionId}.jsonl`),
+			JSON.stringify({ type: "session_meta", payload: { id: sessionId, model_provider: RUNTIME_ROTATION_PROXY_PROVIDER_ID } }) + "\n",
+			"utf8",
+		);
+
+		const result = runWrapper(fixtureRoot, ["resume", sessionId], {
+			CODEX_MULTI_AUTH_REAL_CODEX_BIN: fakeBin,
+			CODEX_HOME: originalHome,
+			ORIGINAL_CODEX_HOME: originalHome,
+			CODEX_MULTI_AUTH_RUNTIME_ROTATION_PROXY: "1",
+			CODEX_MULTI_AUTH_NATIVE_OPENAI: "1",
+			CODEX_MULTI_AUTH_APP_ROTATION_IDLE_MS: "200",
+			CODEX_MULTI_AUTH_TEST_PROXY_MARKER: markerPath,
+			OPENAI_API_KEY: undefined,
+		});
+		const output = combinedOutput(result);
+		if (result.status !== 0) throw new Error(output);
+		expect(output).toContain(`PROVIDER_ARG:model_provider="${RUNTIME_ROTATION_PROXY_PROVIDER_ID}"`);
+		await waitForFileText(markerPath, "start:http://127.0.0.1:4567\nclose\n");
+	});
+
 	// `codex resume --last` resumes the newest session recorded *in this
 	// directory*. A newer rollout from another project must not win the pick:
 	// its provider could differ and the resumed thread would silently switch
@@ -5636,6 +5708,150 @@ describe("codex bin wrapper", () => {
 		expect(result.stdout).toContain(
 			'FORWARDED:exec status -c cli_auth_credentials_store="file" -c model_provider="codex-multi-auth-runtime-proxy"',
 		);
+	});
+
+	it("routes a native desktop app launch through the proxy in its shadow config", async () => {
+		const fixtureRoot = createWrapperFixture();
+		createRuntimeRotationProxyFixtureModule(fixtureRoot);
+		const fakeBin = createCustomFakeCodexBin(fixtureRoot, [
+			"#!/usr/bin/env node",
+			'const fs = require("node:fs");',
+			'const path = require("node:path");',
+			'console.log(`FORWARDED:${process.argv.slice(2).join(" ")}`);',
+			'console.log(`CONFIG:${fs.readFileSync(path.join(process.env.CODEX_HOME ?? "", "config.toml"), "utf8")}`);',
+			"process.exit(0);",
+		]);
+		const originalHome = join(fixtureRoot, "codex-home");
+		const markerPath = join(fixtureRoot, "proxy-marker.txt");
+		mkdirSync(originalHome, { recursive: true });
+		writeFileSync(
+			join(originalHome, "config.toml"),
+			'model_provider = "custom-provider"\ndisable_response_storage = true\n',
+			"utf8",
+		);
+
+		const result = runWrapper(fixtureRoot, ["app", "."], {
+			CODEX_MULTI_AUTH_REAL_CODEX_BIN: fakeBin,
+			CODEX_HOME: originalHome,
+			ORIGINAL_CODEX_HOME: originalHome,
+			CODEX_MULTI_AUTH_RUNTIME_ROTATION_PROXY: "1",
+			CODEX_MULTI_AUTH_NATIVE_OPENAI: "1",
+			CODEX_MULTI_AUTH_APP_ROTATION_IDLE_MS: "200",
+			CODEX_MULTI_AUTH_TEST_PROXY_MARKER: markerPath,
+			OPENAI_API_KEY: undefined,
+		});
+
+		const output = combinedOutput(result);
+		if (result.status !== 0) throw new Error(output);
+		expect(output).toContain('model_provider="openai"');
+		expect(output).toMatch(/openai_base_url = "http:\/\/127\.0\.0\.1:\d+"/);
+		expect(output).toContain("disable_response_storage = false");
+		expect(output).not.toContain('model_provider="codex-multi-auth-runtime-proxy"');
+		await waitForFileText(markerPath, "start:http://127.0.0.1:4567\nclose\n");
+	});
+
+	it("honors native OpenAI provider mode for exec resume", () => {
+		const fixtureRoot = createWrapperFixture();
+		createRuntimeRotationProxyFixtureModule(fixtureRoot);
+		const fakeBin = createCustomFakeCodexBin(fixtureRoot, [
+			"#!/usr/bin/env node",
+			'console.log(`FORWARDED:${process.argv.slice(2).join(" ")}`);',
+			"process.exit(0);",
+		]);
+		const originalHome = join(fixtureRoot, "codex-home");
+		mkdirSync(originalHome, { recursive: true });
+		writeFileSync(
+			join(originalHome, "config.toml"),
+			'model_provider = "openai"\n',
+			"utf8",
+		);
+
+		const result = runWrapper(fixtureRoot, ["exec", "resume", "123e4567-e89b-42d3-a456-426614174000"], {
+			CODEX_MULTI_AUTH_REAL_CODEX_BIN: fakeBin,
+			CODEX_HOME: originalHome,
+			ORIGINAL_CODEX_HOME: originalHome,
+			CODEX_MULTI_AUTH_RUNTIME_ROTATION_PROXY: "1",
+			CODEX_MULTI_AUTH_NATIVE_OPENAI: "1",
+			OPENAI_API_KEY: undefined,
+		});
+
+		const output = combinedOutput(result);
+		if (result.status !== 0) throw new Error(output);
+		expect(output).toContain('model_provider="openai"');
+		expect(output).toContain("openai_base_url=");
+		expect(output).not.toContain('model_provider="codex-multi-auth-runtime-proxy"');
+	});
+
+	it("keeps a rotation-provider exec resume on the rotation provider in native mode", () => {
+		const fixtureRoot = createWrapperFixture();
+		createRuntimeRotationProxyFixtureModule(fixtureRoot);
+		const fakeBin = createCustomFakeCodexBin(fixtureRoot, [
+			"#!/usr/bin/env node",
+			'console.log(`FORWARDED:${process.argv.slice(2).join(" ")}`);',
+			"process.exit(0);",
+		]);
+		const originalHome = join(fixtureRoot, "codex-home");
+		const sessionId = "123e4567-e89b-42d3-a456-426614174001";
+		mkdirSync(join(originalHome, "sessions", "2026", "10", "16"), { recursive: true });
+		writeFileSync(join(originalHome, "config.toml"), 'model_provider = "openai"\n', "utf8");
+		writeFileSync(
+			join(originalHome, "sessions", "2026", "10", "16", `rollout-2026-10-16T00-00-00-${sessionId}.jsonl`),
+			JSON.stringify({ type: "session_meta", payload: { id: sessionId, model_provider: RUNTIME_ROTATION_PROXY_PROVIDER_ID } }) + "\n",
+			"utf8",
+		);
+
+		const result = runWrapper(fixtureRoot, ["exec", "resume", sessionId], {
+			CODEX_MULTI_AUTH_REAL_CODEX_BIN: fakeBin,
+			CODEX_HOME: originalHome,
+			ORIGINAL_CODEX_HOME: originalHome,
+			CODEX_MULTI_AUTH_RUNTIME_ROTATION_PROXY: "1",
+			CODEX_MULTI_AUTH_NATIVE_OPENAI: "1",
+			OPENAI_API_KEY: undefined,
+		});
+
+		const output = combinedOutput(result);
+		if (result.status !== 0) throw new Error(output);
+		expect(output).toContain(`model_provider="${RUNTIME_ROTATION_PROXY_PROVIDER_ID}"`);
+		expect(output).not.toContain('model_provider="openai"');
+	});
+
+	it("uses the `-C` directory when probing exec resume --last", () => {
+		const fixtureRoot = createWrapperFixture();
+		createRuntimeRotationProxyFixtureModule(fixtureRoot);
+		const fakeBin = createCustomFakeCodexBin(fixtureRoot, [
+			"#!/usr/bin/env node",
+			'console.log(`FORWARDED:${process.argv.slice(2).join(" ")}`);',
+			"process.exit(0);",
+		]);
+		const originalHome = join(fixtureRoot, "codex-home");
+		const targetCwd = join(fixtureRoot, "target-project");
+		const sessionDir = join(originalHome, "sessions", "2026", "10", "16");
+		mkdirSync(sessionDir, { recursive: true });
+		mkdirSync(targetCwd, { recursive: true });
+		writeFileSync(join(originalHome, "config.toml"), 'model_provider = "openai"\n', "utf8");
+		const foreignId = "123e4567-e89b-42d3-a456-426614174002";
+		const targetId = "123e4567-e89b-42d3-a456-426614174003";
+		const foreignPath = join(sessionDir, `rollout-2026-10-16T00-00-00-${foreignId}.jsonl`);
+		const targetPath = join(sessionDir, `rollout-2026-10-16T00-00-01-${targetId}.jsonl`);
+		writeFileSync(foreignPath, JSON.stringify({ type: "session_meta", payload: { id: foreignId, model_provider: "openai", cwd: process.cwd() } }) + "\n", "utf8");
+		writeFileSync(targetPath, JSON.stringify({ type: "session_meta", payload: { id: targetId, model_provider: RUNTIME_ROTATION_PROXY_PROVIDER_ID, cwd: targetCwd } }) + "\n", "utf8");
+		const now = new Date();
+		utimesSync(foreignPath, now, now);
+		utimesSync(targetPath, new Date(now.getTime() - 60_000), new Date(now.getTime() - 60_000));
+
+		const result = runWrapper(fixtureRoot, ["exec", `-C=${targetCwd}`, "resume", "--last"], {
+			CODEX_MULTI_AUTH_REAL_CODEX_BIN: fakeBin,
+			CODEX_HOME: originalHome,
+			ORIGINAL_CODEX_HOME: originalHome,
+			CODEX_MULTI_AUTH_RUNTIME_ROTATION_PROXY: "1",
+			CODEX_MULTI_AUTH_NATIVE_OPENAI: "1",
+			OPENAI_API_KEY: undefined,
+		});
+
+		const output = combinedOutput(result);
+		if (result.status !== 0) throw new Error(output);
+		expect(output).toContain(`model_provider="${RUNTIME_ROTATION_PROXY_PROVIDER_ID}"`);
+		expect(output).not.toContain('model_provider="openai"');
 	});
 
 	// Printing help makes no model requests, so it must not pay for the rotation

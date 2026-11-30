@@ -1,6 +1,7 @@
 import { RATE_LIMIT_CACHE_TTL_MS } from "../lib/constants.js";
 import { describe, expect, it } from "vitest";
 import {
+	mergeQuotaSchedulerSnapshotWindows,
 	PreemptiveQuotaScheduler,
 	readQuotaSchedulerSnapshot,
 } from "../lib/preemptive-quota-scheduler.js";
@@ -326,6 +327,103 @@ describe("preemptive quota scheduler", () => {
 		const decision = scheduler.getDeferral("acc:model", 5_000);
 		expect(decision.defer).toBe(true);
 		expect(decision.reason).toBe("quota-near-exhaustion");
+	});
+
+	it("parses window durations from codex quota headers", () => {
+		const snapshot = readQuotaSchedulerSnapshot(
+			new Headers({
+				"x-codex-primary-used-percent": "95",
+				"x-codex-primary-window-minutes": "10080",
+				"x-codex-secondary-used-percent": "0",
+				"x-codex-secondary-window-minutes": "300",
+			}),
+			200,
+			1_000,
+		);
+
+		expect(snapshot?.primary.windowMinutes).toBe(10_080);
+		expect(snapshot?.secondary.windowMinutes).toBe(300);
+	});
+
+	it("applies the 7d threshold to a weekly window reported in the primary slot", () => {
+		const scheduler = new PreemptiveQuotaScheduler({
+			remainingPercentThresholdPrimary: 5,
+			remainingPercentThresholdSecondary: 0,
+		});
+		scheduler.update("acc:model", {
+			status: 200,
+			primary: { usedPercent: 95, windowMinutes: 10_080, resetAtMs: 100_000 },
+			secondary: { usedPercent: 0 },
+			updatedAt: 1_000,
+		});
+
+		expect(scheduler.getDeferral("acc:model", 5_000)).toEqual({
+			defer: false,
+			waitMs: 0,
+		});
+	});
+
+	it("preserves weekly window metadata when a stream frame refreshes only usage", () => {
+		const previous = {
+			status: 200,
+			primary: { usedPercent: 95, windowMinutes: 10_080, resetAtMs: 100_000 },
+			secondary: { usedPercent: 0 },
+			updatedAt: 1_000,
+		};
+		const merged = mergeQuotaSchedulerSnapshotWindows(previous, {
+			status: 200,
+			primary: { usedPercent: 96 },
+			secondary: {},
+			updatedAt: 2_000,
+		});
+		const scheduler = new PreemptiveQuotaScheduler({
+			remainingPercentThresholdPrimary: 5,
+			remainingPercentThresholdSecondary: 0,
+		});
+		scheduler.update("acc:model", merged);
+
+		expect(merged.primary.windowMinutes).toBe(10_080);
+		expect(scheduler.getDeferral("acc:model", 5_000)).toEqual({
+			defer: false,
+			waitMs: 0,
+		});
+	});
+
+	it("drops an expired reset when fresh usage replaces the window", () => {
+		const merged = mergeQuotaSchedulerSnapshotWindows({
+			status: 200,
+			primary: { usedPercent: 99, windowMinutes: 300, resetAtMs: 4_000 },
+			secondary: {},
+			updatedAt: 1_000,
+		}, {
+			status: 200,
+			primary: { usedPercent: 96 },
+			secondary: {},
+			updatedAt: 5_000,
+		});
+		const scheduler = new PreemptiveQuotaScheduler({
+			remainingPercentThresholdPrimary: 5,
+			maxDeferralMs: 30_000,
+		});
+		scheduler.update("acc:model", merged);
+
+		expect(merged.primary.resetAtMs).toBeUndefined();
+		expect(scheduler.getDeferral("acc:model", 5_100).waitMs).toBe(30_000);
+	});
+
+	it("keeps short primary-slot windows on the 5h threshold", () => {
+		const scheduler = new PreemptiveQuotaScheduler({
+			remainingPercentThresholdPrimary: 5,
+			remainingPercentThresholdSecondary: 0,
+		});
+		scheduler.update("acc:model", {
+			status: 200,
+			primary: { usedPercent: 95, windowMinutes: 300, resetAtMs: 100_000 },
+			secondary: { usedPercent: 0 },
+			updatedAt: 1_000,
+		});
+
+		expect(scheduler.getDeferral("acc:model", 5_000).defer).toBe(true);
 	});
 
 	it("can disable preemptive deferral without clearing snapshots", () => {

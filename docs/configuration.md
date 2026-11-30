@@ -89,6 +89,7 @@ These are safe for most operators and cover the common day-to-day adjustments.
 | `CODEX_MODE=0/1` | Toggle Codex mode |
 | `CODEX_MULTI_AUTH_RUNTIME_ROTATION_PROXY=0/1` | Opt out/in of routing forwarded Codex traffic through the localhost account-rotation proxy |
 | `CODEX_MULTI_AUTH_FORCE_ACCOUNT=<index\|email\|id>` | Force one account for a single forwarded `codex-multi-auth-codex` run (equivalent to `--account`, which wins when both are set). Ephemeral and fail-hard; requires the runtime rotation proxy. See [Force an account for one invocation](reference/commands.md#force-an-account-for-one-invocation) |
+| `CODEX_MULTI_AUTH_NATIVE_OPENAI=1` | Keep the wrapper on Codex's built-in `openai` provider while routing it through the loopback rotation proxy with `openai_base_url`; preserves `model_provider = "openai"` so rotated and non-rotated sessions remain resumable |
 | `CODEX_MULTI_AUTH_APP_ROTATION_IDLE_MS=<ms>` | Idle shutdown for the wrapper-launched Codex app helper (default 12h) |
 | `CODEX_MULTI_AUTH_APP_ROTATION_MAX_LIFETIME_MS=<ms>` | Absolute ceiling on a helper's life regardless of activity (default 24h; `0` disables) |
 | `CODEX_MULTI_AUTH_APP_ROTATION_DETACHED_IDLE_MS=<ms>` | Idle window once a helper's launcher is gone, nothing is connected, and the helper has never served a request (default 15m; `0` restores the full idle timeout) |

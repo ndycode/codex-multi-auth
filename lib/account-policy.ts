@@ -122,30 +122,105 @@ export function getAccountPolicyPath(): string {
 	return join(getCodexMultiAuthDir(), ACCOUNT_POLICY_FILE_NAME);
 }
 
+type AccountPolicyIdentity = Pick<AccountMetadataV3, "accountId" | "email"> & {
+	refreshToken?: string | null;
+};
+
+function legacyPolicyIdentity(account: AccountPolicyIdentity): string {
+	const refreshFallback = account.refreshToken?.trim();
+	return (
+		account.accountId?.trim() ||
+		account.email?.trim().toLowerCase() ||
+		(refreshFallback ? `refresh:${refreshFallback}` : "unknown")
+	);
+}
+
+function hashPolicyIdentity(identity: string): string {
+	return `sha256:${createHash("sha256").update(identity).digest("hex")}`;
+}
+
+/** Identity format used before workspace seats were disambiguated. */
+export function getLegacyAccountPolicyKey(
+	account: AccountPolicyIdentity,
+	_index?: number,
+): string {
+	return hashPolicyIdentity(legacyPolicyIdentity(account));
+}
+
 export function getAccountPolicyKey(
-	account: Pick<AccountMetadataV3, "accountId" | "email"> & {
-		refreshToken?: string | null;
-	},
+	account: AccountPolicyIdentity,
 	_index?: number,
 ): string {
 	// The key must be stable across processes and independent of the account's
 	// slot (policy state is persisted and survives reordering), so it is derived
 	// from identity, never from `_index`.
 	//
-	// An account whose accountId AND email are both missing — freshly imported,
-	// or not yet hydrated from its token — used to hash the literal "unknown",
-	// which gave EVERY such account the same key: pausing, draining or tagging
-	// one silently applied to all of them. Fall back to the refresh token
-	// instead, which every account has and no two accounts share. It is
-	// namespaced before hashing so a token value can never collide with an
-	// email or accountId of the same text, and only its digest is persisted.
-	// Mirrors getAccountIdentityKey's `allowRefreshFallback`.
+	// Business/Team workspaces share one accountId across member seats while
+	// quota and policy are per member. Prefer the composite workspace+member
+	// identity when both are known; single-workspace legacy rows remain readable
+	// through getLegacyAccountPolicyKey and are copied forward on first write.
+	const accountId = account.accountId?.trim();
+	const email = account.email?.trim().toLowerCase();
 	const refreshFallback = account.refreshToken?.trim();
-	const identity =
-		account.accountId?.trim() ||
-		account.email?.trim().toLowerCase() ||
-		(refreshFallback ? `refresh:${refreshFallback}` : "unknown");
-	return `sha256:${createHash("sha256").update(identity).digest("hex")}`;
+	const identity = accountId && email
+		? `account-member-v1:${JSON.stringify([accountId, email])}`
+		: accountId ||
+			email ||
+			(refreshFallback ? `refresh:${refreshFallback}` : "unknown");
+	return hashPolicyIdentity(identity);
+}
+
+/** Read a policy using the current seat key, falling back to its legacy workspace key. */
+export function resolveAccountPolicy(
+	store: AccountPolicyStore,
+	account: AccountPolicyIdentity,
+	index?: number,
+): AccountPolicy | undefined {
+	return store.accounts[getAccountPolicyKey(account, index)] ??
+		store.accounts[getLegacyAccountPolicyKey(account, index)];
+}
+
+/** Copy a legacy workspace-level row to its seat key once. Returns true when a row was copied. */
+export function migrateAccountPolicyToSeatKey(
+	store: AccountPolicyStore,
+	account: AccountPolicyIdentity,
+	index?: number,
+): boolean {
+	const accountKey = getAccountPolicyKey(account, index);
+	const legacyKey = getLegacyAccountPolicyKey(account, index);
+	const legacyPolicy = store.accounts[legacyKey];
+	if (legacyKey === accountKey || store.accounts[accountKey] || !legacyPolicy) return false;
+	store.accounts[accountKey] = {
+		...structuredClone(legacyPolicy),
+		accountKey,
+	};
+	return true;
+}
+
+/**
+ * Copy a shared legacy workspace row forward to every matching seat in the
+ * current pool. This preserves pre-split workspace policy intent while making
+ * later per-seat mutations independent instead of shared through the fallback.
+ */
+export function migrateSharedWorkspaceAccountPolicies(
+	store: AccountPolicyStore,
+	accounts: readonly AccountPolicyIdentity[],
+): number {
+	let copied = 0;
+	const legacyKeys = new Set<string>();
+	for (const account of accounts) {
+		if (!account.accountId?.trim() || !account.email?.trim()) continue;
+		const legacyKey = getLegacyAccountPolicyKey(account);
+		if (!store.accounts[legacyKey]) continue;
+		legacyKeys.add(legacyKey);
+	}
+	for (const legacyKey of legacyKeys.values()) {
+		for (const account of accounts) {
+			if (getLegacyAccountPolicyKey(account) !== legacyKey) continue;
+			if (migrateAccountPolicyToSeatKey(store, account)) copied += 1;
+		}
+	}
+	return copied;
 }
 
 export async function loadAccountPolicyStore(options: { strict?: boolean } = {}): Promise<AccountPolicyStore> {

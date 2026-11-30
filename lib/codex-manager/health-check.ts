@@ -1,5 +1,5 @@
 import { subscriptionStatus, formatSubscriptionStatus } from "./formatters/subscription-status.js";
-import { getAccountPolicyKey, loadAccountPolicyStore } from "../account-policy.js";
+import { loadAccountPolicyStore, resolveAccountPolicy } from "../account-policy.js";
 import { automaticCheckWorkspaceId } from "../runtime/automatic-account-checks.js";
 import { refreshAndPrintResetCredits } from "../runtime/account-reset-credits.js";
 import { mapWithConcurrency } from "../concurrency.js";
@@ -100,7 +100,7 @@ export async function runHealthCheck(
 			: null;
 
 	const policies = await loadAccountPolicyStore({strict:true}).catch(() => null);
-	const subscriptionLine = (account: Parameters<typeof subscriptionStatus>[0], snapshot: Awaited<ReturnType<typeof fetchCodexQuotaSnapshot>>) => formatSubscriptionStatus(subscriptionStatus(account, {...snapshot, updatedAt: snapshot.observedAt ?? Date.now()}, policies ? policies.accounts[getAccountPolicyKey(account)] ?? {} : undefined, Date.now()));
+	const subscriptionLine = (account: Parameters<typeof subscriptionStatus>[0], snapshot: Awaited<ReturnType<typeof fetchCodexQuotaSnapshot>>) => formatSubscriptionStatus(subscriptionStatus(account, {...snapshot, updatedAt: snapshot.observedAt ?? Date.now()}, policies ? resolveAccountPolicy(policies, account) ?? {} : undefined, Date.now()));
 	let changed = false;
 	let ok = 0;
 	let failed = 0;

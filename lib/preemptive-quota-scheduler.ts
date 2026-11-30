@@ -3,6 +3,7 @@ import { quotaLeftPercentFromUsed } from "./quota-readiness.js";
 
 export interface QuotaSchedulerWindow {
 	usedPercent?: number;
+	windowMinutes?: number;
 	resetAtMs?: number;
 }
 
@@ -155,19 +156,57 @@ export function readQuotaSchedulerSnapshot(headers: Headers, status: number, now
 	const secondaryUsed = parseFiniteNumberHeader(headers, `${secondaryPrefix}-used-percent`);
 	const primaryResetAt = parseResetAtMs(headers, primaryPrefix, now);
 	const secondaryResetAt = parseResetAtMs(headers, secondaryPrefix, now);
+	const primaryWindowMinutes = parseFiniteIntHeader(headers, `${primaryPrefix}-window-minutes`);
+	const secondaryWindowMinutes = parseFiniteIntHeader(headers, `${secondaryPrefix}-window-minutes`);
 
 	const hasSignal =
 		typeof primaryUsed === "number" ||
 		typeof secondaryUsed === "number" ||
 		typeof primaryResetAt === "number" ||
-		typeof secondaryResetAt === "number";
+		typeof secondaryResetAt === "number" ||
+		typeof primaryWindowMinutes === "number" ||
+		typeof secondaryWindowMinutes === "number";
 	if (!hasSignal) return null;
 
 	return {
 		status,
-		primary: { usedPercent: primaryUsed, resetAtMs: primaryResetAt },
-		secondary: { usedPercent: secondaryUsed, resetAtMs: secondaryResetAt },
+		primary: { usedPercent: primaryUsed, windowMinutes: primaryWindowMinutes, resetAtMs: primaryResetAt },
+		secondary: { usedPercent: secondaryUsed, windowMinutes: secondaryWindowMinutes, resetAtMs: secondaryResetAt },
 		updatedAt: now,
+	};
+}
+
+/**
+ * Merge a newer partial quota frame with the previous observation. Streaming
+ * quota frames often refresh usage without repeating window metadata; duration
+ * and reset fields are window properties, so the last known values remain
+ * authoritative until a frame explicitly replaces them.
+ */
+export function mergeQuotaSchedulerSnapshotWindows(
+	previous: QuotaSchedulerSnapshot | undefined,
+	current: QuotaSchedulerSnapshot,
+): QuotaSchedulerSnapshot {
+	const mergeWindow = (
+		previousWindow: QuotaSchedulerWindow | undefined,
+		currentWindow: QuotaSchedulerWindow,
+	): QuotaSchedulerWindow => {
+		const previousResetAtMs = previousWindow?.resetAtMs;
+		const carryPreviousReset =
+			typeof previousResetAtMs === "number" &&
+			// Fresh usage without a reset timestamp belongs to the current
+			// window. An expired reset only remains useful as a staleness marker
+			// when the frame carried no usage replacement at all.
+			(currentWindow.usedPercent === undefined || previousResetAtMs > current.updatedAt);
+		return {
+			usedPercent: currentWindow.usedPercent ?? previousWindow?.usedPercent,
+			windowMinutes: currentWindow.windowMinutes ?? previousWindow?.windowMinutes,
+			resetAtMs: currentWindow.resetAtMs ?? (carryPreviousReset ? previousResetAtMs : undefined),
+		};
+	};
+	return {
+		...current,
+		primary: mergeWindow(previous?.primary, current.primary),
+		secondary: mergeWindow(previous?.secondary, current.secondary),
 	};
 }
 
@@ -316,14 +355,40 @@ export class PreemptiveQuotaScheduler {
 			}
 		}
 
+		// The primary/secondary slots describe ordering, not duration. Some
+		// weekly-only subscriptions report their 7d window in the primary slot,
+		// so applying the 5h threshold by slot benches them at 5% weekly
+		// remaining even when the 7d threshold is 0. Choose by the window's
+		// measured duration when upstream provides it, preserving slot behavior
+		// for older responses without duration metadata.
+		const thresholdForWindow = (
+			window: QuotaSchedulerWindow,
+			slotThreshold: number,
+		): number => {
+			if (
+				typeof window.windowMinutes === "number" &&
+				Number.isFinite(window.windowMinutes) &&
+				window.windowMinutes >= 24 * 60
+			) {
+				return this.secondaryRemainingPercentThreshold;
+			}
+			if (
+				typeof window.windowMinutes === "number" &&
+				Number.isFinite(window.windowMinutes) &&
+				window.windowMinutes > 0
+			) {
+				return this.primaryRemainingPercentThreshold;
+			}
+			return slotThreshold;
+		};
 		const primaryNearExhausted =
 			typeof snapshot.primary.usedPercent === "number" &&
 			Number.isFinite(snapshot.primary.usedPercent) &&
-			snapshot.primary.usedPercent >= 100 - this.primaryRemainingPercentThreshold;
+			snapshot.primary.usedPercent >= 100 - thresholdForWindow(snapshot.primary, this.primaryRemainingPercentThreshold);
 		const secondaryNearExhausted =
 			typeof snapshot.secondary.usedPercent === "number" &&
 			Number.isFinite(snapshot.secondary.usedPercent) &&
-			snapshot.secondary.usedPercent >= 100 - this.secondaryRemainingPercentThreshold;
+			snapshot.secondary.usedPercent >= 100 - thresholdForWindow(snapshot.secondary, this.secondaryRemainingPercentThreshold);
 		const getNearExhaustedWait = (window: QuotaSchedulerWindow): number => {
 			const trustedWait = trustedResetWaitMs(window, snapshot, now);
 			return trustedWait === null ? this.maxDeferralMs : trustedWait;

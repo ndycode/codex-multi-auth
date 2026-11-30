@@ -6,7 +6,7 @@ import { styleReportText as paint } from "../../ui/format.js";
 import { inferenceAccountKey } from "../../runtime/inference-activity.js";
 import type { ApiRouteCredential } from "../../api-route-store.js";
 import { modelScopeId } from "../../runtime/workspace-model-scopes.js";
-import { loadAccountPolicyStore, getAccountPolicyKey } from "../../account-policy.js";
+import { loadAccountPolicyStore, resolveAccountPolicy } from "../../account-policy.js";
 import { getSchedulingStrategy, loadPluginConfig } from "../../config.js";
 import { formatModelInventory, type ModelInventory } from "../../runtime/model-discovery-status.js";
 import {
@@ -473,7 +473,7 @@ export async function runStatusCommand(
 	const now = deps.getNow?.() ?? Date.now();
 	const activeIndex = storage.accounts.length ? deps.resolveActiveIndex(storage, "codex") : -1;
 	const quotaCache = await deps.loadQuotaCache?.() ?? null;
- const subscriptionStatuses = storage.accounts.map(account => subscriptionStatus(account, findQuotaCacheEntryForAccount(quotaCache, account, storage.accounts), policiesUnavailable ? undefined : accountPolicies.accounts[getAccountPolicyKey(account)] ?? {}, now));
+ const subscriptionStatuses = storage.accounts.map(account => subscriptionStatus(account, findQuotaCacheEntryForAccount(quotaCache, account, storage.accounts), policiesUnavailable ? undefined : resolveAccountPolicy(accountPolicies, account) ?? {}, now));
  const forecastQuotas = storage.accounts.map(account => {
   const cached = findQuotaCacheEntryForAccount(quotaCache, account, storage.accounts);
   const reset=resetSnapshot(account);
@@ -514,7 +514,7 @@ export async function runStatusCommand(
  const automaticOrder = new Map<number,number>();
  if (appBindStatus?.nativeOpenai) {
   const schedulingStrategy = appBindStatus.schedulingStrategy ?? getSchedulingStrategy(loadPluginConfig());
-  let candidates=storage.accounts.map((account,index)=>({account,index,quota:quotaPreferences[index] ?? subscriptionQuotaPreference(null,now),tier:accountPolicies.accounts[getAccountPolicyKey(account,index)]?.priority ?? 1}));
+  let candidates=storage.accounts.map((account,index)=>({account,index,quota:quotaPreferences[index] ?? subscriptionQuotaPreference(null,now),tier:resolveAccountPolicy(accountPolicies, account, index)?.priority ?? 1}));
   const useSavedOrder = candidates.some(account => account.tier !== 1);
   candidates = candidates.filter(a=>forecastResults[a.index]?.availability === "ready" && !a.quota.exhausted);
   candidates.sort((a,b)=>{
@@ -676,8 +676,8 @@ export async function runStatusCommand(
 				label: formatAccountLabel(account, i),
 				enabled: account.enabled !== false,
 				current: i === activeIndex,
-				priority: accountPolicies.accounts[getAccountPolicyKey(account, i)]?.priority ?? 1,
-				autoPrime: accountPolicies.accounts[getAccountPolicyKey(account, i)]?.autoPrime ?? false,
+				priority: resolveAccountPolicy(accountPolicies, account, i)?.priority ?? 1,
+				autoPrime: resolveAccountPolicy(accountPolicies, account, i)?.autoPrime ?? false,
 				markers,
 				selectionPreference: storage.pinnedAccountIndex === i ? "strict-pin" : null,
 				forecastRiskScore: forecastResults[i]?.riskScore ?? null,
@@ -825,7 +825,7 @@ export async function runStatusCommand(
 				? "最近推理请求于 " + formatWaitTime(Math.max(0, now - lastInferenceAt)) + " 前"
 				: "尚未记录推理请求；" + activity;
 			logInfo((i + 1) + ". " + label + markerLabel + " " + lastUsed);
-			logInfo("   优先级：" + (accountPolicies.accounts[getAccountPolicyKey(account, i)]?.priority ?? 1));
+			logInfo("   优先级：" + (resolveAccountPolicy(accountPolicies, account, i)?.priority ?? 1));
 			const subscription = subscriptionStatuses[i];
 			if (subscription) logInfo("   订阅：" + formatLocalizedSubscriptionStatus(subscription));
 			if (appBindStatus?.nativeOpenai) {
@@ -967,7 +967,7 @@ export async function runStatusCommand(
    ? `last inference request ${formatWaitTime(Math.max(0,now-lastInferenceAt))} ago`
    : `inference not yet recorded; ${activity}`;
 		logInfo(`${paint(`${i + 1}. ${label}`, "heading")}${paint(markerLabel, markers.some(m => /disabled|cooldown|exhausted|limited|invalid/.test(m)) ? "warning" : "success")} ${paint(lastUsed, "muted")}`);
-		logInfo(`   ${paint(`priority tier: ${accountPolicies.accounts[getAccountPolicyKey(account, i)]?.priority ?? 1}`, "accent")}`);
+		logInfo(`   ${paint(`priority tier: ${resolveAccountPolicy(accountPolicies, account, i)?.priority ?? 1}`, "accent")}`);
 		const subscription = subscriptionStatuses[i];
 		if (subscription) logInfo(`   ${formatSubscriptionStatus(subscription)}`);
   if (appBindStatus?.nativeOpenai) {

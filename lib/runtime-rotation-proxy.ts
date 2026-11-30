@@ -101,6 +101,7 @@ import {
 	isWorkspaceDisabledError,
 } from "./request/fetch-helpers.js";
 import {
+	mergeQuotaSchedulerSnapshotWindows,
 	PreemptiveQuotaScheduler,
 	readQuotaSchedulerSnapshot,
 	type QuotaSchedulerSnapshot,
@@ -1198,8 +1199,14 @@ function writePoolExhausted(params: {
 	ineligibleAccountIndexes?: ReadonlySet<number>;
 }): void {
 	const { res, accountManager, family, model, reason } = params;
+	const computedWaitMs = accountManager.getMinWaitTimeForFamily(family, model, params.ineligibleAccountIndexes);
+	const tokenBucketWaitMs = accountManager.getTokenBucketWaitTimeForFamily(family, model, params.ineligibleAccountIndexes);
 	const waitMs = params.retryAfterMs ??
-		accountManager.getMinWaitTimeForFamily(family, model, params.ineligibleAccountIndexes);
+		(computedWaitMs > 0 && tokenBucketWaitMs > 0
+			? Math.min(computedWaitMs, tokenBucketWaitMs)
+			: tokenBucketWaitMs > 0
+				? tokenBucketWaitMs
+				: computedWaitMs);
 	const accountCount = accountManager.getAccountCount();
 	const accountSkipReasons = params.accountSkipReasons ?? {};
 	recordRuntimePoolExhaustion({
@@ -1211,6 +1218,9 @@ function writePoolExhausted(params: {
 		reason === "no-account" && accountCount > 0
 			? "Accounts exist but all failed runtime availability checks. Run `codex-multi-auth report --json` to inspect runtime skip reasons, or `codex-multi-auth rotation reset-runtime` to reload the runtime proxy."
 			: "Run `codex-multi-auth rotation status` to inspect account state.";
+	if (waitMs > 0) {
+		res.setHeader("retry-after", String(Math.max(1, Math.ceil(waitMs / 1000))));
+	}
 	writeJson(res, normalizeExhaustionStatus(reason), {
 		error: {
 			message:
@@ -2645,6 +2655,25 @@ async function handleRequestInner(
 		// not synthesize a 429 while actual subscription capacity remains.
 		// Transcription uses credential-only admission below.
 		const bypassPoolTokenBucket = isPinned || isTranscribeRequest || (state.nativeOpenai && isResponsesRequest);
+		// Deliberately ignore attemptedIndexes here: a token-exhausted account is
+		// still pool capacity after its refill, so it must prevent the last
+		// account in a multi-account pool from bypassing the bucket heuristic.
+		// Upstream failures remove themselves through their runtime skip state.
+		const hasSelectableAlternativeAccount = (selectedIndex: number): boolean => {
+			if (isPinned) return false;
+			const backupsReserved = !emergencyBackupsAllowed();
+			return accountManager.getAccountsSnapshot().some((account) => {
+				if (account.index === selectedIndex) return false;
+				if (policyDecision?.blockedAccountIndexes.has(account.index)) return false;
+				if (backupsReserved && policyDecision?.emergencyAccountIndexes?.has(account.index)) return false;
+				if (subscriptionQuotaByAccount[account.index]?.exhausted) return false;
+				return accountManager.getAccountRuntimeSkipReason(
+					account.index,
+					context.family,
+					context.model,
+				) === null;
+			});
+		};
 		const refundConsumedPoolToken = (account: ManagedAccount): void => {
 			if (!bypassPoolTokenBucket) {
 				accountManager.refundToken(account, context.family, context.model);
@@ -3138,7 +3167,7 @@ async function handleRequestInner(
 			// inference probe here could strand a half-open account after dictation.
 			let releaseUnusedProbe: (() => void) | undefined;
 			let probeDispatched = false;
-			const admission = isTranscribeRequest
+			let admission = isTranscribeRequest
 				? { ok: true as const }
 				: accountManager.consumeTokenWithReason(
 					selected,
@@ -3146,6 +3175,22 @@ async function handleRequestInner(
 					context.model,
 					{ bypassTokenBucket: bypassPoolTokenBucket, onProbeAcquired: release => { releaseUnusedProbe = release; } },
 				);
+			if (
+				!admission.ok &&
+				admission.reason === "token-exhausted" &&
+				!bypassPoolTokenBucket &&
+				!hasSelectableAlternativeAccount(selected.index)
+			) {
+				// When rotation has no other account this request can select, the
+				// client-side bucket is a heuristic with no failover value. Treat
+				// the sole carrier like a pin and let upstream quota adjudicate.
+				admission = accountManager.consumeTokenWithReason(
+					selected,
+					context.family,
+					context.model,
+					{ bypassTokenBucket: true, onProbeAcquired: release => { releaseUnusedProbe = release; } },
+				);
+			}
 			if (!admission.ok) {
 				accountSkipReasons.set(selected.index, admission.reason);
 				exhaustionReason = "rate-limit";
@@ -3530,11 +3575,7 @@ async function handleRequestInner(
 			reconcileManualSelection();
 			const observeQuota = (snapshot: QuotaSchedulerSnapshot, planType?: string): void => {
 				const previous = requestScope ? quotaForScope(refreshed.account, requestScope) : undefined;
-				const merged = {
-					...snapshot,
-					primary: snapshot.primary.usedPercent === undefined ? previous?.primary ?? snapshot.primary : snapshot.primary,
-					secondary: snapshot.secondary.usedPercent === undefined ? previous?.secondary ?? snapshot.secondary : snapshot.secondary,
-				};
+				const merged = mergeQuotaSchedulerSnapshotWindows(previous ?? undefined, snapshot);
 				state.preemptiveQuotaScheduler.update(quotaScheduleKey, merged);
 				if (state.nativeOpenai && requestScope && isResponsesRequest) {
 					const observations = state.subscriptionQuotaObservations ??= new Map();

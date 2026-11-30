@@ -243,6 +243,14 @@ export class TokenBucketTracker {
 		return this.refillTokens(entry);
 	}
 
+	/** Milliseconds until the bucket next reaches one token; 0 when one is available. */
+	getTimeUntilNextToken(accountKey: TrackerKey, quotaKey?: string): number | null {
+		if (!(this.config.tokensPerMinute > 0)) return null;
+		const currentTokens = this.getTokens(accountKey, quotaKey);
+		if (currentTokens >= 1) return 0;
+		return Math.ceil(((1 - currentTokens) / this.config.tokensPerMinute) * 60_000);
+	}
+
 	/**
 	 * Attempt to consume a token. Returns true if successful, false if bucket is empty.
 	 */
