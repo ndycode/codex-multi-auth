@@ -2142,7 +2142,10 @@ export function readPinAndGenFromDisk(
  * @returns AccountStorageV3 if file exists and is valid, null otherwise
  */
 export async function loadAccounts(): Promise<AccountStorageV3 | null> {
-	const storage = await applyPendingAuth(getStoragePath(), await loadAccountsInternal(saveAccounts));
+	const storage = await applyPendingAuth(
+		getStoragePath(),
+		await loadAccountsInternal(saveAccountsForRecovery),
+	);
 	if (storage) loadedAccountSnapshots.set(storage, structuredClone(storage));
 	return storage;
 }
@@ -2957,14 +2960,21 @@ export function cloneTrackedAccountStorage(storage: AccountStorageV3): AccountSt
  return clone;
 }
 
-export async function saveAccounts(storage: AccountStorageV3): Promise<void> {
+async function saveAccountsForRecovery(storage: AccountStorageV3): Promise<void> {
+	return saveAccounts(storage, { suppressBaselineWarning: true });
+}
+
+export async function saveAccounts(
+	storage: AccountStorageV3,
+	options?: { suppressBaselineWarning?: boolean },
+): Promise<void> {
 	return saveAccountsEntry({
 		storage,
 		withStorageLock,
 		saveUnlocked: async proposed => {
 			const baseline = loadedAccountSnapshots.get(proposed);
 			const current = baseline ? await loadPrimaryAccountsForMerge() : null;
-			if (!baseline) {
+			if (!baseline && !options?.suppressBaselineWarning) {
 				// Without a baseline the three-way merge cannot run — this write is
 				// last-writer-wins. Warn (once) if the primary changed underneath us.
 				await warnOnBaselinelessSave(getStoragePath());
