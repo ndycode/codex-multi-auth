@@ -1,6 +1,6 @@
 # Public API Contract
 
-Public API contract for `codex-multi-auth` (package `2.26.2`).
+Public API contract for `codex-multi-auth` (package `2.27.0`).
 
 ---
 

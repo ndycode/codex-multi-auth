@@ -1,6 +1,6 @@
 # Command Reference
 
-Complete command, flag, and hotkey reference for `codex-multi-auth` (package `2.26.2`).
+Complete command, flag, and hotkey reference for `codex-multi-auth` (package `2.27.0`).
 
 ---
 
