@@ -172,7 +172,7 @@ describe("usage ledger core", () => {
 	it("recreates a prepared directory removed before the next append", async () => {
 		const { appendUsageLedgerRow, getUsageLedgerPaths, readUsageLedgerRows } = await import("../lib/usage/index.js");
 		await appendUsageLedgerRow({ id: "before-remove", outcome: "success" });
-		await fs.rm(getUsageLedgerPaths().dir, { recursive: true, force: true });
+		await removeWithRetry(getUsageLedgerPaths().dir, { recursive: true, force: true });
 		await appendUsageLedgerRow({ id: "after-remove", outcome: "success" });
 		expect((await readUsageLedgerRows()).map((row) => row.id)).toEqual(["after-remove"]);
 	});
@@ -180,7 +180,7 @@ describe("usage ledger core", () => {
 	it("rotation tolerates a prepared directory removed before locking", async () => {
 		const { appendUsageLedgerRow, getUsageLedgerPaths, rotateUsageLedger } = await import("../lib/usage/index.js");
 		await appendUsageLedgerRow({ id: "before-remove", outcome: "success" });
-		await fs.rm(getUsageLedgerPaths().dir, { recursive: true, force: true });
+		await removeWithRetry(getUsageLedgerPaths().dir, { recursive: true, force: true });
 		await expect(rotateUsageLedger()).resolves.toBeNull();
 	});
 
