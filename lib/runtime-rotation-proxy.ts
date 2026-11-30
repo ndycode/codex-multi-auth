@@ -1577,9 +1577,13 @@ async function handleRequestInner(
 			nativeStorageUnavailable = snapshot.transientFailure === true && snapshot.routingAvailable === false;
             nativeStorageMissing = snapshot.storage === null && !snapshot.transientFailure;
             if (snapshot.verified && snapshot.storage !== null) {
-			const accounts = accountManager.getAccountsSnapshot();
-			const sameInventory = accounts.length === disk.accounts.length && accounts.every((a, i) => isSameNativeAccount(a, disk.accounts[i]));
+			const accountCount = accountManager.getAccountCount();
+			let sameInventory = accountCount === disk.accounts.length;
+			for (let index = 0; sameInventory && index < accountCount; index += 1) {
+				sameInventory = isSameNativeAccount(accountManager.getAccountByIndex(index) ?? {}, disk.accounts[index]);
+			}
 			if (!sameInventory) {
+				const accounts = accountManager.getAccountsSnapshot();
 				const previousManager = accountManager;
 				accountManager = new AccountManager(undefined, disk);
 				accountManager.setRoutingMutexMode(state.routingMutexMode);

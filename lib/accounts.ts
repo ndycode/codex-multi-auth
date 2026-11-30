@@ -740,6 +740,16 @@ export class AccountManager {
 		this.rememberWorkspaceSelections();
 	}
 
+	private workspacesEqual(left: Workspace[] | undefined, right: Workspace[] | undefined): boolean {
+		if (left === right) return true;
+		if (!left || !right || left.length !== right.length) return false;
+		for (let index = 0; index < left.length; index += 1) {
+			const a = left[index], b = right[index];
+			if (!a || !b || a.id !== b.id || a.name !== b.name || a.enabled !== b.enabled || a.disabledAt !== b.disabledAt || a.isDefault !== b.isDefault) return false;
+		}
+		return true;
+	}
+
 	/** Reconcile external workspace policy by ID, preserving health changes not superseded on disk. */
 	syncWorkspaceSelections(current: AccountStorageV3 | null): boolean {
 		if (!current) return false;
@@ -753,7 +763,7 @@ export class AccountManager {
 			if (!disk) continue;
 			const localSelectedId = account.workspaces?.[account.currentWorkspaceIndex ?? 0]?.id;
 			const baseline = this.persistedWorkspaces.get(account);
-			if (JSON.stringify(disk.workspaces) !== JSON.stringify(baseline)) {
+			if (!this.workspacesEqual(disk.workspaces, baseline)) {
 				account.workspaces = disk.workspaces?.map(workspace => {
 					const previous = baseline?.find(item => item.id === workspace.id);
 					const local = account.workspaces?.find(item => item.id === workspace.id);
