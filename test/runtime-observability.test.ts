@@ -166,6 +166,7 @@ describe("runtime observability snapshot versioning", () => {
 		await reset;
 		mod.mutateRuntimeObservabilitySnapshot((snapshot) => { snapshot.responsesRequests = 2; });
 		await vi.waitFor(() => expect(writeFileMock).toHaveBeenCalledTimes(2));
+		await mod.resetRuntimeObservabilityWriteSchedulerForTests();
 	});
 
 	it("does not chmod the dir on win32 and still persists the snapshot", async () => {
