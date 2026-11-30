@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const readFileMock = vi.fn();
@@ -47,6 +48,33 @@ describe("runtime observability snapshot versioning", () => {
 		} else {
 			process.env.VITEST = originalVitestEnv;
 		}
+	});
+
+	it("keeps only the newest 1000 inference timestamps without resorting every update", async () => {
+		const mod = await import("../lib/runtime/runtime-observability.js");
+		const keyFor = (index: number) => `sha256:${createHash("sha256").update(String(index)).digest("hex")}`;
+		for (let index = 0; index <= 1000; index += 1) {
+			mod.recordRuntimeInferenceRequest(keyFor(index), index + 1);
+		}
+		const times = mod.getRuntimeObservabilitySnapshot().lastInferenceRequestAtByAccount ?? {};
+		expect(Object.keys(times)).toHaveLength(1000);
+		expect(times[keyFor(0)]).toBeUndefined();
+		expect(times[keyFor(1)]).toBe(2);
+		expect(times[keyFor(1000)]).toBe(1001);
+	});
+
+	it("preserves stable cutoff behavior for tied inference timestamps", async () => {
+		const mod = await import("../lib/runtime/runtime-observability.js");
+		const keyFor = (index: number) => `sha256:${createHash("sha256").update(String(index)).digest("hex")}`;
+		for (let index = 0; index < 1000; index += 1) {
+			mod.recordRuntimeInferenceRequest(keyFor(index), 1);
+		}
+		mod.recordRuntimeInferenceRequest(keyFor(1000), 1);
+		const times = mod.getRuntimeObservabilitySnapshot().lastInferenceRequestAtByAccount ?? {};
+		expect(Object.keys(times)).toHaveLength(1000);
+		expect(times[keyFor(0)]).toBe(1);
+		expect(times[keyFor(999)]).toBe(1);
+		expect(times[keyFor(1000)]).toBeUndefined();
 	});
 
 	it("normalizes legacy unversioned snapshots", async () => {
