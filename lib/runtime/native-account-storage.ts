@@ -42,19 +42,22 @@ export function createNativeAccountStorageReader(read?: () => Promise<AccountSto
                     }
                 }
                 let storage = read ? await read() : (await loadAccountsFromPath(path, { normalizeAccountStorage, isRecord })).normalized;
+                let overlaid = storage ? await applyPendingAuth(path, cloneTrackedAccountStorage(storage)) : null;
                 let adopted = false;
-                const loadedStorage = storage;
-                try { adopted = !read && loadedStorage !== null && path === getStoragePath() && await syncNativeLogin(await applyPendingAuth(path, cloneTrackedAccountStorage(loadedStorage)) ?? loadedStorage); } catch { /* Keep the freshly loaded pool when adoption is temporarily unavailable. */ }
+                try { adopted = !read && overlaid !== null && path === getStoragePath() && await syncNativeLogin(overlaid); } catch { /* Keep the freshly loaded pool when adoption is temporarily unavailable. */ }
                 if (adopted) {
                     storage = (await loadAccountsFromPath(path, { normalizeAccountStorage, isRecord })).normalized;
+                    overlaid = storage ? await applyPendingAuth(path, cloneTrackedAccountStorage(storage)) : null;
                     nextSignature = undefined;
                 }
-                cached = storage ? cloneTrackedAccountStorage(storage) : null;
+                // The parsed primary is never exposed after this point: callers receive
+                // the overlaid clone, so it can be retained directly as the cache base.
+                cached = storage;
                 signature = nextSignature;
                 lastSuccess = Date.now();
                 // A rotated token journaled after a locked write is newer than the
                 // spent one still in the primary; syncing the raw file would revert it.
-                return { storage: await applyPendingAuth(path, storage), verified: true };
+                return { storage: overlaid, verified: true };
             }
             catch (error) {
                 const code = (error as NodeJS.ErrnoException).code;
