@@ -305,6 +305,70 @@ function createRuntimeRotationProviderBlock(
 	return lines;
 }
 
+function rewriteTopLevelAssignment(
+	rawConfig: string,
+	key: string,
+	assignment: string,
+): string {
+	const lineEnding = rawConfig.includes("\r\n") ? "\r\n" : "\n";
+	const lines = rawConfig.length > 0 ? rawConfig.split(/\r?\n/) : [];
+	const output: string[] = [];
+	const keyPattern = new RegExp(`^\\s*${key}\\s*=`);
+	let replaced = false;
+	let inTopLevel = true;
+
+	for (const line of lines) {
+		if (readTomlTableName(line) !== null) {
+			if (inTopLevel && !replaced) {
+				output.push(assignment);
+				replaced = true;
+			}
+			inTopLevel = false;
+			output.push(line);
+			continue;
+		}
+		if (inTopLevel && keyPattern.test(line)) {
+			if (!replaced) {
+				output.push(assignment);
+				replaced = true;
+			}
+			continue;
+		}
+		output.push(line);
+	}
+	if (!replaced) output.push(assignment);
+	return output.join(lineEnding);
+}
+
+/**
+ * Point Codex's reserved built-in OpenAI provider at the loopback rotation
+ * proxy inside a shadow config. Unlike custom providers, `openai` cannot be
+ * redefined in a `[model_providers.openai]` table; it uses the dedicated
+ * top-level base-url setting and the `OPENAI_API_KEY` environment variable.
+ */
+export function rewriteConfigTomlForNativeOpenaiProvider(
+	rawConfig: string,
+	baseUrl: string,
+): string {
+	const withoutOldProvider = removeRuntimeRotationProviderBlock(rawConfig);
+	const withProvider = rewriteTopLevelAssignment(
+		withoutOldProvider,
+		"model_provider",
+		`model_provider = ${tomlStringLiteral("openai")}`,
+	);
+	const withBaseUrl = rewriteTopLevelAssignment(
+		withProvider,
+		"openai_base_url",
+		`openai_base_url = ${tomlStringLiteral(baseUrl)}`,
+	);
+	return ensureTomlTrailingNewline(
+		rewriteTopLevelRealtimeSidebandBaseUrl(
+			enableTopLevelResponseStorage(withBaseUrl),
+			baseUrl,
+		),
+	);
+}
+
 export function rewriteConfigTomlForRuntimeRotationProvider(
 	rawConfig: string,
 	baseUrl: string,

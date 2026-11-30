@@ -1301,6 +1301,7 @@ async function loadRuntimeConfigTomlModule() {
 		const mod = await import("../dist/lib/runtime/config-toml.js");
 		if (
 			typeof mod.rewriteConfigTomlForRuntimeRotationProvider !== "function" ||
+			typeof mod.rewriteConfigTomlForNativeOpenaiProvider !== "function" ||
 			typeof mod.tomlStringLiteral !== "function"
 		) {
 			return null;
@@ -4275,7 +4276,10 @@ function createRuntimeRotationProxyCodexHome(
 			? readFileSync(originalConfigPath, "utf8")
 			: "";
 		const rewrittenConfig = providerId === "openai"
-			? rawConfig
+			? configTomlModule.rewriteConfigTomlForNativeOpenaiProvider(
+				rawConfig,
+				proxyBaseUrl,
+			)
 			: configTomlModule.rewriteConfigTomlForRuntimeRotationProvider(
 				rawConfig,
 				proxyBaseUrl,

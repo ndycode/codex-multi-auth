@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
 	rewriteConfigTomlForRuntimeRotationProvider,
+	rewriteConfigTomlForNativeOpenaiProvider,
 	configHasRuntimeRotationProvider,
 	configHasTopLevelRealtimeSidebandBaseUrl,
 	restoreConfigTomlFromRuntimeRotationProvider,
@@ -305,5 +306,35 @@ describe("realtime voice sideband URL (#750)", () => {
 		const bound = rewriteConfigTomlForRuntimeRotationProvider(original, "http://127.0.0.1:9999");
 		expect(bound).toContain(`experimental_realtime_ws_base_url = "http://127.0.0.1:9999" ${marker}\r\n`);
 		expect(bound.replace(/\r\n/g, "")).not.toContain("\n");
+	});
+});
+
+describe("native OpenAI shadow config", () => {
+	it("points the reserved openai provider at the proxy without a provider table", () => {
+		const original = [
+			'model_provider = "custom-provider"',
+			'openai_base_url = "https://api.openai.com/v1"',
+			'disable_response_storage = true',
+			"",
+			"[model_providers.codex-multi-auth-runtime-proxy]",
+			'name = "codex-multi-auth"',
+			"",
+			"[profiles.default]",
+			'model = "gpt-5"',
+			"",
+		].join("\n");
+		const rewritten = rewriteConfigTomlForNativeOpenaiProvider(original, "http://127.0.0.1:9999");
+		const lines = rewritten.split("\n");
+		const baseUrlIndex = lines.findIndex((line) => line.startsWith("openai_base_url"));
+		const firstTableIndex = lines.findIndex((line) => line.startsWith("["));
+
+		expect(rewritten).toContain('model_provider = "openai"');
+		expect(lines[baseUrlIndex]).toBe('openai_base_url = "http://127.0.0.1:9999"');
+		expect(baseUrlIndex).toBeLessThan(firstTableIndex);
+		expect(rewritten.match(/openai_base_url/g)).toHaveLength(1);
+		expect(rewritten).toContain("disable_response_storage = false");
+		expect(rewritten).not.toContain("[model_providers.codex-multi-auth-runtime-proxy]");
+		expect(rewritten).toContain('experimental_realtime_ws_base_url = "http://127.0.0.1:9999"');
+		expect(rewritten).toContain("[profiles.default]");
 	});
 });
