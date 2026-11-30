@@ -269,6 +269,7 @@ describe("usage ledger core", () => {
 			costUsd: 0,
 		})}
 `);
+		expect((await readUsageLedgerRows()).map((row) => row.id)).toEqual(["transient-stat-row"]);
 		const statSpy = vi.spyOn(fs, "stat");
 		statSpy.mockImplementationOnce(async () => {
 			const error = new Error("busy") as NodeJS.ErrnoException;
@@ -333,21 +334,24 @@ describe("usage ledger core", () => {
 			costUsd: 0,
 		})}\n`;
 		await fs.writeFile(current, line);
-		const originalStat = fs.stat;
-		const statSpy = vi.spyOn(fs, "stat");
-		statSpy.mockImplementationOnce(async (path, options) => {
-			if (String(path) === current) {
+		const originalOpen = fs.open;
+		let injectedRotation = false;
+		const openSpy = vi.spyOn(fs, "open");
+		openSpy.mockImplementationOnce(async (path, flags) => {
+			if (String(path) === current && !injectedRotation) {
+				injectedRotation = true;
 				await fs.rename(current, join(dir, "usage-ledger.20240101T000000000Z.jsonl"));
 				await fs.writeFile(current, "");
 			}
-			return originalStat(path, options);
+			return originalOpen(path, flags);
 		});
 		try {
 			expect((await readUsageLedgerRows({ includeArchives: true })).map((row) => row.id)).toEqual([
 				"rotated-before-replacement-read",
 			]);
+			expect(injectedRotation).toBe(true);
 		} finally {
-			statSpy.mockRestore();
+			openSpy.mockRestore();
 		}
 	});
 
@@ -372,21 +376,31 @@ describe("usage ledger core", () => {
 			tokens: { inputTokens: 1, outputTokens: 1, cachedInputTokens: 0, reasoningTokens: 0, totalTokens: 2 },
 			costUsd: 0,
 		})}\n`);
-		const originalReadFile = fs.readFile;
-		const readFileSpy = vi.spyOn(fs, "readFile");
-		readFileSpy.mockImplementationOnce(async (path, options) => {
-			const content = await originalReadFile(path, options);
+		const originalOpen = fs.open;
+		let injectedRotation = false;
+		const openSpy = vi.spyOn(fs, "open");
+		openSpy.mockImplementationOnce(async (path, flags) => {
+			const handle = await originalOpen(path, flags);
 			if (String(path) === current) {
-				await fs.rename(current, join(dir, "usage-ledger.20240101T000000000Z.jsonl"));
+				const originalHandleReadFile = handle.readFile.bind(handle);
+				handle.readFile = async (options?: never) => {
+					const content = await originalHandleReadFile(options);
+					if (!injectedRotation) {
+						injectedRotation = true;
+						await fs.rename(current, join(dir, "usage-ledger.20240101T000000000Z.jsonl"));
+					}
+					return content;
+				};
 			}
-			return content;
+			return handle;
 		});
 		try {
 			expect((await readUsageLedgerRows({ includeArchives: true })).map((row) => row.id)).toEqual([
 				"read-before-rotation",
 			]);
+			expect(injectedRotation).toBe(true);
 		} finally {
-			readFileSpy.mockRestore();
+			openSpy.mockRestore();
 		}
 	});
 
