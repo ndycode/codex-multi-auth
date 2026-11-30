@@ -6294,6 +6294,27 @@ function resolveRuntimeRotationForwardProviderId(nativeOpenaiEnabled, resumeProv
 	return RUNTIME_ROTATION_PROXY_PROVIDER_ID;
 }
 
+function resolveForwardedWorkingDirectory(rawArgs, baseCwd = process.cwd()) {
+	let cwd = baseCwd;
+	for (let index = 0; index < rawArgs.length; index += 1) {
+		const arg = rawArgs[index];
+		if (arg === "--") break;
+		if ((arg === "-C" || arg === "--cd") && typeof rawArgs[index + 1] === "string") {
+			cwd = resolvePath(baseCwd, rawArgs[index + 1]);
+			index += 1;
+			continue;
+		}
+		if (typeof arg === "string" && arg.startsWith("--cd=")) {
+			cwd = resolvePath(baseCwd, arg.slice(5));
+			continue;
+		}
+		if (typeof arg === "string" && arg.startsWith("-C") && arg.length > 2) {
+			cwd = resolvePath(baseCwd, arg.slice(2));
+		}
+	}
+	return cwd;
+}
+
 function resolveResumeSessionProvider(rawArgs, env = process.env) {
 	const command = findResumeLikeForwardedCommand(rawArgs);
 	if (!command) return null;
@@ -6323,7 +6344,7 @@ function resolveResumeSessionProvider(rawArgs, env = process.env) {
 	if (!requestedId && !useLast) return null;
 	const sessionsRoot = join(resolveCodexHomeDir(env), "sessions");
 	const targetSuffix = requestedId ? `-${requestedId}.jsonl`.toLowerCase() : null;
-	const currentDirectory = process.cwd();
+	const currentDirectory = resolveForwardedWorkingDirectory(rawArgs);
 	const candidates = [];
 	const collectRollouts = (directory) => {
 		let entries;

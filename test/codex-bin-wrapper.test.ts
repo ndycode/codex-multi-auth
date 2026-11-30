@@ -5815,6 +5815,45 @@ describe("codex bin wrapper", () => {
 		expect(output).not.toContain('model_provider="openai"');
 	});
 
+	it("uses the `--cd` directory when probing exec resume --last", () => {
+		const fixtureRoot = createWrapperFixture();
+		createRuntimeRotationProxyFixtureModule(fixtureRoot);
+		const fakeBin = createCustomFakeCodexBin(fixtureRoot, [
+			"#!/usr/bin/env node",
+			'console.log(`FORWARDED:${process.argv.slice(2).join(" ")}`);',
+			"process.exit(0);",
+		]);
+		const originalHome = join(fixtureRoot, "codex-home");
+		const targetCwd = join(fixtureRoot, "target-project");
+		const sessionDir = join(originalHome, "sessions", "2026", "10", "16");
+		mkdirSync(sessionDir, { recursive: true });
+		mkdirSync(targetCwd, { recursive: true });
+		writeFileSync(join(originalHome, "config.toml"), 'model_provider = "openai"\n', "utf8");
+		const foreignId = "123e4567-e89b-42d3-a456-426614174002";
+		const targetId = "123e4567-e89b-42d3-a456-426614174003";
+		const foreignPath = join(sessionDir, `rollout-2026-10-16T00-00-00-${foreignId}.jsonl`);
+		const targetPath = join(sessionDir, `rollout-2026-10-16T00-00-01-${targetId}.jsonl`);
+		writeFileSync(foreignPath, JSON.stringify({ type: "session_meta", payload: { id: foreignId, model_provider: "openai", cwd: process.cwd() } }) + "\n", "utf8");
+		writeFileSync(targetPath, JSON.stringify({ type: "session_meta", payload: { id: targetId, model_provider: RUNTIME_ROTATION_PROXY_PROVIDER_ID, cwd: targetCwd } }) + "\n", "utf8");
+		const now = new Date();
+		utimesSync(foreignPath, now, now);
+		utimesSync(targetPath, new Date(now.getTime() - 60_000), new Date(now.getTime() - 60_000));
+
+		const result = runWrapper(fixtureRoot, ["exec", "resume", "--last", "--cd", targetCwd], {
+			CODEX_MULTI_AUTH_REAL_CODEX_BIN: fakeBin,
+			CODEX_HOME: originalHome,
+			ORIGINAL_CODEX_HOME: originalHome,
+			CODEX_MULTI_AUTH_RUNTIME_ROTATION_PROXY: "1",
+			CODEX_MULTI_AUTH_NATIVE_OPENAI: "1",
+			OPENAI_API_KEY: undefined,
+		});
+
+		const output = combinedOutput(result);
+		if (result.status !== 0) throw new Error(output);
+		expect(output).toContain(`model_provider="${RUNTIME_ROTATION_PROXY_PROVIDER_ID}"`);
+		expect(output).not.toContain('model_provider="openai"');
+	});
+
 	// Printing help makes no model requests, so it must not pay for the rotation
 	// transport at all. This matters most for resume/fork now that they are
 	// interactive: that branch detaches its helper on a clean exit, so a helper
