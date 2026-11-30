@@ -753,11 +753,26 @@ export class AccountManager {
 	/** Reconcile external workspace policy by ID, preserving health changes not superseded on disk. */
 	syncWorkspaceSelections(current: AccountStorageV3 | null): boolean {
 		if (!current) return false;
+		const rowsByRecordId = new Map<string, typeof current.accounts>();
+		const rowsByIdentity = new Map<string, typeof current.accounts>();
+		for (const row of current.accounts) {
+			if (row.recordId) {
+				const rows = rowsByRecordId.get(row.recordId);
+				if (rows) rows.push(row);
+				else rowsByRecordId.set(row.recordId, [row]);
+			}
+			const identity = getAccountIdentityKey(row);
+			if (identity) {
+				const rows = rowsByIdentity.get(identity);
+				if (rows) rows.push(row);
+				else rowsByIdentity.set(identity, [row]);
+			}
+		}
 		let changed = false;
 		for (const account of this.accounts) {
-			const matches = current.accounts.filter(disk => disk.recordId && disk.recordId === account.recordId);
+			const matches = account.recordId ? rowsByRecordId.get(account.recordId) ?? [] : [];
 			const key = getAccountIdentityKey(account);
-			const candidates = matches.length ? matches : current.accounts.filter(disk => key && getAccountIdentityKey(disk) === key);
+			const candidates = matches.length ? matches : key ? rowsByIdentity.get(key) ?? [] : [];
 			if (candidates.length !== 1) continue;
 			const disk = candidates[0];
 			if (!disk) continue;
