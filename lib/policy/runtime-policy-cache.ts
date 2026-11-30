@@ -9,13 +9,14 @@
  * steady-state cost to a handful of `statSync` calls:
  *
  * - Store entries are keyed by absolute file path and guarded by an
- *   `mtimeMs:ctimeMs:size` fingerprint (same approach as
+ *   `dev:ino:mtimeMs:ctimeMs:size` fingerprint (same approach as
  *   `lib/runtime/rotation-storage-meta.ts`): the store is only re-read when
  *   the fingerprint changes. `ctimeMs` is part of the fingerprint because it
  *   cannot be pinned back the way `mtimeMs` can — on POSIX every write bumps
  *   it, and on Windows every rename-replacement produces a new file creation
  *   time — so a rewrite that preserves mtime+size is still caught instead of
- *   being served stale for the TTL. A fingerprint match is additionally only
+ *   being served stale for the TTL. Device+inode catch atomic replacements
+ *   even when all timestamps land on one coarse filesystem tick. A fingerprint match is additionally only
  *   trusted once the file's own mtime has settled past `MTIME_SETTLE_MS` —
  *   two rapid writes can share a coarse mtime tick on some filesystems (FAT
  *   2s, ~1s Windows/network volumes), so inside the settle window we always
@@ -77,6 +78,8 @@ import {
 } from "../storage/paths.js";
 
 interface FileFingerprint {
+	dev: number;
+	ino: number;
 	mtimeMs: number;
 	ctimeMs: number;
 	size: number;
@@ -86,7 +89,7 @@ interface StatSample {
 	/** The raw fingerprint fields, present only when statSync succeeded. */
 	stat: FileFingerprint | null;
 	/**
-	 * `${mtimeMs}:${ctimeMs}:${size}` on success; null when the entry is
+	 * `${dev}:${ino}:${mtimeMs}:${ctimeMs}:${size}` on success; null when the entry is
 	 * absent (ENOENT/ENOTDIR); a fresh unique token when stat fails for any
 	 * other reason — a transient EPERM/EBUSY under a Windows lock must never
 	 * compare equal to a cached fingerprint and silently extend a stale
@@ -139,11 +142,13 @@ function statFile(path: string): StatSample {
 		const stats = statSync(path);
 		return {
 			stat: {
+				dev: stats.dev,
+				ino: stats.ino,
 				mtimeMs: stats.mtimeMs,
 				ctimeMs: stats.ctimeMs,
 				size: stats.size,
 			},
-			fingerprint: `${stats.mtimeMs}:${stats.ctimeMs}:${stats.size}`,
+			fingerprint: `${stats.dev}:${stats.ino}:${stats.mtimeMs}:${stats.ctimeMs}:${stats.size}`,
 		};
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException | undefined)?.code;
@@ -165,7 +170,7 @@ function evictOldest<K, V>(map: Map<K, V>, maxEntries: number): void {
 }
 
 /**
- * mtime+ctime+size-fingerprinted wrapper around an existing store loader. On
+ * dev+inode+mtime+ctime+size-fingerprinted wrapper around an existing store loader. On
  * a fingerprint hit the cached store is returned WITHOUT re-reading or
  * re-parsing the file; on a miss the real loader runs (preserving its retry,
  * normalization, and warn-on-corrupt semantics) and the entry is keyed on a
