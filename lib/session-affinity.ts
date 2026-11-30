@@ -219,26 +219,16 @@ export class SessionAffinityStore {
 	}
 
 	private setEntry(key: string, entry: SessionAffinityEntry): void {
-		if (this.entries.size >= this.maxEntries && !this.entries.has(key)) {
-			const oldest = this.findOldestKey();
-			if (oldest) this.entries.delete(oldest);
+		// Reinserting moves an updated key to the Map's most-recent position, so
+		// the first key is always the eviction candidate. This avoids scanning
+		// every entry once the bounded store is full.
+		const hadKey = this.entries.delete(key);
+		if (!hadKey && this.entries.size >= this.maxEntries) {
+			const oldest = this.entries.keys().next().value;
+			if (oldest !== undefined) this.entries.delete(oldest);
 		}
 
 		this.entries.set(key, entry);
-	}
-
-	private findOldestKey(): string | null {
-		let oldestKey: string | null = null;
-		let oldestTimestamp = Number.POSITIVE_INFINITY;
-
-		for (const [key, entry] of this.entries.entries()) {
-			if (entry.updatedAt < oldestTimestamp) {
-				oldestTimestamp = entry.updatedAt;
-				oldestKey = key;
-			}
-		}
-
-		return oldestKey;
 	}
 
 	private normalizeWriteVersion(writeVersion?: number): number {
