@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { AccountManager } from "../lib/accounts.js";
 import type { AccountStorageV3 } from "../lib/storage.js";
 import { syncNativeAccountCredentials } from "../lib/runtime/native-account-sync.js";
@@ -35,6 +35,42 @@ describe("native account credential reload", () => {
 		expect(account.workspaces?.[account.currentWorkspaceIndex ?? 0]?.id).toBe("personal");
 		expect(workspaceModelScopes(account).filter(s=>s.routable).map(s=>s.accountId)).not.toContain("business");
 		expect(syncNativeAccountCredentials(manager,disk)).toBe(false);
+	});
+	it("scans live accounts without copying the whole pool", () => {
+		const storage = fixture();
+		const manager = new AccountManager(undefined, storage);
+		const snapshots = vi.spyOn(manager, "getAccountsSnapshot");
+		expect(syncNativeAccountCredentials(manager, storage)).toBe(false);
+		expect(snapshots).not.toHaveBeenCalled();
+	});
+	it("prefers an exact record id over an earlier identity-only row", () => {
+		const storage = fixture();
+		delete storage.accounts[0]!.email;
+		storage.accounts[0]!.recordId = "target-record";
+		const manager = new AccountManager(undefined, storage);
+		const disk = structuredClone(storage);
+		disk.accounts[0]!.recordId = "other-record";
+		Object.assign(disk.accounts[0]!, { accessToken: "wrong-access", refreshToken: "wrong-refresh" });
+		disk.accounts.push({
+			...structuredClone(storage.accounts[0]!),
+			accessToken: "right-access",
+			refreshToken: "right-refresh",
+		});
+		expect(syncNativeAccountCredentials(manager, disk)).toBe(true);
+		expect(manager.getAccountByIndex(0)!.access).toBe("right-access");
+		expect(manager.getAccountByIndex(0)!.refreshToken).toBe("right-refresh");
+	});
+	it("does not adopt credentials from a conflicting record id", () => {
+		const storage = fixture();
+		delete storage.accounts[0]!.email;
+		storage.accounts[0]!.recordId = "target-record";
+		const manager = new AccountManager(undefined, storage);
+		const disk = structuredClone(storage);
+		disk.accounts[0]!.recordId = "other-record";
+		Object.assign(disk.accounts[0]!, { accessToken: "wrong-access", refreshToken: "wrong-refresh" });
+		expect(syncNativeAccountCredentials(manager, disk)).toBe(true);
+		expect(manager.getAccountByIndex(0)!.access).toBe("old-access");
+		expect(manager.getAccountByIndex(0)!.enabled).toBe(false);
 	});
 	it("keeps local health disablement when the external policy did not change", () => {
 		const storage=fixture(); storage.accounts[0]!.workspaces=[{id:"personal",enabled:true}];
