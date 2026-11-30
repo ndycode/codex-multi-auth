@@ -204,19 +204,20 @@ export function chooseAccount(params: {
 
  const fallbackPin = params.fallbackPinnedIndex;
  const quotaByAccount = params.subscriptionQuotaByAccount;
- const accountSnapshot = params.accountSnapshot ?? accountManager.getAccountsSnapshot();
- const hasNonReserve = quotaByAccount && accountSnapshot.some(a =>
+ let accountSnapshot = params.accountSnapshot;
+ const getAccountSnapshot = () => accountSnapshot ??= accountManager.getAccountsSnapshot();
+ const hasNonReserve = quotaByAccount && getAccountSnapshot().some(a =>
   a.enabled !== false && !attemptedIndexes.has(a.index) && !policy?.blockedAccountIndexes.has(a.index) &&
   !accountManager.getAccountRuntimeSkipReason(a.index,family,model) && !quotaByAccount[a.index]?.exhausted && !usesSubscriptionReserve(quotaByAccount[a.index]));
  if (pinnedIndex === null && typeof fallbackPin === "number" && !attemptedIndexes.has(fallbackPin) &&
   !quotaByAccount?.[fallbackPin]?.exhausted && !(hasNonReserve && usesSubscriptionReserve(quotaByAccount?.[fallbackPin]))) {
-  const selected = chooseAccount({...params, pinnedIndex: fallbackPin, allowPinnedCooldown: false, accountSnapshot});
+  const selected = chooseAccount({...params, pinnedIndex: fallbackPin, allowPinnedCooldown: false, accountSnapshot: getAccountSnapshot()});
   if (selected) return selected;
  }
 
 	if (pinnedIndex === null && policy?.priorityByAccount) {
 		const priorities = policy.priorityByAccount;
-		let candidates = accountSnapshot.filter(account => {
+		let candidates = getAccountSnapshot().filter(account => {
 			if (account.enabled === false || attemptedIndexes.has(account.index) || policy.blockedAccountIndexes.has(account.index)) return false;
 			const reason = accountManager.getAccountRuntimeSkipReason(account.index, family, model);
 			if (reason) skipReasons?.set(account.index, reason);
@@ -260,7 +261,7 @@ export function chooseAccount(params: {
 				blockedAccountIndexes: new Set([
 					...policy.blockedAccountIndexes,
 					// A retry alone must not make a healthy sequential primary unusable.
-					...accountSnapshot.filter(a => !tierIndexes.has(a.index) && (
+					...getAccountSnapshot().filter(a => !tierIndexes.has(a.index) && (
 						schedulingStrategy !== "sequential" || !attemptedIndexes.has(a.index) ||
 						quotaByAccount?.[a.index]?.exhausted ||
 						(hasNonReserve && usesSubscriptionReserve(quotaByAccount?.[a.index]))
@@ -269,7 +270,7 @@ export function chooseAccount(params: {
 			},
 			fallbackPinnedIndex: null,
 			pinnedIndex: typeof preferred === "number" && tierIndexes.has(preferred) ? preferred : null,
-			accountSnapshot,
+			accountSnapshot: getAccountSnapshot(),
 		});
 		if (selected && schedulingStrategy === "sequential") selected.lastUsed = now;
 		return selected;

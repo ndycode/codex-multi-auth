@@ -84,6 +84,33 @@ describe("chooseAccount pinned selection (issue #474)", () => {
 		expect(markSwitched).not.toHaveBeenCalled();
 	});
 
+	it("does not copy the pool for a direct pinned selection", () => {
+		const accountManager = manager();
+		const snapshots = vi.spyOn(accountManager, "getAccountsSnapshot");
+
+		const selected = chooseAccount({
+			...baseParams(accountManager),
+			pinnedIndex: 1,
+		});
+
+		expect(selected?.index).toBe(1);
+		expect(snapshots).not.toHaveBeenCalled();
+	});
+
+	it("reuses one pool copy through priority-tier recursion", () => {
+		const accountManager = manager();
+		const snapshots = vi.spyOn(accountManager, "getAccountsSnapshot");
+		const policy = { ...policyWith(), priorityByAccount: { 0: 1, 1: 1, 2: 1 } };
+
+		const selected = chooseAccount({
+			...baseParams(accountManager),
+			policy,
+		});
+
+		expect(selected).not.toBeNull();
+		expect(snapshots).toHaveBeenCalledTimes(1);
+	});
+
 	it("reselects a healthy pin that this request already tried", () => {
 		const accountManager = manager();
 		const markSwitched = vi.spyOn(accountManager, "markSwitched");
