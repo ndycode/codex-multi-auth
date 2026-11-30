@@ -221,6 +221,97 @@ describe("codex-multi-auth bin wrapper", () => {
 		expect(result.status).toBe(0);
 	});
 
+	it("uses lightweight feature command without loading the full manager", () => {
+		const fixtureRoot = createWrapperFixture();
+		const distLibDir = join(fixtureRoot, "dist", "lib");
+		mkdirSync(join(distLibDir, "runtime"), { recursive: true });
+		mkdirSync(join(distLibDir, "codex-manager", "commands"), { recursive: true });
+		writeFileSync(
+			join(distLibDir, "runtime", "first-run-state.js"),
+			"export function isFirstRunSetupSettled() { return true; }\n",
+			"utf8",
+		);
+		writeFileSync(
+			join(distLibDir, "codex-manager", "commands", "features.js"),
+			[
+				"export const IMPLEMENTED_FEATURES = [{ id: 1, name: 'Fast feature' }];",
+				"export function runFeaturesCommand({ implementedFeatures }) {",
+				"	console.log(`FAST_FEATURES:${implementedFeatures.length}:${implementedFeatures[0].name}`);",
+				"	return 0;",
+				"}",
+			].join("\n"),
+			"utf8",
+		);
+		writeFileSync(
+			join(distLibDir, "codex-manager.js"),
+			"throw new Error('full manager should not load');\n",
+			"utf8",
+		);
+
+		const result = runWrapper(fixtureRoot, ["auth", "features"]);
+
+		expect(result.status).toBe(0);
+		expect(result.stdout).toContain("FAST_FEATURES:1:Fast feature");
+	});
+
+	it.each([
+		["usage", "runUsageCommand", ["--json"]],
+		["budget", "runBudgetCommand", ["list", "--json"]],
+	])("uses lightweight %s command without loading the full manager", (command, exportName, rest) => {
+		const fixtureRoot = createWrapperFixture();
+		const distLibDir = join(fixtureRoot, "dist", "lib");
+		mkdirSync(join(distLibDir, "runtime"), { recursive: true });
+		mkdirSync(join(distLibDir, "codex-manager", "commands"), { recursive: true });
+		writeFileSync(
+			join(distLibDir, "runtime", "first-run-state.js"),
+			"export function isFirstRunSetupSettled() { return true; }\n",
+			"utf8",
+		);
+		writeFileSync(
+			join(distLibDir, "codex-manager", "commands", `${command}.js`),
+			`export function ${exportName}(args) { console.log('LIGHT_${command.toUpperCase()}:' + args.join(',')); return 0; }\n`,
+			"utf8",
+		);
+		writeFileSync(join(distLibDir, "codex-manager.js"), "throw new Error('full manager should not load');\n", "utf8");
+
+		const result = runWrapper(fixtureRoot, ["auth", command, ...rest]);
+
+		expect(result.status).toBe(0);
+		expect(result.stdout).toContain(`LIGHT_${command.toUpperCase()}:`);
+	});
+
+	it.each([
+		["equals form", ["--locale=en"]],
+		["separate value form", ["--locale", "en"]],
+	])("falls back to the full manager for locale overrides in %s", (_label, localeArgs) => {
+		const fixtureRoot = createWrapperFixture();
+		const distLibDir = join(fixtureRoot, "dist", "lib");
+		mkdirSync(join(distLibDir, "runtime"), { recursive: true });
+		mkdirSync(join(distLibDir, "codex-manager", "commands"), { recursive: true });
+		writeFileSync(
+			join(distLibDir, "runtime", "first-run-state.js"),
+			"export function isFirstRunSetupSettled() { return true; }\n",
+			"utf8",
+		);
+		writeFileSync(
+			join(distLibDir, "codex-manager", "commands", "features.js"),
+			[
+				"export const IMPLEMENTED_FEATURES = [];",
+				"export function runFeaturesCommand() {",
+				"	console.log('LIGHTWEIGHT_SHOULD_NOT_RUN');",
+				"	return 99;",
+				"}",
+			].join("\n"),
+			"utf8",
+		);
+		writeRuntimeArgAssertion(fixtureRoot, ["auth", "features", ...localeArgs]);
+
+		const result = runWrapper(fixtureRoot, ["auth", "features", ...localeArgs]);
+
+		expect(result.status).toBe(0);
+		expect(result.stdout).not.toContain("LIGHTWEIGHT_SHOULD_NOT_RUN");
+	});
+
 	it("lets login use the standalone auth shortcut", () => {
 		const fixtureRoot = createWrapperFixture();
 		writeRuntimeArgAssertion(fixtureRoot, ["auth", "login", "--manual"]);

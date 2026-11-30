@@ -36,6 +36,72 @@ function normalizeStandaloneArgs(args) {
 	return args;
 }
 
+
+const lightweightCommandSpecifiers = new Map([
+	["features", "../dist/lib/codex-manager/commands/features.js"],
+	["history", "../dist/lib/codex-manager/commands/history.js"],
+	["integrations", "../dist/lib/codex-manager/commands/integrations.js"],
+	["init-config", "../dist/lib/codex-manager/commands/init-config.js"],
+	["usage", "../dist/lib/codex-manager/commands/usage.js"],
+	["budget", "../dist/lib/codex-manager/commands/budget.js"],
+]);
+
+async function isFirstRunSetupSettledBestEffort() {
+	const firstRunStateSpecifier = "../dist/lib/runtime/first-run-state.js";
+	try {
+		const { isFirstRunSetupSettled } = await import(firstRunStateSpecifier);
+		return typeof isFirstRunSetupSettled === "function" && isFirstRunSetupSettled();
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Runs commands whose implementations do not need accounts, OAuth machinery,
+ * or the runtime proxy without importing the full command graph.
+ *
+ * @param {string[]} args normalized standalone CLI arguments
+ * @returns {Promise<number | null>} an exit code, or null to use the full dispatcher
+ */
+async function tryRunLightweightCommand(args) {
+	if (args[0] !== "auth") return null;
+	// Locale override handling lives in the full dispatcher. These lightweight
+	// commands are not localized today, but falling through preserves the exact
+	// environment restoration behavior whenever the flag is present.
+	if (args.some((arg) => arg === "--locale" || arg.startsWith("--locale="))) return null;
+	const command = args[1] ?? "";
+	const isConfigTemplate = command === "config" && args[2] === "template";
+	const specifier = isConfigTemplate
+		? lightweightCommandSpecifiers.get("init-config")
+		: lightweightCommandSpecifiers.get(command);
+	if (!specifier) return null;
+	if (!(await isFirstRunSetupSettledBestEffort())) return null;
+	let commandModule;
+	try {
+		commandModule = await import(specifier);
+	} catch {
+		return null;
+	}
+	const rest = isConfigTemplate ? args.slice(3) : args.slice(2);
+	let exitCode;
+	if (command === "features" && typeof commandModule.runFeaturesCommand === "function" && Array.isArray(commandModule.IMPLEMENTED_FEATURES)) {
+		exitCode = commandModule.runFeaturesCommand({
+			implementedFeatures: commandModule.IMPLEMENTED_FEATURES,
+		});
+	} else if (command === "history" && typeof commandModule.runHistoryCommand === "function") {
+		exitCode = await commandModule.runHistoryCommand(rest);
+	} else if (command === "integrations" && typeof commandModule.runIntegrationsCommand === "function") {
+		exitCode = commandModule.runIntegrationsCommand(rest);
+	} else if ((command === "init-config" || isConfigTemplate) && typeof commandModule.runInitConfigCommand === "function") {
+		exitCode = await commandModule.runInitConfigCommand(rest);
+	} else if (command === "usage" && typeof commandModule.runUsageCommand === "function") {
+		exitCode = await commandModule.runUsageCommand(rest);
+	} else if (command === "budget" && typeof commandModule.runBudgetCommand === "function") {
+		exitCode = await commandModule.runBudgetCommand(rest);
+	}
+	return Number.isInteger(exitCode) ? exitCode : null;
+}
+
 const args = normalizeStandaloneArgs(process.argv.slice(2));
 const version = resolveCliVersion();
 
@@ -54,11 +120,9 @@ if (isUsageRequest) {
 	// Help output is static, but the full dispatcher eagerly imports every command
 	// module. Use the lightweight path only when first-run setup is complete or
 	// irrelevant; a missing/stale durable-install marker falls through for setup.
-	const firstRunStateSpecifier = "../dist/lib/runtime/first-run-state.js";
 	const helpModuleSpecifier = "../dist/lib/codex-manager/help.js";
 	try {
-		const { isFirstRunSetupSettled } = await import(firstRunStateSpecifier);
-		if (typeof isFirstRunSetupSettled === "function" && isFirstRunSetupSettled()) {
+		if (await isFirstRunSetupSettledBestEffort()) {
 			const { printUsage } = await import(helpModuleSpecifier);
 			if (typeof printUsage === "function") {
 				printUsage();
@@ -82,13 +146,18 @@ if (usagePrinted) {
 		process.exitCode = 1;
 	}
 } else {
-	// The specifier lives in a variable so `tsc -p tsconfig.scripts.json` can
-	// check this file without a prior `npm run build`: a literal
-	// "../dist/lib/codex-manager.js" specifier forces module resolution against
-	// dist/. The imported surface is guarded by Number.isInteger below, so the
-	// erased type information costs nothing here.
-	const managerModuleSpecifier = "../dist/lib/codex-manager.js";
-	const { runCodexMultiAuthCli } = await import(managerModuleSpecifier);
-	const exitCode = await runCodexMultiAuthCli(args);
-	process.exitCode = Number.isInteger(exitCode) ? exitCode : 1;
+	const lightweightExitCode = await tryRunLightweightCommand(args);
+	if (lightweightExitCode !== null) {
+		process.exitCode = lightweightExitCode;
+	} else {
+		// The specifier lives in a variable so `tsc -p tsconfig.scripts.json` can
+		// check this file without a prior `npm run build`: a literal
+		// "../dist/lib/codex-manager.js" specifier forces module resolution against
+		// dist/. The imported surface is guarded by Number.isInteger below, so the
+		// erased type information costs nothing here.
+		const managerModuleSpecifier = "../dist/lib/codex-manager.js";
+		const { runCodexMultiAuthCli } = await import(managerModuleSpecifier);
+		const exitCode = await runCodexMultiAuthCli(args);
+		process.exitCode = Number.isInteger(exitCode) ? exitCode : 1;
+	}
 }
