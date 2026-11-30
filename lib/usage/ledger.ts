@@ -600,12 +600,22 @@ function cacheUsageLedgerRows(
 	usageLedgerFileCacheBytes += entry.size;
 }
 
-async function readUsageLedgerFileRows(file: string): Promise<UsageLedgerRow[]> {
+interface UsageLedgerFileRowsResult {
+	rows: UsageLedgerRow[];
+	dev: number;
+	ino: number;
+}
+
+function usageLedgerInodeKey(stats: { dev: number; ino: number }): string {
+	return `${stats.dev}:${stats.ino}`;
+}
+
+async function readUsageLedgerFileRows(file: string): Promise<UsageLedgerFileRowsResult> {
 	const stats = await statWithRetry(file);
 	const signature = usageLedgerFileSignature(stats);
 	const cached = usageLedgerFileCache.get(file);
 	if (cached?.signature === signature) {
-		return cached.rows;
+		return { rows: cached.rows, dev: stats.dev, ino: stats.ino };
 	}
 	const content = await readFileWithRetry(file);
 	const rows = parseJsonlRows(content, basename(file));
@@ -624,7 +634,7 @@ async function readUsageLedgerFileRows(file: string): Promise<UsageLedgerRow[]> 
 			rows,
 		});
 	}
-	return rows;
+	return { rows, dev: stats.dev, ino: stats.ino };
 }
 
 function filterRows(
@@ -648,29 +658,52 @@ export async function readUsageLedgerRows(
 	const { current } = getUsageLedgerPaths();
 	const pendingFiles = await listLedgerFiles(includeArchives);
 	const queuedFiles = new Set(pendingFiles);
-	for (let index = 0; index < pendingFiles.length; index += 1) {
-		const file = pendingFiles[index]!;
-		try {
-			rows.push(...(await readUsageLedgerFileRows(file)).map(cloneUsageLedgerRow));
-		} catch (error) {
-			if (includeArchives && file === current && isMissingFileError(error)) {
-				// Rotation renames the active file atomically. If that rename lands
-				// after the initial directory scan, the active path disappears before
-				// it can be read while the new archive was never queued. Rescan once
-				// for each such miss and append newly discovered files so rotated
-				// usage is not silently dropped from budget/report queries.
-				for (const candidate of await listLedgerFiles(true)) {
-					if (queuedFiles.has(candidate)) continue;
-					queuedFiles.add(candidate);
-					pendingFiles.push(candidate);
-				}
+	const readInodeKeys = new Set<string>();
+	const queueNewlyDiscoveredLedgerFiles = async (): Promise<void> => {
+		for (const candidate of await listLedgerFiles(true)) {
+			if (queuedFiles.has(candidate)) continue;
+			// Rotation renames rather than copies the active file. If that inode
+			// was already read under the active path, queueing the archive would
+			// count the same rows twice; if the active path now holds a replacement
+			// inode, the archive still has to be queued so its rows are not lost.
+			const stats = await statWithRetry(candidate).catch(() => null);
+			if (stats && readInodeKeys.has(usageLedgerInodeKey(stats))) {
+				queuedFiles.add(candidate);
+				continue;
 			}
-			logWarn(
-				`Failed to read usage ledger ${basename(file)}: ${
-					error instanceof Error ? error.message : String(error)
-				}`,
-			);
+			queuedFiles.add(candidate);
+			pendingFiles.push(candidate);
 		}
+	};
+	let index = 0;
+	let reconciledArchiveScan = false;
+	while (index < pendingFiles.length) {
+		for (; index < pendingFiles.length; index += 1) {
+			const file = pendingFiles[index]!;
+			try {
+				const result = await readUsageLedgerFileRows(file);
+				readInodeKeys.add(usageLedgerInodeKey(result));
+				rows.push(...result.rows.map(cloneUsageLedgerRow));
+			} catch (error) {
+				if (includeArchives && file === current && isMissingFileError(error)) {
+					await queueNewlyDiscoveredLedgerFiles();
+				}
+				logWarn(
+					`Failed to read usage ledger ${basename(file)}: ${
+						error instanceof Error ? error.message : String(error)
+					}`,
+				);
+			}
+		}
+		if (!includeArchives || reconciledArchiveScan) break;
+		reconciledArchiveScan = true;
+		// Rotation can complete before the active-path read, leaving a replacement
+		// active file that reads successfully and never triggers the ENOENT path.
+		// Reconcile the archive listing once at scan end. Inode continuity makes
+		// this safe: an archive produced after the original active file was read
+		// is the same inode already represented in rows, while one produced before
+		// a replacement active file was read is a different inode that must be read.
+		await queueNewlyDiscoveredLedgerFiles();
 	}
 	return filterRows(rows, query).sort((a, b) => a.createdAt - b.createdAt);
 }

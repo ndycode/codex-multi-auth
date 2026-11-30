@@ -311,6 +311,85 @@ describe("usage ledger core", () => {
 		expect(second[0]?.id).toBe("oversized-ledger-row");
 	});
 
+	it("rescans archives when rotation replaces the active ledger before read", async () => {
+		const { getUsageLedgerPaths, readUsageLedgerRows } = await import("../lib/usage/index.js");
+		const { dir, current } = getUsageLedgerPaths();
+		await fs.mkdir(dir, { recursive: true });
+		const line = `${JSON.stringify({
+			version: 1,
+			id: "rotated-before-replacement-read",
+			createdAt: 1,
+			source: "runtime-proxy",
+			operation: "responses",
+			outcome: "success",
+			model: "gpt-5",
+			projectKey: null,
+			account: null,
+			requestId: null,
+			statusCode: 200,
+			errorCode: null,
+			durationMs: 1,
+			tokens: { inputTokens: 1, outputTokens: 1, cachedInputTokens: 0, reasoningTokens: 0, totalTokens: 2 },
+			costUsd: 0,
+		})}\n`;
+		await fs.writeFile(current, line);
+		const originalStat = fs.stat;
+		const statSpy = vi.spyOn(fs, "stat");
+		statSpy.mockImplementationOnce(async (path, options) => {
+			if (String(path) === current) {
+				await fs.rename(current, join(dir, "usage-ledger.20240101T000000000Z.jsonl"));
+				await fs.writeFile(current, "");
+			}
+			return originalStat(path, options);
+		});
+		try {
+			expect((await readUsageLedgerRows({ includeArchives: true })).map((row) => row.id)).toEqual([
+				"rotated-before-replacement-read",
+			]);
+		} finally {
+			statSpy.mockRestore();
+		}
+	});
+
+	it("does not double count rows when rotation follows a successful active read", async () => {
+		const { getUsageLedgerPaths, readUsageLedgerRows } = await import("../lib/usage/index.js");
+		const { dir, current } = getUsageLedgerPaths();
+		await fs.mkdir(dir, { recursive: true });
+		await fs.writeFile(current, `${JSON.stringify({
+			version: 1,
+			id: "read-before-rotation",
+			createdAt: 1,
+			source: "runtime-proxy",
+			operation: "responses",
+			outcome: "success",
+			model: "gpt-5",
+			projectKey: null,
+			account: null,
+			requestId: null,
+			statusCode: 200,
+			errorCode: null,
+			durationMs: 1,
+			tokens: { inputTokens: 1, outputTokens: 1, cachedInputTokens: 0, reasoningTokens: 0, totalTokens: 2 },
+			costUsd: 0,
+		})}\n`);
+		const originalReadFile = fs.readFile;
+		const readFileSpy = vi.spyOn(fs, "readFile");
+		readFileSpy.mockImplementationOnce(async (path, options) => {
+			const content = await originalReadFile(path, options);
+			if (String(path) === current) {
+				await fs.rename(current, join(dir, "usage-ledger.20240101T000000000Z.jsonl"));
+			}
+			return content;
+		});
+		try {
+			expect((await readUsageLedgerRows({ includeArchives: true })).map((row) => row.id)).toEqual([
+				"read-before-rotation",
+			]);
+		} finally {
+			readFileSpy.mockRestore();
+		}
+	});
+
 	it("rescans archives when rotation hides the active ledger mid-read", async () => {
 		const { getUsageLedgerPaths, readUsageLedgerRows } = await import("../lib/usage/index.js");
 		const { dir, current } = getUsageLedgerPaths();
