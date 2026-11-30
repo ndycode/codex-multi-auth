@@ -5418,6 +5418,44 @@ describe("codex bin wrapper", () => {
 		await waitForFileText(markerPath, "start:http://127.0.0.1:4567\nclose\n");
 	});
 
+	it("keeps a rotation-provider rollout visible when native OpenAI mode is enabled", async () => {
+		const fixtureRoot = createWrapperFixture();
+		createRuntimeRotationProxyFixtureModule(fixtureRoot);
+		const fakeBin = createCustomFakeCodexBin(fixtureRoot, [
+			"#!/usr/bin/env node",
+			"const args = process.argv.slice(2);",
+			'if (args[0] === "app-server") process.exit(0);',
+			'const providerArg = args.find((arg) => arg.startsWith("model_provider=")) ?? "";',
+			"console.log(`PROVIDER_ARG:${providerArg}`);",
+			"process.exit(0);",
+		]);
+		const originalHome = join(fixtureRoot, "codex-home");
+		const markerPath = join(fixtureRoot, "proxy-marker.txt");
+		const sessionId = "019ddf47-2c01-7c73-9f81-ab0cd9c1d5b8";
+		mkdirSync(join(originalHome, "sessions", "2026", "10", "16"), { recursive: true });
+		writeFileSync(join(originalHome, "config.toml"), 'model_provider = "openai"\n', "utf8");
+		writeFileSync(
+			join(originalHome, "sessions", "2026", "10", "16", `rollout-2026-10-16T00-00-00-${sessionId}.jsonl`),
+			JSON.stringify({ type: "session_meta", payload: { id: sessionId, model_provider: RUNTIME_ROTATION_PROXY_PROVIDER_ID } }) + "\n",
+			"utf8",
+		);
+
+		const result = runWrapper(fixtureRoot, ["resume", sessionId], {
+			CODEX_MULTI_AUTH_REAL_CODEX_BIN: fakeBin,
+			CODEX_HOME: originalHome,
+			ORIGINAL_CODEX_HOME: originalHome,
+			CODEX_MULTI_AUTH_RUNTIME_ROTATION_PROXY: "1",
+			CODEX_MULTI_AUTH_NATIVE_OPENAI: "1",
+			CODEX_MULTI_AUTH_APP_ROTATION_IDLE_MS: "200",
+			CODEX_MULTI_AUTH_TEST_PROXY_MARKER: markerPath,
+			OPENAI_API_KEY: undefined,
+		});
+		const output = combinedOutput(result);
+		if (result.status !== 0) throw new Error(output);
+		expect(output).toContain(`PROVIDER_ARG:model_provider="${RUNTIME_ROTATION_PROXY_PROVIDER_ID}"`);
+		await waitForFileText(markerPath, "start:http://127.0.0.1:4567\nclose\n");
+	});
+
 	// `codex resume --last` resumes the newest session recorded *in this
 	// directory*. A newer rollout from another project must not win the pick:
 	// its provider could differ and the resumed thread would silently switch
@@ -5668,6 +5706,39 @@ describe("codex bin wrapper", () => {
 		expect(output).toContain('model_provider="openai"');
 		expect(output).toContain("openai_base_url=");
 		expect(output).not.toContain('model_provider="codex-multi-auth-runtime-proxy"');
+	});
+
+	it("keeps a rotation-provider exec resume on the rotation provider in native mode", () => {
+		const fixtureRoot = createWrapperFixture();
+		createRuntimeRotationProxyFixtureModule(fixtureRoot);
+		const fakeBin = createCustomFakeCodexBin(fixtureRoot, [
+			"#!/usr/bin/env node",
+			'console.log(`FORWARDED:${process.argv.slice(2).join(" ")}`);',
+			"process.exit(0);",
+		]);
+		const originalHome = join(fixtureRoot, "codex-home");
+		const sessionId = "123e4567-e89b-42d3-a456-426614174001";
+		mkdirSync(join(originalHome, "sessions", "2026", "10", "16"), { recursive: true });
+		writeFileSync(join(originalHome, "config.toml"), 'model_provider = "openai"\n', "utf8");
+		writeFileSync(
+			join(originalHome, "sessions", "2026", "10", "16", `rollout-2026-10-16T00-00-00-${sessionId}.jsonl`),
+			JSON.stringify({ type: "session_meta", payload: { id: sessionId, model_provider: RUNTIME_ROTATION_PROXY_PROVIDER_ID } }) + "\n",
+			"utf8",
+		);
+
+		const result = runWrapper(fixtureRoot, ["exec", "resume", sessionId], {
+			CODEX_MULTI_AUTH_REAL_CODEX_BIN: fakeBin,
+			CODEX_HOME: originalHome,
+			ORIGINAL_CODEX_HOME: originalHome,
+			CODEX_MULTI_AUTH_RUNTIME_ROTATION_PROXY: "1",
+			CODEX_MULTI_AUTH_NATIVE_OPENAI: "1",
+			OPENAI_API_KEY: undefined,
+		});
+
+		const output = combinedOutput(result);
+		if (result.status !== 0) throw new Error(output);
+		expect(output).toContain(`model_provider="${RUNTIME_ROTATION_PROXY_PROVIDER_ID}"`);
+		expect(output).not.toContain('model_provider="openai"');
 	});
 
 	// Printing help makes no model requests, so it must not pay for the rotation

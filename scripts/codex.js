@@ -5826,7 +5826,10 @@ async function createRuntimeRotationProxyContextIfEnabled(
 		return startAppHelperContext({
 			detachOnExit: true,
 			useCanonicalHome: true,
-			providerId: cliNativeOpenaiProvider || resumeProvider === "openai" ? "openai" : RUNTIME_ROTATION_PROXY_PROVIDER_ID,
+			providerId: resolveRuntimeRotationForwardProviderId(
+				cliNativeOpenaiProvider,
+				resumeProvider,
+			),
 			// Root TUI launches may carry the optional `[PROMPT]` positional
 			// (possibly forced by `--`); the provider overrides must stay on the
 			// option side of it. `resume`/`fork` keep the appended ordering their
@@ -5851,9 +5854,11 @@ async function createRuntimeRotationProxyContextIfEnabled(
 		return baseContext;
 	}
 
-	const providerId = cliNativeOpenaiProvider
-		? "openai"
-		: RUNTIME_ROTATION_PROXY_PROVIDER_ID;
+	const resumeProvider = resolveResumeSessionProvider(rawArgs, baseContext.env);
+	const providerId = resolveRuntimeRotationForwardProviderId(
+		cliNativeOpenaiProvider,
+		resumeProvider,
+	);
 	let proxyServer;
 	let shadowContext;
 	try {
@@ -5906,7 +5911,7 @@ async function createRuntimeRotationProxyContextIfEnabled(
 	const providerArgs = [
 		"-c",
 		`model_provider=${configTomlModule.tomlStringLiteral(providerId)}`,
-		...(cliNativeOpenaiProvider
+		...(providerId === "openai"
 			? [
 					"-c",
 					`openai_base_url=${configTomlModule.tomlStringLiteral(proxyServer.baseUrl)}`,
@@ -6261,9 +6266,33 @@ function isCodexInteractiveResumeCommand(rawArgs) {
 // endpoint; account selection still happens inside the rotation proxy.
 // `fork` resolves the source session's provider the same way so a forked
 // native rollout keeps `model_provider=openai` instead of being re-labeled.
-function resolveResumeSessionProvider(rawArgs, env = process.env) {
+function findResumeLikeForwardedCommand(rawArgs) {
 	const command = findForwardedCommand(rawArgs);
-	if (command?.command !== "resume" && command?.command !== "fork") return null;
+	if (command?.command === "resume" || command?.command === "fork") return command;
+	if (command?.command !== "exec") return null;
+	for (let index = command.index + 1; index < rawArgs.length; index += 1) {
+		const arg = rawArgs[index];
+		if (arg === "--") break;
+		if (arg === "resume") return { command: "resume", index };
+		if (consumesNextArg(arg)) {
+			index += 1;
+			continue;
+		}
+		if (typeof arg === "string" && arg.startsWith("-")) continue;
+		return null;
+	}
+	return null;
+}
+
+function resolveRuntimeRotationForwardProviderId(nativeOpenaiEnabled, resumeProvider) {
+	if (resumeProvider === "openai") return "openai";
+	if (nativeOpenaiEnabled && resumeProvider === null) return "openai";
+	return RUNTIME_ROTATION_PROXY_PROVIDER_ID;
+}
+
+function resolveResumeSessionProvider(rawArgs, env = process.env) {
+	const command = findResumeLikeForwardedCommand(rawArgs);
+	if (!command) return null;
 	let requestedId = null;
 	let useLast = false;
 	let showAll = false;
