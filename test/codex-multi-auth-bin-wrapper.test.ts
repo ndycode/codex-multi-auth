@@ -179,6 +179,39 @@ describe("codex-multi-auth bin wrapper", () => {
 		expect(result.stderr).toBe("");
 	});
 
+	it.each([
+		["empty argv", []],
+		["--help", ["--help"]],
+		["-h", ["-h"]],
+		["auth --help", ["auth", "--help"]],
+	])("uses the direct help fast path for %s", (_label, args) => {
+		const fixtureRoot = createWrapperFixture();
+		const distLibDir = join(fixtureRoot, "dist", "lib");
+		mkdirSync(join(distLibDir, "runtime"), { recursive: true });
+		mkdirSync(join(distLibDir, "codex-manager"), { recursive: true });
+		writeFileSync(
+			join(distLibDir, "runtime", "first-run-state.js"),
+			"export function isFirstRunSetupSettled() { return true; }\n",
+			"utf8",
+		);
+		writeFileSync(
+			join(distLibDir, "codex-manager", "help.js"),
+			"export function printUsage() { console.log('FAST_DIRECT_HELP'); }\n",
+			"utf8",
+		);
+		writeFileSync(
+			join(distLibDir, "codex-manager.js"),
+			"throw new Error('full manager should not load');\n",
+			"utf8",
+		);
+
+		const result = runWrapper(fixtureRoot, args);
+
+		expect(result.status).toBe(0);
+		expect(result.stdout).toContain("FAST_DIRECT_HELP");
+		expect(result.stderr).not.toContain("full manager should not load");
+	});
+
 	it("lets the standalone bin omit the auth root for auth subcommands", () => {
 		const fixtureRoot = createWrapperFixture();
 		writeRuntimeArgAssertion(fixtureRoot, ["auth", "status"]);
