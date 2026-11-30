@@ -59,10 +59,16 @@ function indexStorageAccounts(accounts: Identity[]): {
 	return { byRecordId, byIdentity, byRefreshToken };
 }
 
-function firstCandidate(indexes: Map<string, number[]>, key: string | null | undefined, best: number): number {
+function firstCandidate(
+	account: Identity,
+	accounts: Identity[],
+	indexes: Map<string, number[]>,
+	key: string | null | undefined,
+	best: number,
+): number {
 	if (!key) return best;
 	for (const index of indexes.get(key) ?? []) {
-		if (index < best) best = index;
+		if (index < best && isSameNativeAccount(account, accounts[index])) best = index;
 	}
 	return best;
 }
@@ -77,11 +83,11 @@ export function syncNativeAccountCredentials(
 	for (let index = 0; index < manager.getAccountCount(); index += 1) {
 		const account = manager.getAccountByIndex(index);
 		if (!account) continue;
-		let diskIndex = firstCandidate(indexes.byRecordId, account.recordId?.trim(), Number.POSITIVE_INFINITY);
+		let diskIndex = firstCandidate(account, storage.accounts, indexes.byRecordId, account.recordId?.trim(), Number.POSITIVE_INFINITY);
 		if (!Number.isFinite(diskIndex)) {
-			diskIndex = firstCandidate(indexes.byIdentity, identityKey(account), diskIndex);
+			diskIndex = firstCandidate(account, storage.accounts, indexes.byIdentity, identityKey(account), diskIndex);
 			if (!account.accountId?.trim() && !sanitizeEmail(account.email)) {
-				diskIndex = firstCandidate(indexes.byRefreshToken, account.refreshToken?.trim(), diskIndex);
+				diskIndex = firstCandidate(account, storage.accounts, indexes.byRefreshToken, account.refreshToken?.trim(), diskIndex);
 			}
 		}
 		const disk = Number.isFinite(diskIndex) ? storage.accounts[diskIndex] : undefined;
