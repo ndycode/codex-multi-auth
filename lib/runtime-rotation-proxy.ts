@@ -101,6 +101,7 @@ import {
 	isWorkspaceDisabledError,
 } from "./request/fetch-helpers.js";
 import {
+	mergeQuotaSchedulerSnapshotWindows,
 	PreemptiveQuotaScheduler,
 	readQuotaSchedulerSnapshot,
 	type QuotaSchedulerSnapshot,
@@ -3574,11 +3575,7 @@ async function handleRequestInner(
 			reconcileManualSelection();
 			const observeQuota = (snapshot: QuotaSchedulerSnapshot, planType?: string): void => {
 				const previous = requestScope ? quotaForScope(refreshed.account, requestScope) : undefined;
-				const merged = {
-					...snapshot,
-					primary: snapshot.primary.usedPercent === undefined ? previous?.primary ?? snapshot.primary : snapshot.primary,
-					secondary: snapshot.secondary.usedPercent === undefined ? previous?.secondary ?? snapshot.secondary : snapshot.secondary,
-				};
+				const merged = mergeQuotaSchedulerSnapshotWindows(previous ?? undefined, snapshot);
 				state.preemptiveQuotaScheduler.update(quotaScheduleKey, merged);
 				if (state.nativeOpenai && requestScope && isResponsesRequest) {
 					const observations = state.subscriptionQuotaObservations ??= new Map();

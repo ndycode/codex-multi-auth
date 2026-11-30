@@ -1,6 +1,7 @@
 import { RATE_LIMIT_CACHE_TTL_MS } from "../lib/constants.js";
 import { describe, expect, it } from "vitest";
 import {
+	mergeQuotaSchedulerSnapshotWindows,
 	PreemptiveQuotaScheduler,
 	readQuotaSchedulerSnapshot,
 } from "../lib/preemptive-quota-scheduler.js";
@@ -356,6 +357,32 @@ describe("preemptive quota scheduler", () => {
 			updatedAt: 1_000,
 		});
 
+		expect(scheduler.getDeferral("acc:model", 5_000)).toEqual({
+			defer: false,
+			waitMs: 0,
+		});
+	});
+
+	it("preserves weekly window metadata when a stream frame refreshes only usage", () => {
+		const previous = {
+			status: 200,
+			primary: { usedPercent: 95, windowMinutes: 10_080, resetAtMs: 100_000 },
+			secondary: { usedPercent: 0 },
+			updatedAt: 1_000,
+		};
+		const merged = mergeQuotaSchedulerSnapshotWindows(previous, {
+			status: 200,
+			primary: { usedPercent: 96 },
+			secondary: {},
+			updatedAt: 2_000,
+		});
+		const scheduler = new PreemptiveQuotaScheduler({
+			remainingPercentThresholdPrimary: 5,
+			remainingPercentThresholdSecondary: 0,
+		});
+		scheduler.update("acc:model", merged);
+
+		expect(merged.primary.windowMinutes).toBe(10_080);
 		expect(scheduler.getDeferral("acc:model", 5_000)).toEqual({
 			defer: false,
 			waitMs: 0,

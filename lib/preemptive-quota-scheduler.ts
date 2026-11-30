@@ -176,6 +176,31 @@ export function readQuotaSchedulerSnapshot(headers: Headers, status: number, now
 	};
 }
 
+/**
+ * Merge a newer partial quota frame with the previous observation. Streaming
+ * quota frames often refresh usage without repeating window metadata; duration
+ * and reset fields are window properties, so the last known values remain
+ * authoritative until a frame explicitly replaces them.
+ */
+export function mergeQuotaSchedulerSnapshotWindows(
+	previous: QuotaSchedulerSnapshot | undefined,
+	current: QuotaSchedulerSnapshot,
+): QuotaSchedulerSnapshot {
+	const mergeWindow = (
+		previousWindow: QuotaSchedulerWindow | undefined,
+		currentWindow: QuotaSchedulerWindow,
+	): QuotaSchedulerWindow => ({
+		usedPercent: currentWindow.usedPercent ?? previousWindow?.usedPercent,
+		windowMinutes: currentWindow.windowMinutes ?? previousWindow?.windowMinutes,
+		resetAtMs: currentWindow.resetAtMs ?? previousWindow?.resetAtMs,
+	});
+	return {
+		...current,
+		primary: mergeWindow(previous?.primary, current.primary),
+		secondary: mergeWindow(previous?.secondary, current.secondary),
+	};
+}
+
 export class PreemptiveQuotaScheduler {
 	private readonly snapshots = new Map<string, QuotaSchedulerSnapshot>();
 	private enabled: boolean;
