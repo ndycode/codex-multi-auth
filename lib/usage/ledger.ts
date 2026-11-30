@@ -220,6 +220,7 @@ async function ensureUsageDir(dir: string): Promise<void> {
 }
 
 interface UsageLedgerAppendFileResult {
+	beforeSignature: string | null;
 	afterSignature: string | null;
 	afterDev: number | null;
 	afterIno: number | null;
@@ -242,16 +243,21 @@ async function appendFileWithRetry(path: string, line: string): Promise<UsageLed
 	try {
 		for (let attempt = 0; attempt < 5; attempt += 1) {
 			try {
+				const hadCachedRows = usageLedgerFileCache.has(path);
+				const beforeStats = hadCachedRows
+					? await fs.stat(path).catch(() => null)
+					: null;
 				await fs.appendFile(path, line, { encoding: "utf8", mode: 0o600 });
 				// A post-append stat failure must not re-enter the retry loop: the
 				// row is already durable, and retrying would duplicate it. Cache
 				// maintenance is best-effort, so a missing signature only skips the
 				// in-place cache update. No stat is needed at all when this process
 				// has no parsed rows cached for the file.
-				const afterStats = usageLedgerFileCache.has(path)
+				const afterStats = hadCachedRows
 					? await fs.stat(path).catch(() => null)
 					: null;
 				return {
+					beforeSignature: beforeStats ? usageLedgerFileSignature(beforeStats) : null,
 					afterSignature: afterStats ? usageLedgerFileSignature(afterStats) : null,
 					afterDev: afterStats?.dev ?? null,
 					afterIno: afterStats?.ino ?? null,
@@ -330,6 +336,7 @@ function updateUsageLedgerCacheAfterAppend(
 	if (
 		!cached ||
 		!cached.endsWithNewline ||
+		cached.signature !== result.beforeSignature ||
 		!result.afterSignature ||
 		result.afterDev !== cached.dev ||
 		result.afterIno !== cached.ino ||
