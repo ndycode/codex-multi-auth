@@ -973,7 +973,8 @@ export class ResponsesWebSocketGateway {
 						// Native prewarm sets generate=false; omission on the next create
 						// means generate normally, not inherit the warm-up's control flag.
 						if (event.generate === undefined) delete body.generate;
-						if (Buffer.byteLength(JSON.stringify(body)) > this.maxBytes) {
+						const serializedBody = JSON.stringify(body);
+						if (Buffer.byteLength(serializedBody) > this.maxBytes) {
 							send(wireError("websocket_context_too_large", 413));
 							return;
 						}
@@ -998,7 +999,7 @@ export class ResponsesWebSocketGateway {
 							const response = await this.loopbackFetch(`${baseUrl}/responses`, {
 								method: "POST",
 								headers,
-								body: JSON.stringify(body),
+								body: serializedBody,
 								signal: controller.signal,
 							});
 							if (!response.ok) {
