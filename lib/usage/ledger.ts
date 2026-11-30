@@ -547,8 +547,16 @@ async function readUsageLedgerFileRows(file: string): Promise<UsageLedgerRow[]> 
 	if (cached?.signature === signature) {
 		return cached.rows;
 	}
-	const rows = parseJsonlRows(await readFileWithRetry(file), basename(file));
-	cacheUsageLedgerRows(file, { signature, size: stats.size, rows });
+	const content = await readFileWithRetry(file);
+	const rows = parseJsonlRows(content, basename(file));
+	// If an append lands between stat and read, do not cache this snapshot at
+	// all: the rows may belong to the newer file while the signature belongs to
+	// the older one. Leaving the file uncached is safe because the next read
+	// sees the newer stat and reparses. This keeps cache maintenance correct
+	// without turning read-only reports into lock-taking writers.
+	if (Buffer.byteLength(content, "utf8") === stats.size) {
+		cacheUsageLedgerRows(file, { signature, size: stats.size, rows });
+	}
 	return rows;
 }
 
@@ -569,25 +577,9 @@ export async function readUsageLedgerRows(
 	query: UsageLedgerQuery = {},
 ): Promise<UsageLedgerRow[]> {
 	const rows: UsageLedgerRow[] = [];
-	const { current } = getUsageLedgerPaths();
 	for (const file of await listLedgerFiles(query.includeArchives === true)) {
 		try {
-			// The active file is append-only and writers coordinate through this
-			// lock. Reads must use the same lock while populating/extending the
-			// parsed-row cache; otherwise a read overlapping an append could cache
-			// rows under a pre-append signature and a later cache extension could
-			// duplicate the appended row. Archives are immutable after rotation.
-			const fileRows = file === current
-				? await (async () => {
-					const release = await acquireAppendLock(`${file}.lock`);
-					try {
-						return await readUsageLedgerFileRows(file);
-					} finally {
-						await release();
-					}
-				})()
-				: await readUsageLedgerFileRows(file);
-			rows.push(...fileRows.map(cloneUsageLedgerRow));
+			rows.push(...(await readUsageLedgerFileRows(file)).map(cloneUsageLedgerRow));
 		} catch (error) {
 			logWarn(
 				`Failed to read usage ledger ${basename(file)}: ${
