@@ -45,6 +45,20 @@ it("merges two loaded CLI snapshots without losing independent edits", async () 
     expect(result.accounts[0]!.accountLabel).toBe("Renamed");
     expect(result.accounts[0]!.workspaces![1]!.enabled).toBe(false);
 });
+it("merges nested edits from a tracked clone with an independent concurrent save", async () => {
+    await setup();
+    const clone = cloneTrackedAccountStorage((await loadAccounts())!);
+    const concurrent = (await loadAccounts())!;
+    concurrent.accounts[0]!.accountLabel = "External";
+    await saveAccounts(concurrent);
+    clone.accounts[0]!.workspaces![1]!.enabled = false;
+    clone.accounts[0]!.rateLimitResetTimes = { codex: 123 };
+    await saveAccounts(clone);
+    const result = (await loadAccounts())!;
+    expect(result.accounts[0]!.accountLabel).toBe("External");
+    expect(result.accounts[0]!.workspaces![1]!.enabled).toBe(false);
+    expect(result.accounts[0]!.rateLimitResetTimes).toEqual({ codex: 123 });
+});
 it("preserves independent edits when a health-check clone moves an account to flagged storage", async () => {
     await setup();
     const check = cloneTrackedAccountStorage((await loadAccounts())!), cli = (await loadAccounts())!;
