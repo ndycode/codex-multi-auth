@@ -598,6 +598,61 @@ describe("preemptive quota scheduler", () => {
 		expect(scheduler.getDeferral("acc:model", 5_000, floor).defer).toBe(false);
 	});
 
+	it("keeps floor evidence when a recovery read omits the floored window's usage", () => {
+		const scheduler = new PreemptiveQuotaScheduler();
+		const floor = { secondary: 30 };
+		const resetAtMs = 20_000;
+		scheduler.update("acc:model", {
+			status: 200,
+			primary: { usedPercent: 75, windowMinutes: 10_080, resetAtMs },
+			secondary: {},
+			updatedAt: 1_000,
+		});
+		const partial = {
+			status: 200,
+			primary: {},
+			secondary: { usedPercent: 10 },
+			updatedAt: 4_000,
+		};
+
+		expect(scheduler.isHeldByAccountFloor("acc:model", floor, 5_000, partial)).toBe(true);
+		expect(scheduler.isHeldByAccountFloor("acc:model", floor, resetAtMs, partial)).toBe(false);
+	});
+
+	it("expires carried usage on its original deadline after partial recovery reads", () => {
+		const scheduler = new PreemptiveQuotaScheduler();
+		const floor = { primary: 30, secondary: 30 };
+		const observedAt = 1_000;
+		const expiresAt = observedAt + RATE_LIMIT_CACHE_TTL_MS;
+		scheduler.update("acc:model", {
+			status: 200,
+			primary: { usedPercent: 75 },
+			secondary: {},
+			updatedAt: observedAt,
+		});
+		const partial = {
+			status: 200,
+			primary: {},
+			secondary: { usedPercent: 10 },
+			updatedAt: expiresAt - 2_000,
+		};
+
+		expect(scheduler.isHeldByAccountFloor("acc:model", floor, expiresAt - 1_000, partial)).toBe(true);
+		expect(scheduler.getDeferral("acc:model", expiresAt - 1_000, floor).waitMs).toBe(1_000);
+		expect(scheduler.isHeldByAccountFloor("acc:model", floor, expiresAt, {
+			...partial,
+			updatedAt: expiresAt,
+		})).toBe(false);
+	});
+
+	it("does not turn a rate-limit marker into floor evidence after a partial recovery read", () => {
+		const scheduler = new PreemptiveQuotaScheduler();
+		scheduler.markRateLimited("acc:model", 60_000, 1_000);
+
+		const partial = { status: 200, primary: {}, secondary: {}, updatedAt: 4_000 };
+		expect(scheduler.isHeldByAccountFloor("acc:model", { primary: 30 }, 5_000, partial)).toBe(false);
+	});
+
 	it("per-account floor 0 opts an account out of preemptive benching", () => {
 		const scheduler = new PreemptiveQuotaScheduler({
 			remainingPercentThresholdPrimary: 5,

@@ -28,6 +28,7 @@ import { tool } from "@codex-ai/plugin/tool";
 import type { Auth } from "@codex-ai/sdk";
 import {
 	AccountManager,
+	type ManagedAccount,
 	extractAccountEmail,
 	extractAccountId,
 	formatAccountLabel,
@@ -1322,42 +1323,18 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 									let retryNextAccountBeforeFallback = false;
 									let usedPreferredSessionAccount = false;
 									const capabilityBoostByAccount: Record<number, number> = {};
-									type AccountSnapshotCandidate = {
-										index: number;
-										accountId?: string;
-										email?: string;
-									};
-									const accountSnapshotSource = accountManager as {
-										getAccountsSnapshot?: () => AccountSnapshotCandidate[];
-										getAccountByIndex?: (
-											index: number,
-										) => AccountSnapshotCandidate | null;
-									};
-									const accountSnapshotList =
-										typeof accountSnapshotSource.getAccountsSnapshot ===
-										"function"
-											? (accountSnapshotSource.getAccountsSnapshot() ?? [])
-											: [];
-									if (
-										accountSnapshotList.length === 0 &&
-										typeof accountSnapshotSource.getAccountByIndex ===
-											"function"
-									) {
-										for (
-											let accountSnapshotIndex = 0;
-											accountSnapshotIndex < accountCount;
-											accountSnapshotIndex += 1
-										) {
-											const candidate =
-												accountSnapshotSource.getAccountByIndex(
-													accountSnapshotIndex,
-												);
-											if (candidate) {
-												accountSnapshotList.push(candidate);
-											}
+									const readAccountSnapshots = (): ManagedAccount[] => {
+										const snapshots = accountManager.getAccountsSnapshot?.() ?? [];
+										if (snapshots.length > 0) return snapshots;
+
+										const count = accountManager.getAccountCount();
+										for (let index = 0; index < count; index += 1) {
+											const candidate = accountManager.getAccountByIndex?.(index);
+											if (candidate) snapshots.push(candidate);
 										}
-									}
-									for (const candidate of accountSnapshotList) {
+										return snapshots;
+									};
+									for (const candidate of readAccountSnapshots()) {
 										const accountKey = resolveEntitlementAccountKey(candidate);
 										capabilityBoostByAccount[candidate.index] =
 											capabilityPolicyStore.getBoost(
@@ -2555,7 +2532,7 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 												// floor) first: a held one must not crowd out a healthy one.
 												// The failover callback re-checks each candidate it dispatches.
 												const isQuotaDeferredAlternate = (
-													candidate: AccountSnapshotCandidate,
+													candidate: ManagedAccount,
 												): boolean => {
 													if (candidate.index === account.index) return false;
 													const deferral = preemptiveQuotaScheduler.getDeferral(
@@ -2565,25 +2542,16 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 													);
 													return deferral.defer && deferral.waitMs > 0;
 												};
-												// Rebuilt when failover runs: a quota window can reset
-												// between the response headers and the failover.
+												// Use current account indexes and quota windows when ordering
+												// candidates. Accounts can be removed before failover runs.
 												const buildStreamFallbackCandidateOrder = (): number[] =>
 													buildAdaptiveStreamFailoverCandidateOrder(
 														account.index,
-														accountSnapshotList.filter(
+														readAccountSnapshots().filter(
 															(candidate) =>
 																!blockedAccountIndexes.has(candidate.index) &&
 																!isQuotaDeferredAlternate(candidate),
-														) as Array<
-															Pick<
-																import("./lib/accounts.js").ManagedAccount,
-																| "index"
-																| "lastUsed"
-																| "enabled"
-																| "coolingDownUntil"
-																| "rateLimitResetTimes"
-															>
-														>,
+														),
 													);
 												const streamFallbackCandidateOrder =
 													buildStreamFallbackCandidateOrder();

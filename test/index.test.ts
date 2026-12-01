@@ -7360,32 +7360,41 @@ describe("OpenAIOAuthPlugin runtime toast forwarding", () => {
 		);
 	});
 
-	it("rebuilds index-keyed quota floors after removing an account", async () => {
+	it.each([
+		{ name: "rebuilds index-keyed quota floors after removing an account", stream: false },
+		{ name: "uses the renumbered account pool for stream failover after a removal", stream: true },
+	])("$name", async ({ stream }) => {
 		const { AccountManager } = await import("../lib/accounts.js");
 		const { PreemptiveQuotaScheduler } = await import(
 			"../lib/preemptive-quota-scheduler.js"
 		);
 		const runtimePolicy = await import("../lib/policy/runtime-policy.js");
 		const fetchHelpersModule = await import("../lib/request/fetch-helpers.js");
-		type FixtureAccount = {
-			index: number;
-			accountId: string;
-			email: string;
-			refreshToken: string;
-			disabled?: boolean;
+		const streamFailoverModule = await import("../lib/request/stream-failover.js");
+		const makeAccount = (index: number, accountId: string) => ({
+			index,
+			accountId,
+			email: `${accountId}@example.com`,
+			refreshToken: `refresh-${accountId}`,
+		});
+		type FixtureAccount = ReturnType<typeof makeAccount>;
+		const primary = makeAccount(stream ? 0 : 1, "acc-primary");
+		const removed = makeAccount(stream ? 1 : 0, "acc-a");
+		const floored = makeAccount(2, "acc-c");
+		let accounts = stream ? [primary, removed, floored] : [removed, primary, floored];
+		const selectAccount = () => {
+			if (accounts.includes(removed)) return removed;
+			return stream ? primary : floored;
 		};
-		const removed: FixtureAccount = { index: 0, accountId: "acc-a", email: "a@example.com", refreshToken: "refresh-a" };
-		const disabled: FixtureAccount = { index: 1, accountId: "acc-b", email: "b@example.com", refreshToken: "refresh-b", disabled: true };
-		const floored: FixtureAccount = { index: 2, accountId: "acc-c", email: "c@example.com", refreshToken: "refresh-c" };
-		let accounts = [removed, disabled, floored];
 		const manager = {
 			getAccountCount: () => accounts.length,
-			getCurrentOrNextForFamilyHybrid: () => accounts.find((entry) => !entry.disabled) ?? null,
-			getCurrentOrNextForFamily: () => accounts.find((entry) => !entry.disabled) ?? null,
+			getCurrentOrNextForFamilyHybrid: selectAccount,
+			getCurrentOrNextForFamily: selectAccount,
 			getCurrentWorkspace: () => null,
 			getAccountByIndex: (index: number) => accounts[index] ?? null,
 			getAccountsSnapshot: () => accounts.map((entry) => ({ ...entry })),
-			isAccountAvailableForFamily: (index: number) => accounts[index]?.disabled !== true,
+			isAccountAvailableForFamily: (index: number) =>
+				accounts[index] === removed || accounts[index] === floored,
 			toAuthDetails: (entry: FixtureAccount) => ({
 				type: "oauth" as const,
 				access: `access-${entry.accountId}`,
@@ -7421,9 +7430,9 @@ describe("OpenAIOAuthPlugin runtime toast forwarding", () => {
 			setActiveIndex: () => null,
 		};
 		vi.spyOn(AccountManager, "loadFromDisk").mockResolvedValue(manager as never);
-		// Only the first account needs a refresh, and it fails for good, so it is removed.
+		// The selected account needs a refresh, and it fails for good, so it is removed.
 		vi.spyOn(fetchHelpersModule, "shouldRefreshToken").mockImplementation(
-			(auth) => (auth as { refresh?: string }).refresh === "refresh-a",
+			(auth) => (auth as { refresh?: string }).refresh === removed.refreshToken,
 		);
 		vi.mocked(fetchHelpersModule.refreshAndUpdateToken).mockRejectedValueOnce(
 			new Error("invalid_grant"),
@@ -7439,10 +7448,33 @@ describe("OpenAIOAuthPlugin runtime toast forwarding", () => {
 				),
 			}),
 		);
-		const deferralSpy = vi.spyOn(PreemptiveQuotaScheduler.prototype, "getDeferral");
-		globalThis.fetch = vi
-			.fn()
-			.mockResolvedValue(new Response(JSON.stringify({ content: "ok" }), { status: 200 }));
+		const getDeferral = PreemptiveQuotaScheduler.prototype.getDeferral;
+		const deferralSpy = vi.spyOn(PreemptiveQuotaScheduler.prototype, "getDeferral").mockImplementation(
+			function (this: InstanceType<typeof PreemptiveQuotaScheduler>, key, now, floor) {
+				if (key.startsWith("account:acc-a:") && floor?.primary === 40) {
+					return { defer: true, waitMs: 60_000, accountFloorCrossed: true };
+				}
+				return getDeferral.call(this, key, now, floor);
+			},
+		);
+		let runFailover: (() => Promise<Response | null>) | undefined;
+		if (stream) {
+			vi.mocked(fetchHelpersModule.transformRequestForCodex).mockImplementation(
+				async (init, _url, _userConfig, _codexMode, body) => ({
+					updatedInit: { ...(init as RequestInit), body: JSON.stringify(body) },
+					body: { model: "gpt-5.1", stream: true },
+				}),
+			);
+			vi.spyOn(streamFailoverModule, "withStreamingFailover").mockImplementation(
+				(initialResponse, getFallbackResponse) => {
+					runFailover = () => getFallbackResponse(1, 0);
+					return initialResponse;
+				},
+			);
+		}
+		globalThis.fetch = vi.fn().mockImplementation(async () =>
+			new Response(stream ? "data: ok\n\n" : JSON.stringify({ content: "ok" }), { status: 200 }),
+		);
 
 		const mockClient = createMockClient();
 		const { OpenAIOAuthPlugin } = await import("../index.js");
@@ -7455,8 +7487,13 @@ describe("OpenAIOAuthPlugin runtime toast forwarding", () => {
 		});
 		await sdk.fetch!("https://api.openai.com/v1/chat/completions", {
 			method: "POST",
-			body: JSON.stringify({ model: "gpt-5.1" }),
+			body: JSON.stringify({ model: "gpt-5.1", stream }),
 		});
+
+		if (stream) {
+			expect(await runFailover?.()).toBeInstanceOf(Response);
+			expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+		}
 
 		// acc-c moved from index 2 to 1; its own floor must still apply to it.
 		expect(floored.index).toBe(1);
