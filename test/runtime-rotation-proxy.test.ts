@@ -161,6 +161,21 @@ it("keeps native requests usable after a near-limit stream frame with fresh perm
  expect(quotaResetTime(manager.getAccountByIndex(0)!,getModelFamily("chat-fixture"))).toBe(0);
 });
 
+it("holds a min-remaining floor in native mode even with fresh permission", async () => {
+ const now=Date.now();
+ const manager=new AccountManager(undefined,createStorage(now,1));
+ const evaluate=runtimePolicy.evaluateRuntimePolicy;
+ vi.spyOn(runtimePolicy,"evaluateRuntimePolicy").mockImplementation(async input=>({...(await evaluate(input)),quotaFloorByAccount:{0:{primary:10}}}));
+ const quota={updatedAt:now,status:200,model:"chat-fixture",ordinaryUsageAllowed:true,ordinaryUsageCheckedAt:now,primary:{usedPercent:95,resetAtMs:now+3600000},secondary:{}};
+ const frame=`data: ${JSON.stringify({type:"codex.rate_limits",rate_limits:{primary:{used_percent:95,reset_at:Math.floor(now/1000)+3600}}})}\n\ndata: {"type":"response.completed","response":{}}\n\n`;
+ const {fetchImpl}=createRecordingFetch(call=>call.url.includes("/models")?Response.json({models:[{slug:"chat-fixture"}]}):textEventStream(frame));
+ // Native production default: the pool-wide preemptive threshold is off (0).
+ const proxy=await startProxy({accountManager:manager,fetchImpl,options:{nativeOpenai:true,forcedAccountIndex:0,quotaRemainingPercentThreshold:undefined,readSubscriptionQuota:async()=>({byAccountId:{acc_1:quota},byEmail:{}})}});
+ expect((await postResponsesWithHttp(proxy,{model:"chat-fixture",input:"synthetic",stream:true})).status).toBe(200);
+ // Same traffic as above, but the account keeps 10% in reserve: fresh native permission must not lift that.
+ expect(quotaResetTime(manager.getAccountByIndex(0)!,getModelFamily("chat-fixture"))).toBeGreaterThan(now);
+});
+
 it.each(["deadline", "scheduler"] as const)("rechecks provider %s admission after refresh selects a blocked workspace", async blocker => {
  const now=Date.now(),disk=createStorage(now,1);
  disk.accounts[0]!.recordId="refresh-blocked-fixture";
@@ -3996,6 +4011,78 @@ describe("runtime rotation proxy", () => {
 		).toBeTypeOf("number");
 	});
 
+	it.each([
+		{ floor: 40, expected: ["acc_1", "acc_2"] },
+		{ floor: 20, expected: ["acc_1", "acc_1"] },
+	])("applies a min-remaining floor of $floor% from the runtime policy", async ({ floor, expected }) => {
+		const now = Date.now();
+		const accountManager = new AccountManager(undefined, createStorage(now));
+		const evaluate = runtimePolicy.evaluateRuntimePolicy;
+		vi.spyOn(runtimePolicy, "evaluateRuntimePolicy").mockImplementation(async (input) => ({
+			...(await evaluate(input)),
+			quotaFloorByAccount: { 0: { primary: floor } },
+		}));
+		const { calls, fetchImpl } = createRecordingFetch((_call, attempt) =>
+			textEventStream(`data: attempt-${attempt}\n\n`, {
+				"x-codex-primary-used-percent": attempt === 1 ? "70" : "10",
+				"x-codex-primary-reset-after-seconds": "60",
+			}),
+		);
+		const proxy = await startProxy({ accountManager, fetchImpl });
+
+		await (await postResponses(proxy, { model: "gpt-5-codex", stream: true })).text();
+		await (await postResponses(proxy, { model: "gpt-5-codex", stream: true })).text();
+
+		// 30% remaining is far above the pool threshold; only the floor decides.
+		expect(calls.map((call) => call.headers.get(OPENAI_HEADERS.ACCOUNT_ID))).toEqual(expected);
+	});
+
+	it("re-checks a floor-only bench so clearing the floor frees the account within a minute", async () => {
+		// Start in the past: the clock advances two minutes below, and ledger rows
+		// written here must not post-date rows that later suites read as latest.
+		let now = Date.now() - 10 * 60_000;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		const accountManager = new AccountManager(undefined, createStorage(now));
+		let floor: number | undefined = 40;
+		const evaluate = runtimePolicy.evaluateRuntimePolicy;
+		vi.spyOn(runtimePolicy, "evaluateRuntimePolicy").mockImplementation(async (input) => ({
+			...(await evaluate(input)),
+			quotaFloorByAccount: floor === undefined ? undefined : { 0: { primary: floor } },
+		}));
+		// The 5-hour window resets in an hour, so an uncapped bench would last that long.
+		const { calls, fetchImpl } = createRecordingFetch(() =>
+			textEventStream("data: ok\n\n", {
+				"x-codex-primary-used-percent": "70",
+				"x-codex-primary-reset-after-seconds": "3600",
+			}),
+		);
+		const proxy = await startProxy({
+			accountManager,
+			fetchImpl,
+			options: { forcedAccountIndex: 0, now: () => now },
+		});
+		const send = async (): Promise<number> => {
+			const response = await postResponses(proxy, { model: "gpt-5-codex", stream: true });
+			await response.text();
+			return response.status;
+		};
+
+		// 70% used crosses the 40% floor: the pinned account is benched...
+		expect(await send()).toBe(HTTP_STATUS.OK);
+		expect(await send()).toBe(HTTP_STATUS.SERVICE_UNAVAILABLE);
+		// ...for at most a minute at a time, and re-benched while the floor holds.
+		expect(
+			quotaResetTime(accountManager.getAccountByIndex(0)!, getModelFamily("gpt-5-codex")) - now,
+		).toBeLessThanOrEqual(60_000);
+		now += 61_000;
+		expect(await send()).toBe(HTTP_STATUS.SERVICE_UNAVAILABLE);
+		// Clearing the floor frees the account at the next re-check.
+		floor = undefined;
+		now += 61_000;
+		expect(await send()).toBe(HTTP_STATUS.OK);
+		expect(calls).toHaveLength(2);
+	});
+
 	it("uses the preemptive scheduler fallback when exhaustion has no reset header", async () => {
 		const now = Date.now();
 		const accountManager = new AccountManager(undefined, createStorage(now));
@@ -5246,6 +5333,40 @@ describe("runtime rotation proxy", () => {
 			clearSpy.mockRestore();
 			flushSpy.mockRestore();
 		}
+	});
+
+	it("re-evaluates the runtime policy for the manager a stale-state reload adopts", async () => {
+		const now = Date.now();
+		const wedge = (storage: AccountStorageV3) => {
+			for (const account of storage.accounts) {
+				account.coolingDownUntil = now + 60_000;
+				account.cooldownReason = "server-error";
+				account.rateLimitResetTimes = { codex: now + 60_000 };
+			}
+			return storage;
+		};
+		const staleManager = new AccountManager(undefined, wedge(createStorage(now, 2)));
+		// The reload reorders the pool, so index-keyed policy entries must be rebuilt.
+		const reloadedStorage = wedge(createStorage(now, 2));
+		reloadedStorage.accounts.reverse();
+		const reloadedManager = new AccountManager(undefined, reloadedStorage);
+		vi.spyOn(reloadedManager, "flushPendingSave").mockResolvedValue();
+		vi.spyOn(AccountManager, "loadFromDisk").mockResolvedValueOnce(reloadedManager);
+		const evaluate = runtimePolicy.evaluateRuntimePolicy;
+		const policySpy = vi
+			.spyOn(runtimePolicy, "evaluateRuntimePolicy")
+			.mockImplementation((input) => evaluate(input));
+		const { fetchImpl } = createRecordingFetch(() => textEventStream());
+		const proxy = await startProxy({ accountManager: staleManager, fetchImpl });
+
+		const response = await postResponses(proxy, { model: "gpt-5-codex" });
+		await response.text();
+
+		expect(response.status).toBe(HTTP_STATUS.OK);
+		expect(policySpy.mock.calls.map(([input]) => input.accounts.map((account) => account.accountId))).toEqual([
+			["acc_1", "acc_2"],
+			["acc_2", "acc_1"],
+		]);
 	});
 
 	it("does not attempt stale-runtime recovery when accounts are policy-blocked (issue #606)", async () => {

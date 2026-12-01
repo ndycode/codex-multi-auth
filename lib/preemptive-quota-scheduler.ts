@@ -18,7 +18,25 @@ export interface QuotaDeferralDecision {
 	defer: boolean;
 	waitMs: number;
 	reason?: "rate-limit" | "quota-near-exhaustion";
+	/**
+	 * Set when a near-exhaustion deferral comes only from a per-account
+	 * `min-remaining` floor: the pool-wide thresholds alone would not defer.
+	 * The account still has ordinary quota, so a fresh native usage permission
+	 * must not lift this deferral the way it lifts a pool-threshold one.
+	 * `waitMs` is capped at {@link QUOTA_FLOOR_RECHECK_MS} so callers that
+	 * persist the bench re-check it against the live policy soon.
+	 */
+	accountFloor?: true;
 }
+
+/**
+ * Longest wait a floor-only deferral reports. A floor is policy, not upstream
+ * state: capping the recorded bench lets a lowered or cleared floor take
+ * effect within this interval, while the in-memory snapshot keeps holding a
+ * floor that still applies. Real 429 and pool-threshold waits are not capped,
+ * and persisted deadlines merge with max, so this never shortens them.
+ */
+export const QUOTA_FLOOR_RECHECK_MS = 60_000;
 
 /**
  * Per-account override of the pool-wide remaining-percent thresholds, resolved
@@ -398,48 +416,58 @@ export class PreemptiveQuotaScheduler {
 		const thresholdForWindow = (
 			window: QuotaSchedulerWindow,
 			slotThreshold: number,
+			thresholds: { primary: number; secondary: number },
 		): number => {
 			if (
 				typeof window.windowMinutes === "number" &&
 				Number.isFinite(window.windowMinutes) &&
 				window.windowMinutes >= 24 * 60
 			) {
-				return secondaryThreshold;
+				return thresholds.secondary;
 			}
 			if (
 				typeof window.windowMinutes === "number" &&
 				Number.isFinite(window.windowMinutes) &&
 				window.windowMinutes > 0
 			) {
-				return primaryThreshold;
+				return thresholds.primary;
 			}
 			return slotThreshold;
 		};
-		const primaryNearExhausted =
-			typeof snapshot.primary.usedPercent === "number" &&
-			Number.isFinite(snapshot.primary.usedPercent) &&
-			snapshot.primary.usedPercent >= 100 - thresholdForWindow(snapshot.primary, primaryThreshold);
-		const secondaryNearExhausted =
-			typeof snapshot.secondary.usedPercent === "number" &&
-			Number.isFinite(snapshot.secondary.usedPercent) &&
-			snapshot.secondary.usedPercent >= 100 - thresholdForWindow(snapshot.secondary, secondaryThreshold);
 		const getNearExhaustedWait = (window: QuotaSchedulerWindow): number => {
 			const trustedWait = trustedResetWaitMs(window, snapshot, now);
 			return trustedWait === null ? this.maxDeferralMs : trustedWait;
 		};
-		const nearExhaustedWait = Math.max(
-			primaryNearExhausted && snapshot.status !== 429
-				? getNearExhaustedWait(snapshot.primary)
-				: 0,
-			secondaryNearExhausted && snapshot.status !== 429
-				? getNearExhaustedWait(snapshot.secondary)
-				: 0,
-		);
+		const nearExhaustedWaitFor = (primary: number, secondary: number): number => {
+			if (snapshot.status === 429) return 0;
+			const thresholds = { primary, secondary };
+			const primaryNearExhausted =
+				typeof snapshot.primary.usedPercent === "number" &&
+				Number.isFinite(snapshot.primary.usedPercent) &&
+				snapshot.primary.usedPercent >= 100 - thresholdForWindow(snapshot.primary, primary, thresholds);
+			const secondaryNearExhausted =
+				typeof snapshot.secondary.usedPercent === "number" &&
+				Number.isFinite(snapshot.secondary.usedPercent) &&
+				snapshot.secondary.usedPercent >= 100 - thresholdForWindow(snapshot.secondary, secondary, thresholds);
+			return Math.max(
+				primaryNearExhausted ? getNearExhaustedWait(snapshot.primary) : 0,
+				secondaryNearExhausted ? getNearExhaustedWait(snapshot.secondary) : 0,
+			);
+		};
+		const nearExhaustedWait = nearExhaustedWaitFor(primaryThreshold, secondaryThreshold);
 		if (nearExhaustedWait > 0) {
+			const accountFloor =
+				thresholdOverride !== undefined &&
+				nearExhaustedWaitFor(
+					this.primaryRemainingPercentThreshold,
+					this.secondaryRemainingPercentThreshold,
+				) === 0;
+			const waitMs = Math.min(nearExhaustedWait, cacheRemainingMs);
 			return {
 				defer: true,
-				waitMs: Math.min(nearExhaustedWait, cacheRemainingMs),
+				waitMs: accountFloor ? Math.min(waitMs, QUOTA_FLOOR_RECHECK_MS) : waitMs,
 				reason: "quota-near-exhaustion",
+				...(accountFloor ? { accountFloor: true as const } : {}),
 			};
 		}
 

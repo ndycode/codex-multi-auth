@@ -1,5 +1,29 @@
 # Upgrade Guide
 
+## Per-account quota floors (`account min-remaining`)
+
+`codex-multi-auth account min-remaining <index> <off|0..100> [--weekly <off|0..100>]`
+keeps a quota reserve on one account. The runtime proxy and the plugin host
+bench the account once the 5-hour window (or, with `--weekly`, the 7-day
+window) reports that much remaining or less, instead of the pool-wide
+preemptive threshold. Nothing changes until you set a floor: accounts without
+one, and floors cleared with `off`, inherit the pool default. A floor of `0`
+removes the account's preemptive reserve; it then benches only once a window
+reports 100% used, or on a real 429.
+
+Floors also apply on native app binds, where the pool-wide threshold is off,
+and a fresh native usage permission does not lift them. They are disabled only
+when preemptive quota is off pool-wide (`CODEX_AUTH_PREEMPTIVE_QUOTA_ENABLED=0`).
+Floors are best-effort: the request that crosses a floor still lands, and an
+account held below its floor can take about one re-check request per hour.
+Lowering or clearing a floor takes effect within a minute. Floors never unlock
+`emergency-only` backups. See [`account min-remaining`](reference/commands.md).
+
+Floors are stored as optional `minRemainingPercent5h` / `minRemainingPercent7d`
+fields on account policy rows; no migration is needed. Older binaries do not
+know these fields and can drop them when they rewrite the policy store, so
+upgrade the CLI and router together.
+
 ## After 2.25.0: manual reset propagation
 
 Once the updated router is loaded, a successful `codex-multi-auth resets redeem`

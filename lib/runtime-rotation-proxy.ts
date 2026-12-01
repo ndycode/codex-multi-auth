@@ -1785,8 +1785,10 @@ async function handleRequestInner(
 		/**
 		 * Per-account preemptive-quota floor from `account min-remaining` policy,
 		 * or undefined when the account inherits the pool-wide thresholds. Read
-		 * through the per-request policy decision so CLI-side policy edits apply
-		 * to the next request without a proxy restart.
+		 * through the per-request policy decision, so a raised floor applies to
+		 * the next request without a proxy restart. A floor-only bench is
+		 * recorded for at most QUOTA_FLOOR_RECHECK_MS and then re-checked here,
+		 * so a lowered or cleared floor takes effect within that interval.
 		 */
 		const quotaFloorOverrideFor = (
 			account: { index: number } | null | undefined,
@@ -2600,6 +2602,12 @@ async function handleRequestInner(
      scopes:primaryWorkspaceCandidates(),quotaForScope,priorityByAccount:policyDecision?.priorityByAccount,preferredIndex:storageMeta.pinnedAccountIndex,service:createResetCreditService(accountManager),
      observations,quotaRejections:state.subscriptionQuotaRejections,now:state.now,
      clearQuotaScheduler:account=>state.preemptiveQuotaScheduler.clear(buildQuotaScheduleKey(account,context.family,context.model)),
+     // A min-remaining bench is not exhaustion: native permission stays true
+     // above the floor, so recovery must not lift it.
+     holdsQuotaFloor:account=>{
+      const floor=quotaFloorOverrideFor(account);
+      return floor!==undefined&&state.preemptiveQuotaScheduler.getDeferral(buildQuotaScheduleKey(account,context.family,context.model),state.now(),floor).accountFloor===true;
+     },
     });
     try { resetCreditState=await loadResetCreditState(); } catch { resetCreditState=null; }
     return recovered;
@@ -2782,6 +2790,58 @@ async function handleRequestInner(
 			return "retry";
 		};
 
+		// Policy decisions are keyed by account index, so every manager swap
+		// needs a fresh one. Writes the blocked/unavailable response and
+		// returns false when the request cannot continue.
+		const reevaluatePolicyForManager = async (): Promise<boolean> => {
+			if (!runtimePolicyState) return true;
+			try {
+				const nextPolicyDecision = await evaluateRuntimePolicy({
+					state: runtimePolicyState,
+					accounts: accountManager.getAccountsSnapshot(),
+					model: context.model,
+					now: state.now(),
+				});
+				policyDecision = nextPolicyDecision;
+				mutateRuntimeObservabilitySnapshot((snapshot) => {
+					snapshot.policyBlockedIndexes = [...nextPolicyDecision.blockedAccountIndexes];
+					snapshot.policyBlockedReasons = Object.fromEntries(
+						[...nextPolicyDecision.blockedAccountIndexes].map((index) => [String(index), "policy-blocked"]),
+					);
+				});
+				if (!nextPolicyDecision.allowed) {
+					await usageRecorder?.record({
+						outcome: "blocked",
+						statusCode: nextPolicyDecision.statusCode,
+						errorCode: nextPolicyDecision.errorCode,
+					});
+					writeJson(res, nextPolicyDecision.statusCode, {
+						error: {
+							message: "Runtime policy blocked this local request.",
+							code: nextPolicyDecision.errorCode ?? "policy_blocked",
+							reasons: nextPolicyDecision.reasons,
+						},
+					});
+					return false;
+				}
+			} catch (error) {
+				state.status.lastError = error instanceof Error ? error.message : String(error);
+				await usageRecorder?.record({
+					outcome: "failure",
+					statusCode: HTTP_STATUS.SERVICE_UNAVAILABLE,
+					errorCode: "runtime_policy_unavailable",
+				});
+				writeJson(res, HTTP_STATUS.SERVICE_UNAVAILABLE, {
+					error: {
+						message: "Runtime policy could not be loaded for this local request.",
+						code: "runtime_policy_unavailable",
+					},
+				});
+				return false;
+			}
+			return true;
+		};
+
 		// Indexes are local to one manager, so moving to another drops every index-keyed record of this request.
 		const adoptAccountManager = async (next: AccountManager): Promise<boolean> => {
 			const previousManager = accountManager;
@@ -2793,52 +2853,7 @@ async function handleRequestInner(
 				1,
 				Math.min(accountCount, state.maxRuntimeAccountAttempts),
 			);
-			if (runtimePolicyState) {
-				try {
-					const nextPolicyDecision = await evaluateRuntimePolicy({
-						state: runtimePolicyState,
-						accounts: accountManager.getAccountsSnapshot(),
-						model: context.model,
-						now: state.now(),
-					});
-					policyDecision = nextPolicyDecision;
-					mutateRuntimeObservabilitySnapshot((snapshot) => {
-						snapshot.policyBlockedIndexes = [...nextPolicyDecision.blockedAccountIndexes];
-						snapshot.policyBlockedReasons = Object.fromEntries(
-							[...nextPolicyDecision.blockedAccountIndexes].map((index) => [String(index), "policy-blocked"]),
-						);
-					});
-					if (!nextPolicyDecision.allowed) {
-						await usageRecorder?.record({
-							outcome: "blocked",
-							statusCode: nextPolicyDecision.statusCode,
-							errorCode: nextPolicyDecision.errorCode,
-						});
-						writeJson(res, nextPolicyDecision.statusCode, {
-							error: {
-								message: "Runtime policy blocked this local request.",
-								code: nextPolicyDecision.errorCode ?? "policy_blocked",
-								reasons: nextPolicyDecision.reasons,
-							},
-						});
-						return false;
-					}
-				} catch (error) {
-					state.status.lastError = error instanceof Error ? error.message : String(error);
-					await usageRecorder?.record({
-						outcome: "failure",
-						statusCode: HTTP_STATUS.SERVICE_UNAVAILABLE,
-						errorCode: "runtime_policy_unavailable",
-					});
-					writeJson(res, HTTP_STATUS.SERVICE_UNAVAILABLE, {
-						error: {
-							message: "Runtime policy could not be loaded for this local request.",
-							code: "runtime_policy_unavailable",
-						},
-					});
-					return false;
-				}
-			}
+			if (!(await reevaluatePolicyForManager())) return false;
 			accountSkipReasons.clear();
 			attemptedIndexes.clear();
 			ownRejections.clear();
@@ -3126,6 +3141,9 @@ async function handleRequestInner(
 							1,
 							Math.min(accountCount, state.maxRuntimeAccountAttempts),
 						);
+						// The reload can reorder or remove accounts; index-keyed
+						// decisions (blocks, priorities, quota floors) must follow.
+						if (!(await reevaluatePolicyForManager())) return;
 						accountSkipReasons.clear();
 						attemptedIndexes.clear();
 						ownRejections.clear();
@@ -3152,7 +3170,10 @@ async function handleRequestInner(
 			if (
 				!isTranscribeRequest &&
 				context.model !== LUNA_RESERVE_MODEL &&
-				!nativePermission && preemptiveDeferral.defer &&
+				// Native permission proves ordinary quota remains, which is
+				// exactly what a min-remaining floor reserves; it cannot lift one.
+				(!nativePermission || preemptiveDeferral.accountFloor === true) &&
+				preemptiveDeferral.defer &&
 				preemptiveDeferral.waitMs > 0
 			) {
 				accountSkipReasons.set(
@@ -3171,7 +3192,11 @@ async function handleRequestInner(
 					selectedScopeId,
 					selectedWorkspaceId ? { workspaceId: selectedWorkspaceId, ...deferralChronology(selected, selectedScopeId) } : undefined,
 				);
-				accountManager.recordRateLimit(selected, context.family, context.model);
+				// A floor-only bench recurs every QUOTA_FLOOR_RECHECK_MS on a
+				// healthy account; it must not wear down the health score.
+				if (preemptiveDeferral.accountFloor !== true) {
+					accountManager.recordRateLimit(selected, context.family, context.model);
+				}
 				accountManager.saveToDiskDebounced();
 				noteRotation();
 				continue;
@@ -4091,7 +4116,7 @@ async function handleRequestInner(
 					quotaFloorOverrideFor(refreshed.account),
 				);
 				const nearExhaustionWaitMs =
-					(context.model === LUNA_RESERVE_MODEL || (state.nativeOpenai && requestScope && hasFreshOrdinaryUsagePermission(quotaForScope(refreshed.account,requestScope),state.now())))
+					(context.model === LUNA_RESERVE_MODEL || (quotaDeferral.accountFloor !== true && state.nativeOpenai && requestScope && hasFreshOrdinaryUsagePermission(quotaForScope(refreshed.account,requestScope),state.now())))
 						? 0
 						: quotaDeferral.defer
 							? quotaDeferral.waitMs
@@ -4159,7 +4184,7 @@ async function handleRequestInner(
                     const deferral = state.preemptiveQuotaScheduler.getDeferral(quotaScheduleKey, state.now(), quotaFloorOverrideFor(refreshed.account));
                     const nativeStreamPermission = state.nativeOpenai && requestScope &&
                         hasFreshOrdinaryUsagePermission(quotaForScope(refreshed.account, requestScope), state.now());
-                    if (deferral.defer && !nativeStreamPermission) {
+                    if (deferral.defer && (!nativeStreamPermission || deferral.accountFloor === true)) {
                         const target = responseStateTarget();
                         const scopeId = modelScopeId("oauth", resolveAccountRecordId(target.account), accountId);
                         target.accountManager.markRateLimitedWithReason(target.account, deferral.waitMs,

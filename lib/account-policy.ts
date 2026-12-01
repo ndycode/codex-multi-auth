@@ -249,7 +249,7 @@ export async function loadAccountPolicyStore(options: { strict?: boolean } = {})
 				) || (["minRemainingPercent5h", "minRemainingPercent7d"] as const).some(
 					field => field in row && row[field] !== null && row[field] !== undefined && (
 						typeof row[field] !== "number" ||
-						!Number.isFinite(row[field]) ||
+						!Number.isInteger(row[field]) ||
 						row[field] < 0 ||
 						row[field] > 100
 					),
@@ -396,8 +396,8 @@ export async function updateAccountPolicyStore<T>(
  * pool default.
  */
 function normalizeMinRemainingPercent(value: unknown): number | undefined {
-	return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100
-		? Math.floor(value)
+	return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 100
+		? value
 		: undefined;
 }
 

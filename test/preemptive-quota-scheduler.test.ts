@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
 	mergeQuotaSchedulerSnapshotWindows,
 	PreemptiveQuotaScheduler,
+	QUOTA_FLOOR_RECHECK_MS,
 	readQuotaSchedulerSnapshot,
 } from "../lib/preemptive-quota-scheduler.js";
 
@@ -383,6 +384,80 @@ describe("preemptive quota scheduler", () => {
 		expect(decision.reason).toBe("quota-near-exhaustion");
 		// A weekly-only override does not move the 5h window.
 		expect(scheduler.getDeferral("acc:model", 5_000, { secondary: 50 }).defer).toBe(false);
+	});
+
+	it("flags deferrals that only the per-account floor causes", () => {
+		const scheduler = new PreemptiveQuotaScheduler({
+			remainingPercentThresholdPrimary: 5,
+			remainingPercentThresholdSecondary: 5,
+		});
+		scheduler.update("acc:model", {
+			status: 200,
+			primary: { usedPercent: 92, resetAtMs: 65_000 },
+			secondary: { usedPercent: 10, resetAtMs: 660_000 },
+			updatedAt: 1_000,
+		});
+		// Only the floor (10) defers at 92% used.
+		expect(scheduler.getDeferral("acc:model", 5_000, { primary: 10 })).toMatchObject({
+			defer: true,
+			accountFloor: true,
+		});
+
+		scheduler.update("acc:model", {
+			status: 200,
+			primary: { usedPercent: 97, resetAtMs: 65_000 },
+			secondary: { usedPercent: 10, resetAtMs: 660_000 },
+			updatedAt: 2_000,
+		});
+		// At 97% used the pool threshold defers on its own: not a floor-only bench.
+		const pooled = scheduler.getDeferral("acc:model", 5_000, { primary: 10 });
+		expect(pooled.defer).toBe(true);
+		expect(pooled.accountFloor).toBeUndefined();
+		expect(scheduler.getDeferral("acc:model", 5_000).accountFloor).toBeUndefined();
+	});
+
+	it("caps floor-only waits so a changed floor is re-checked soon", () => {
+		const scheduler = new PreemptiveQuotaScheduler({
+			remainingPercentThresholdPrimary: 5,
+			remainingPercentThresholdSecondary: 5,
+		});
+		scheduler.update("acc:model", {
+			status: 200,
+			primary: { usedPercent: 92, resetAtMs: 3_605_000 },
+			secondary: {},
+			updatedAt: 1_000,
+		});
+		const floored = scheduler.getDeferral("acc:model", 5_000, { primary: 10 });
+		expect(floored).toMatchObject({ defer: true, accountFloor: true });
+		expect(floored.waitMs).toBe(QUOTA_FLOOR_RECHECK_MS);
+
+		scheduler.update("acc:model", {
+			status: 200,
+			primary: { usedPercent: 97, resetAtMs: 3_605_000 },
+			secondary: {},
+			updatedAt: 1_000,
+		});
+		// A pool-threshold bench keeps its full wait (here: the snapshot TTL).
+		expect(scheduler.getDeferral("acc:model", 5_000, { primary: 10 }).waitMs).toBeGreaterThan(
+			QUOTA_FLOOR_RECHECK_MS,
+		);
+	});
+
+	it("does not flag a floor 0 that matches a zero pool threshold", () => {
+		const scheduler = new PreemptiveQuotaScheduler({
+			remainingPercentThresholdPrimary: 0,
+			remainingPercentThresholdSecondary: 0,
+		});
+		scheduler.update("acc:model", {
+			status: 200,
+			primary: { usedPercent: 100, resetAtMs: 65_000 },
+			secondary: {},
+			updatedAt: 1_000,
+		});
+
+		const decision = scheduler.getDeferral("acc:model", 5_000, { primary: 0 });
+		expect(decision.defer).toBe(true);
+		expect(decision.accountFloor).toBeUndefined();
 	});
 
 	it("per-account floor 0 opts an account out of preemptive benching", () => {

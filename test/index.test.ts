@@ -3206,6 +3206,39 @@ describe("OpenAIOAuthPlugin fetch handler", () => {
 		schedulerSpy.mockRestore();
 	});
 
+	it("passes the account's min-remaining floor to the preemptive quota scheduler", async () => {
+		const runtimePolicy = await import("../lib/policy/runtime-policy.js");
+		const evaluate = runtimePolicy.evaluateRuntimePolicy;
+		const policySpy = vi
+			.spyOn(runtimePolicy, "evaluateRuntimePolicy")
+			.mockImplementation(async (input) => ({
+				...(await evaluate(input)),
+				quotaFloorByAccount: Object.fromEntries(
+					input.accounts.map((account) => [account.index, { primary: 25 }]),
+				),
+			}));
+		const { PreemptiveQuotaScheduler } = await import(
+			"../lib/preemptive-quota-scheduler.js"
+		);
+		const deferralSpy = vi.spyOn(PreemptiveQuotaScheduler.prototype, "getDeferral");
+		globalThis.fetch = vi
+			.fn()
+			.mockResolvedValue(new Response("service unavailable", { status: 503 }));
+
+		const { sdk } = await setupPlugin();
+		await sdk.fetch!("https://api.openai.com/v1/chat", {
+			method: "POST",
+			body: JSON.stringify({ model: "gpt-5.1" }),
+		});
+
+		expect(policySpy).toHaveBeenCalled();
+		expect(deferralSpy).toHaveBeenCalledWith(expect.any(String), expect.any(Number), {
+			primary: 25,
+		});
+		policySpy.mockRestore();
+		deferralSpy.mockRestore();
+	});
+
 	it("notifies preemptive quota scheduler on 502 overload responses", async () => {
 		const { PreemptiveQuotaScheduler } = await import(
 			"../lib/preemptive-quota-scheduler.js"

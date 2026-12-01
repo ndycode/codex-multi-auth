@@ -1633,8 +1633,13 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 										}
 										const quotaScheduleKey = `${entitlementAccountKey}:${model ?? modelFamily}`;
 										const capabilityModelKey = model ?? modelFamily;
-										const quotaDeferral =
-											preemptiveQuotaScheduler.getDeferral(quotaScheduleKey);
+										// Honor the account's `min-remaining` floor here too, not just
+										// in the runtime proxy.
+										const quotaDeferral = preemptiveQuotaScheduler.getDeferral(
+											quotaScheduleKey,
+											Date.now(),
+											runtimePolicyDecision?.quotaFloorByAccount?.[account.index],
+										);
 										if (quotaDeferral.defer && quotaDeferral.waitMs > 0) {
 											accountManager.markRateLimitedWithReason(
 												account,
@@ -1643,11 +1648,15 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 												"quota",
 												model,
 											);
-											accountManager.recordRateLimit(
-												account,
-												modelFamily,
-												model,
-											);
+											// A floor-only bench is a reserve on a healthy account,
+											// not a rate limit: keep its health score intact.
+											if (quotaDeferral.accountFloor !== true) {
+												accountManager.recordRateLimit(
+													account,
+													modelFamily,
+													model,
+												);
+											}
 											runtimeMetrics.accountRotations++;
 											runtimeMetrics.lastError = `Preemptive quota deferral for account ${account.index + 1}`;
 											accountManager.saveToDiskDebounced();

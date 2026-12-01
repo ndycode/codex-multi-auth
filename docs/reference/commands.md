@@ -397,13 +397,27 @@ codex-multi-auth account policy list [--json]
   participates fully in rotation above its floor, so this reserves headroom on
   a shared account without removing it from the pool. `--weekly` floors the
   7-day window the same way (`minRemainingPercent7d`); `off` clears a floor and
-  inherits the pool default again. Floor 0 disables preemptive benching for
-  that account (it still benches on a real 429). Floors apply wherever the
-  preemptive quota scheduler is active — including native app binds, where the
-  pool-wide threshold defaults to off. Setting preemptive quota off pool-wide
-  (`CODEX_AUTH_PREEMPTIVE_QUOTA_ENABLED=0`) also disables floors. The first
-  request that crosses the floor can still land (usage is observed from
-  response headers), so keep the floor above the burn of one request.
+  inherits the pool default again. Windows are matched by their reported
+  duration, so on weekly-only plans (which report the 7-day window first) only
+  `--weekly` has an effect. Floor 0 removes the account's preemptive reserve:
+  it benches only once a window reports 100% used, or on a real 429. Floors
+  apply wherever the preemptive quota scheduler is active — including native
+  app binds, where the pool-wide threshold defaults to off and a fresh native
+  usage permission does not lift a floor. Transcription and the separately
+  metered Luna Reserve model are not held by floors. Setting preemptive quota
+  off pool-wide (`CODEX_AUTH_PREEMPTIVE_QUOTA_ENABLED=0`) also disables floors.
+- Floors are best-effort, not a hard cap. Usage is observed from response
+  headers, so the request that crosses the floor still lands. Observed usage
+  is remembered for at most an hour; after that the proxy sends the account
+  one request to re-check, so an account held below its floor can still take
+  about one request per hour. Keep the floor above the burn of a few requests.
+- Raising a floor applies on the next request. A floor-only bench is recorded
+  for at most a minute and then re-checked against the current policy, so
+  lowering or clearing a floor takes effect within a minute. Real 429s and
+  pool-threshold benches keep their own, longer waits.
+- A floored account still has quota, so floors never unlock `emergency-only`
+  backups: if every primary account is held at its floor, requests fail rather
+  than moving to backup accounts.
 
 ### Emergency subscription backups
 

@@ -29,6 +29,8 @@ export async function recoverResetQuota(options:{
  service:Pick<ResetCreditService,'automatic'> & {status:()=>Promise<{snapshots:Awaited<ReturnType<ResetCreditService['status']>>['snapshots']}>};
  quotaRejections?:ReadonlyMap<string,ResetExhaustionEvidence>;
  observations:Map<string,QuotaCacheEntry>;clearQuotaScheduler:(account:ManagedAccount)=>void;now:()=>number;
+ /** True while the account sits at its own `min-remaining` floor: it has ordinary quota by design, so permission does not lift that bench. */
+ holdsQuotaFloor?:(account:ManagedAccount)=>boolean;
 }):Promise<boolean>{
  if(options.model===LUNA_RESERVE_MODEL||!options.native||options.pinned||parseModelRoute(options.model).kind!=='oauth')return false;
  const family=options.family??'codex';
@@ -80,7 +82,7 @@ export async function recoverResetQuota(options:{
    :previous?.updatedAt??0;
   if(!snapshot||snapshot.updatedAt<Math.max(previousAt,rejectedAt)||options.now()-snapshot.updatedAt>60000||snapshot.updatedAt>options.now())continue;
   options.observations.set(JSON.stringify([scope.id,options.model]),resetSnapshotQuota(snapshot));
-  if(snapshot.ordinaryUsageAllowed!==true)continue;
+  if(snapshot.ordinaryUsageAllowed!==true||options.holdsQuotaFloor?.(account))continue;
   clearRecoveredScopeQuota({...options,account,scope,family});
   recovered=true;
  }
