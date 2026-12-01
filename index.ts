@@ -2535,11 +2535,28 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 											runtimeMetrics.cumulativeLatencyMs += fetchLatencyMs;
 											let responseForSuccess = response;
 											if (isStreaming) {
+												// The order keeps a single alternate, so drop alternates
+												// already held by a quota deferral (or `min-remaining`
+												// floor) first: a held one must not crowd out a healthy one.
+												// The failover callback re-checks each candidate it dispatches.
+												const isQuotaDeferredAlternate = (
+													candidate: AccountSnapshotCandidate,
+												): boolean => {
+													if (candidate.index === account.index) return false;
+													const deferral = preemptiveQuotaScheduler.getDeferral(
+														`${resolveEntitlementAccountKey(candidate)}:${model ?? modelFamily}`,
+														Date.now(),
+														runtimePolicyDecision?.quotaFloorByAccount?.[candidate.index],
+													);
+													return deferral.defer && deferral.waitMs > 0;
+												};
 												const streamFallbackCandidateOrder =
 													buildAdaptiveStreamFailoverCandidateOrder(
 														account.index,
 														accountSnapshotList.filter(
-															(candidate) => !blockedAccountIndexes.has(candidate.index),
+															(candidate) =>
+																!blockedAccountIndexes.has(candidate.index) &&
+																!isQuotaDeferredAlternate(candidate),
 														) as Array<
 															Pick<
 																import("./lib/accounts.js").ManagedAccount,
