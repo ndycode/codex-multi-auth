@@ -67,6 +67,8 @@ export class ConfirmedResetReconciler {
 		observations: Map<string, QuotaCacheEntry>;
 		clearQuotaScheduler: () => void;
 		hasQuotaDeferral?: () => boolean;
+		/** True while the account's `min-remaining` floor is still crossed on the `fresh` read: a receipt does not lift that bench. */
+		holdsQuotaFloor?: (fresh: QuotaCacheEntry) => boolean;
 		hasCachedQuotaBlock?: () => boolean;
 		usesAdmissionBucket?: boolean;
 	}): Promise<boolean> {
@@ -157,7 +159,11 @@ export class ConfirmedResetReconciler {
 			if (options.observations.size >= 1000 && !options.observations.has(key)) {
 				options.observations.delete(options.observations.keys().next().value ?? "");
 			}
-			options.observations.set(key, resetSnapshotQuota(snapshot));
+			const fresh = resetSnapshotQuota(snapshot);
+			options.observations.set(key, fresh);
+			// Ordinary usage being allowed is exactly what a floor reserves: a
+			// reset that leaves the floor crossed (e.g. weekly) keeps the bench.
+			if (options.holdsQuotaFloor?.(fresh)) return false;
 			// A cold manager has no reason for its persisted family-level quota block.
 			// Fresh native permission can supersede that block, but not token/concurrency
 			// limits, model-specific windows, auth failures, or separately metered Reserve.

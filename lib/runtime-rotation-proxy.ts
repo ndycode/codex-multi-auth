@@ -2568,6 +2568,12 @@ async function handleRequestInner(
       hasCachedQuotaBlock:()=>state.nativeOpenai === true && subscriptionQuotaPreference(quotaForScope(account,scope),state.now()).exhausted,
       hasQuotaDeferral:()=>state.preemptiveQuotaScheduler.getDeferral(buildQuotaScheduleKey(account,context.family,context.model),state.now(),quotaFloorOverrideFor(account)).defer,
       clearQuotaScheduler:()=>state.preemptiveQuotaScheduler.clear(buildQuotaScheduleKey(account,context.family,context.model)),
+      // Same fresh-read floor check as recoverPrimaryQuota: a receipt that
+      // leaves the floor crossed must not lift the bench.
+      holdsQuotaFloor:fresh=>{
+       const floor=quotaFloorOverrideFor(account);
+       return floor!==undefined&&state.preemptiveQuotaScheduler.isHeldByAccountFloor(buildQuotaScheduleKey(account,context.family,context.model),floor,state.now(),fresh);
+      },
      })) {
       if (!isPinned) return true;
       recovered = true;

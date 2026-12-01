@@ -2262,9 +2262,12 @@ describe("OpenAIOAuthPlugin fetch handler", () => {
 		});
 
 		// The `/compact` request would already spend the floored account's quota.
+		// Match the path: URL rewriting may change the host and prefix.
 		expect(
-			vi.mocked(globalThis.fetch).mock.calls.map(([url]) => String(url)),
-		).not.toContain("https://api.openai.com/v1/chat/compact");
+			vi
+				.mocked(globalThis.fetch)
+				.mock.calls.some(([url]) => new URL(String(url)).pathname.endsWith("/compact")),
+		).toBe(false);
 	});
 
 	it("does not rerun fast-session compaction after rotating to another account", async () => {
@@ -7311,6 +7314,97 @@ describe("OpenAIOAuthPlugin runtime toast forwarding", () => {
 			expect.any(Number),
 			{ primary: 40 },
 		);
+	});
+
+	it("blocks the request when the policy re-evaluated after an account removal denies it", async () => {
+		const { AccountManager } = await import("../lib/accounts.js");
+		const runtimePolicy = await import("../lib/policy/runtime-policy.js");
+		const fetchHelpersModule = await import("../lib/request/fetch-helpers.js");
+		type FixtureAccount = { index: number; accountId: string; email: string; refreshToken: string };
+		const removed: FixtureAccount = { index: 0, accountId: "acc-a", email: "a@example.com", refreshToken: "refresh-a" };
+		const survivor: FixtureAccount = { index: 1, accountId: "acc-b", email: "b@example.com", refreshToken: "refresh-b" };
+		let accounts = [removed, survivor];
+		const manager = {
+			getAccountCount: () => accounts.length,
+			getCurrentOrNextForFamilyHybrid: () => accounts[0] ?? null,
+			getCurrentOrNextForFamily: () => accounts[0] ?? null,
+			getCurrentWorkspace: () => null,
+			getAccountByIndex: (index: number) => accounts[index] ?? null,
+			getAccountsSnapshot: () => accounts.map((entry) => ({ ...entry })),
+			isAccountAvailableForFamily: () => true,
+			toAuthDetails: (entry: FixtureAccount) => ({
+				type: "oauth" as const,
+				access: `access-${entry.accountId}`,
+				refresh: entry.refreshToken,
+				expires: Date.now() + 60_000,
+			}),
+			hasRefreshToken: () => true,
+			saveToDiskDebounced: () => {},
+			updateFromAuth: () => {},
+			clearAuthFailures: () => {},
+			incrementAuthFailures: () => 99,
+			saveToDisk: async () => {},
+			markAccountCoolingDown: () => {},
+			markRateLimited: () => {},
+			markRateLimitedWithReason: () => {},
+			consumeToken: () => true,
+			refundToken: () => {},
+			syncCodexCliActiveSelectionForIndex: async () => {},
+			markSwitched: () => {},
+			removeAccount: (entry: FixtureAccount) => {
+				accounts = accounts.filter((candidate) => candidate !== entry);
+				accounts.forEach((candidate, index) => {
+					candidate.index = index;
+				});
+			},
+			recordFailure: () => {},
+			recordSuccess: () => {},
+			recordRateLimit: () => {},
+			getMinWaitTimeForFamily: () => 0,
+			shouldShowAccountToast: () => false,
+			markToastShown: () => {},
+			setActiveIndex: () => null,
+		};
+		vi.spyOn(AccountManager, "loadFromDisk").mockResolvedValue(manager as never);
+		vi.spyOn(fetchHelpersModule, "shouldRefreshToken").mockImplementation(
+			(auth) => (auth as { refresh?: string }).refresh === "refresh-a",
+		);
+		vi.mocked(fetchHelpersModule.refreshAndUpdateToken).mockRejectedValueOnce(
+			new Error("invalid_grant"),
+		);
+		// A concurrent request exhausts the budget between the two evaluations.
+		const evaluate = runtimePolicy.evaluateRuntimePolicy;
+		let evaluations = 0;
+		vi.spyOn(runtimePolicy, "evaluateRuntimePolicy").mockImplementation(
+			async (input) => {
+				evaluations += 1;
+				const decision = await evaluate(input);
+				return evaluations === 1
+					? decision
+					: { ...decision, allowed: false, statusCode: 429, errorCode: "budget_blocked", reasons: ["budget"] };
+			},
+		);
+		globalThis.fetch = vi
+			.fn()
+			.mockResolvedValue(new Response(JSON.stringify({ content: "ok" }), { status: 200 }));
+
+		const mockClient = createMockClient();
+		const { OpenAIOAuthPlugin } = await import("../index.js");
+		const plugin = (await OpenAIOAuthPlugin({
+			client: mockClient,
+		} as never)) as unknown as PluginType;
+		const sdk = await plugin.auth.loader(getOAuthAuth, {
+			options: {},
+			models: {},
+		});
+		const response = await sdk.fetch!("https://api.openai.com/v1/chat/completions", {
+			method: "POST",
+			body: JSON.stringify({ model: "gpt-5.1" }),
+		});
+
+		expect(evaluations).toBe(2);
+		expect(response.status).toBe(429);
+		expect(globalThis.fetch).not.toHaveBeenCalled();
 	});
 
 	it("forwards persistence error toast arguments through manual OAuth flow", async () => {

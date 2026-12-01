@@ -45,6 +45,17 @@ it("rechecks an old receipt after restart and clears only the ordinary family bl
 	expect(f.args.clearQuotaScheduler).toHaveBeenCalledTimes(1);
 });
 
+it("keeps a min-remaining floor bench when the receipt's fresh read still crosses the floor", async () => {
+	const f = fixture();
+	const deadlines = {...f.account.rateLimitResetTimes};
+	// e.g. a reset that restored the 5-hour window but left a weekly floor crossed.
+	const holdsQuotaFloor = vi.fn(() => true);
+	expect(await f.reconciler.reconcile({...f.args, holdsQuotaFloor})).toBe(false);
+	expect(holdsQuotaFloor).toHaveBeenCalledWith(expect.objectContaining({ordinaryUsageAllowed:true, primary:expect.objectContaining({usedPercent:0})}));
+	expect(f.account.rateLimitResetTimes).toEqual(deadlines);
+	expect(f.args.clearQuotaScheduler).not.toHaveBeenCalled();
+});
+
 it("applies a receipt once and preserves a later 429, even with the same deadline", async () => {
 	const f = fixture();
 	expect(await f.run()).toBe(true);

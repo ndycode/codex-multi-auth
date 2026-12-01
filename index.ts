@@ -1164,32 +1164,35 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 								if (!runtimePolicyDecision) {
 									return runtimePolicyUnavailable();
 								}
-								if (runtimePolicyDecision && !runtimePolicyDecision.allowed) {
+								const runtimePolicyBlocked = (
+									decision: RuntimePolicyDecision,
+								): Response => {
 									runtimeMetrics.failedRequests += 1;
 									runtimeMetrics.lastError = "Runtime policy blocked request";
 									syncRuntimeObservability(requestTraceId);
 									usageCompletion = {
 										outcome: "blocked",
-										statusCode: runtimePolicyDecision.statusCode,
-										errorCode: runtimePolicyDecision.errorCode,
+										statusCode: decision.statusCode,
+										errorCode: decision.errorCode,
 									};
 									return new Response(
 										JSON.stringify({
 											error: {
 												message: "Runtime policy blocked this local request.",
-												code:
-													runtimePolicyDecision.errorCode ??
-													"policy_blocked",
-												reasons: runtimePolicyDecision.reasons,
+												code: decision.errorCode ?? "policy_blocked",
+												reasons: decision.reasons,
 											},
 										}),
 										{
-											status: runtimePolicyDecision.statusCode,
+											status: decision.statusCode,
 											headers: {
 												"content-type": "application/json; charset=utf-8",
 											},
 										},
 									);
+								};
+								if (runtimePolicyDecision && !runtimePolicyDecision.allowed) {
+									return runtimePolicyBlocked(runtimePolicyDecision);
 								}
 
 								// This host cannot prove ordinary capacity and permitted reset
@@ -1506,6 +1509,10 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 															capabilityPolicy: capabilityPolicyStore,
 														});
 														runtimePolicyDecision = reevaluated;
+														// A concurrent request can exhaust a budget meanwhile.
+														if (!reevaluated.allowed) {
+															return runtimePolicyBlocked(reevaluated);
+														}
 														blockedAccountIndexes.clear();
 														for (const index of [
 															...reevaluated.blockedAccountIndexes,
