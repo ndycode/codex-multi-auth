@@ -7361,9 +7361,10 @@ describe("OpenAIOAuthPlugin runtime toast forwarding", () => {
 	});
 
 	it.each([
-		{ name: "rebuilds index-keyed quota floors after removing an account", stream: false },
-		{ name: "uses the renumbered account pool for stream failover after a removal", stream: true },
-	])("$name", async ({ stream }) => {
+		{ name: "rebuilds index-keyed quota floors after removing an account", stream: false, concurrent: false },
+		{ name: "uses the renumbered account pool for stream failover after a removal", stream: true, concurrent: false },
+		{ name: "keeps the survivor's floor when another request removes an account during streaming", stream: true, concurrent: true },
+	])("$name", async ({ stream, concurrent }) => {
 		const { AccountManager } = await import("../lib/accounts.js");
 		const { PreemptiveQuotaScheduler } = await import(
 			"../lib/preemptive-quota-scheduler.js"
@@ -7382,8 +7383,9 @@ describe("OpenAIOAuthPlugin runtime toast forwarding", () => {
 		const removed = makeAccount(stream ? 1 : 0, "acc-a");
 		const floored = makeAccount(2, "acc-c");
 		let accounts = stream ? [primary, removed, floored] : [removed, primary, floored];
+		let selectRemovedAccount = !concurrent;
 		const selectAccount = () => {
-			if (accounts.includes(removed)) return removed;
+			if (selectRemovedAccount && accounts.includes(removed)) return removed;
 			return stream ? primary : floored;
 		};
 		const manager = {
@@ -7451,18 +7453,20 @@ describe("OpenAIOAuthPlugin runtime toast forwarding", () => {
 		const getDeferral = PreemptiveQuotaScheduler.prototype.getDeferral;
 		const deferralSpy = vi.spyOn(PreemptiveQuotaScheduler.prototype, "getDeferral").mockImplementation(
 			function (this: InstanceType<typeof PreemptiveQuotaScheduler>, key, now, floor) {
-				if (key.startsWith("account:acc-a:") && floor?.primary === 40) {
+				const heldAccount = concurrent ? floored : removed;
+				if (key.startsWith(`account:${heldAccount.accountId}:`) && floor?.primary === 40) {
 					return { defer: true, waitMs: 60_000, accountFloorCrossed: true };
 				}
 				return getDeferral.call(this, key, now, floor);
 			},
 		);
 		let runFailover: (() => Promise<Response | null>) | undefined;
+		let streamingRequest = stream;
 		if (stream) {
 			vi.mocked(fetchHelpersModule.transformRequestForCodex).mockImplementation(
 				async (init, _url, _userConfig, _codexMode, body) => ({
 					updatedInit: { ...(init as RequestInit), body: JSON.stringify(body) },
-					body: { model: "gpt-5.1", stream: true },
+					body: { model: "gpt-5.1", stream: streamingRequest },
 				}),
 			);
 			vi.spyOn(streamFailoverModule, "withStreamingFailover").mockImplementation(
@@ -7490,7 +7494,16 @@ describe("OpenAIOAuthPlugin runtime toast forwarding", () => {
 			body: JSON.stringify({ model: "gpt-5.1", stream }),
 		});
 
-		if (stream) {
+		if (concurrent) {
+			selectRemovedAccount = true;
+			streamingRequest = false;
+			await sdk.fetch!("https://api.openai.com/v1/chat/completions", {
+				method: "POST",
+				body: JSON.stringify({ model: "gpt-5.1" }),
+			});
+			expect(await runFailover?.()).toBeNull();
+			expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+		} else if (stream) {
 			expect(await runFailover?.()).toBeInstanceOf(Response);
 			expect(globalThis.fetch).toHaveBeenCalledTimes(2);
 		}
