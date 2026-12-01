@@ -25,6 +25,14 @@ export interface AccountPolicy {
 	autoPrime?: boolean;
 	/** Pool backup only, after primary subscriptions and reset credits are exhausted. */
 	emergencyOnly?: boolean;
+	/**
+	 * Keep this much of the 5-hour window unused: the runtime benches the
+	 * account once remaining drops to this percent, instead of the pool-wide
+	 * preemptive threshold. Absent = inherit the pool default.
+	 */
+	minRemainingPercent5h?: number;
+	/** Same floor for the weekly window. Absent = inherit the pool default. */
+	minRemainingPercent7d?: number;
 	paused: boolean;
 	drained: boolean;
 	note: string | null;
@@ -75,6 +83,8 @@ function normalizePolicy(key: string, value: unknown): AccountPolicy {
 		priority: normalizePriority(record.priority),
 		autoPrime: record.autoPrime === true,
 		emergencyOnly: record.emergencyOnly === true,
+		minRemainingPercent5h: normalizeMinRemainingPercent(record.minRemainingPercent5h),
+		minRemainingPercent7d: normalizeMinRemainingPercent(record.minRemainingPercent7d),
 		paused: record.paused === true,
 		drained: record.drained === true,
 		note: note.length > 0 ? note.slice(0, 500) : null,
@@ -236,6 +246,13 @@ export async function loadAccountPolicyStore(options: { strict?: boolean } = {})
 				// Legacy rows may omit flags; explicit malformed values are not OFF.
 				if (!isRecord(row) || ["autoPrime", "emergencyOnly", "paused", "drained"].some(
 					flag => flag in row && typeof row[flag] !== "boolean",
+				) || (["minRemainingPercent5h", "minRemainingPercent7d"] as const).some(
+					field => field in row && row[field] !== null && row[field] !== undefined && (
+						typeof row[field] !== "number" ||
+						!Number.isFinite(row[field]) ||
+						row[field] < 0 ||
+						row[field] > 100
+					),
 				)) {
 					throw new Error("Invalid account policy row");
 				}
@@ -374,6 +391,16 @@ export async function updateAccountPolicyStore<T>(
 	);
 }
 
+/**
+ * Floors are integers 0-100; anything else (including absence) inherits the
+ * pool default.
+ */
+function normalizeMinRemainingPercent(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100
+		? Math.floor(value)
+		: undefined;
+}
+
 /** Tiers are integers 0-9; anything else (including legacy absence) is tier 1. */
 function normalizePriority(value: unknown): number {
 	return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 9 ? value : 1;
@@ -398,6 +425,8 @@ export function upsertAccountPolicy(
 	].sort();
 	next.weight = normalizeWeight(next.weight);
 	next.priority = normalizePriority(next.priority);
+	next.minRemainingPercent5h = normalizeMinRemainingPercent(next.minRemainingPercent5h);
+	next.minRemainingPercent7d = normalizeMinRemainingPercent(next.minRemainingPercent7d);
 	next.autoPrime = next.autoPrime === true;
 	next.emergencyOnly = next.emergencyOnly === true;
 	next.updatedAt = stampUpdatedAt(now, store.accounts[accountKey]?.updatedAt);

@@ -363,6 +363,60 @@ describe("preemptive quota scheduler", () => {
 		});
 	});
 
+	it("per-account override benches earlier than the pool threshold", () => {
+		const scheduler = new PreemptiveQuotaScheduler({
+			remainingPercentThresholdPrimary: 5,
+			remainingPercentThresholdSecondary: 5,
+		});
+		scheduler.update("acc:model", {
+			status: 200,
+			primary: { usedPercent: 92, resetAtMs: 65_000 },
+			secondary: { usedPercent: 10, resetAtMs: 660_000 },
+			updatedAt: 1_000,
+		});
+
+		// Pool default 5: 92% used is not near exhaustion.
+		expect(scheduler.getDeferral("acc:model", 5_000).defer).toBe(false);
+		// Account floor 10: benches at >= 90% used, until the primary reset.
+		const decision = scheduler.getDeferral("acc:model", 5_000, { primary: 10 });
+		expect(decision.defer).toBe(true);
+		expect(decision.reason).toBe("quota-near-exhaustion");
+		// A weekly-only override does not move the 5h window.
+		expect(scheduler.getDeferral("acc:model", 5_000, { secondary: 50 }).defer).toBe(false);
+	});
+
+	it("per-account floor 0 opts an account out of preemptive benching", () => {
+		const scheduler = new PreemptiveQuotaScheduler({
+			remainingPercentThresholdPrimary: 5,
+		});
+		scheduler.update("acc:model", {
+			status: 200,
+			primary: { usedPercent: 96, resetAtMs: 65_000 },
+			secondary: {},
+			updatedAt: 1_000,
+		});
+
+		// Pool default 5 benches this account; an explicit floor 0 does not.
+		expect(scheduler.getDeferral("acc:model", 5_000).defer).toBe(true);
+		expect(scheduler.getDeferral("acc:model", 5_000, { primary: 0 }).defer).toBe(false);
+	});
+
+	it("ignores invalid per-account threshold overrides and keeps pool defaults", () => {
+		const scheduler = new PreemptiveQuotaScheduler({
+			remainingPercentThresholdPrimary: 5,
+		});
+		scheduler.update("acc:model", {
+			status: 200,
+			primary: { usedPercent: 96, resetAtMs: 65_000 },
+			secondary: {},
+			updatedAt: 1_000,
+		});
+
+		expect(scheduler.getDeferral("acc:model", 5_000, { primary: Number.NaN }).defer).toBe(true);
+		expect(scheduler.getDeferral("acc:model", 5_000, { primary: 500 }).defer).toBe(true);
+		expect(scheduler.getDeferral("acc:model", 5_000, { primary: -3 }).defer).toBe(true);
+	});
+
 	it("preserves weekly window metadata when a stream frame refreshes only usage", () => {
 		const previous = {
 			status: 200,

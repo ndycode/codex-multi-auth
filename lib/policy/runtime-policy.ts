@@ -22,6 +22,7 @@ import {
 	loadBudgetGuardStoreCached,
 	resolveProjectRoutingProfileCached,
 } from "./runtime-policy-cache.js";
+import type { QuotaThresholdOverride } from "../preemptive-quota-scheduler.js";
 import {
 	appendUsageLedgerRow,
 	isUnpricedOperation,
@@ -59,6 +60,12 @@ export interface RuntimePolicyDecision {
 	scoreBoostByAccount: Record<number, number>;
 	priorityByAccount?: Record<number, number>;
 	emergencyAccountIndexes?: Set<number>;
+	/**
+	 * Per-account preemptive-quota threshold overrides (`account min-remaining`),
+	 * passed to the quota scheduler so a floored account benches earlier than
+	 * the pool-wide threshold. Only accounts with an explicit floor get an entry.
+	 */
+	quotaFloorByAccount?: Record<number, QuotaThresholdOverride>;
 	budgetEvaluations: BudgetGuardEvaluation[];
 }
 
@@ -205,6 +212,7 @@ export async function evaluateRuntimePolicy(input: {
 	const scoreBoostByAccount: Record<number, number> = {};
 	const priorityByAccount: Record<number, number> = {};
 	const emergencyAccountIndexes = new Set<number>();
+	let quotaFloorByAccount: Record<number, QuotaThresholdOverride> | undefined;
 	const profile = input.state.project.profile;
 
 	if (profile?.modelDenylist.length && matchesModel(profile.modelDenylist, input.model)) {
@@ -263,6 +271,16 @@ export async function evaluateRuntimePolicy(input: {
 		}, account.index);
 		priorityByAccount[account.index] = accountPolicy?.priority ?? 1;
 		if (accountPolicy?.emergencyOnly) emergencyAccountIndexes.add(account.index);
+		const quotaFloor: QuotaThresholdOverride = {};
+		if (typeof accountPolicy?.minRemainingPercent5h === "number") {
+			quotaFloor.primary = accountPolicy.minRemainingPercent5h;
+		}
+		if (typeof accountPolicy?.minRemainingPercent7d === "number") {
+			quotaFloor.secondary = accountPolicy.minRemainingPercent7d;
+		}
+		if (quotaFloor.primary !== undefined || quotaFloor.secondary !== undefined) {
+			(quotaFloorByAccount ??= {})[account.index] = quotaFloor;
+		}
 		let boost = 0;
 		if (accountPolicy?.paused) {
 			blockedAccountIndexes.add(account.index);
@@ -338,6 +356,7 @@ export async function evaluateRuntimePolicy(input: {
 		scoreBoostByAccount,
 		priorityByAccount,
 		emergencyAccountIndexes,
+		quotaFloorByAccount,
 		budgetEvaluations,
 	};
 }

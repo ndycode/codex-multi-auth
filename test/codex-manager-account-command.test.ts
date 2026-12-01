@@ -110,6 +110,48 @@ describe("account command", () => {
 			"Account index is required",
 		);
 	});
+
+	it("sets, reports, and clears a min-remaining floor", async () => {
+		const store: AccountPolicyStore = { version: 1, accounts: {} };
+		const deps = makeDeps(store);
+		const key = getAccountPolicyKey(makeStorage().accounts[0]!, 0);
+
+		expect(await runAccountCommand(["min-remaining", "1", "10"], deps)).toBe(0);
+		expect(store.accounts[key]).toMatchObject({ minRemainingPercent5h: 10 });
+
+		expect(await runAccountCommand(["min-remaining", "1", "10", "--weekly", "20"], deps)).toBe(0);
+		expect(store.accounts[key]).toMatchObject({
+			minRemainingPercent5h: 10,
+			minRemainingPercent7d: 20,
+		});
+
+		deps.logInfo.mockClear();
+		await runAccountCommand(["policy", "list", "--json"], deps);
+		const listed = JSON.parse(String(deps.logInfo.mock.calls[0]?.[0])).accounts[0];
+		expect(listed.minRemainingPercent5h).toBe(10);
+		expect(listed.minRemainingPercent7d).toBe(20);
+
+		expect(await runAccountCommand(["min-remaining", "1", "off"], deps)).toBe(0);
+		expect(store.accounts[key]?.minRemainingPercent5h).toBeUndefined();
+		expect(store.accounts[key]?.minRemainingPercent7d).toBe(20);
+
+		expect(await runAccountCommand(["min-remaining", "1", "off", "--weekly", "off"], deps)).toBe(0);
+		expect(store.accounts[key]?.minRemainingPercent7d).toBeUndefined();
+	});
+
+	it.each(["101", "-1", "1.5", "abc"])("rejects invalid min-remaining value %s", async (value) => {
+		const deps = makeDeps({ version: 1, accounts: {} });
+		expect(await runAccountCommand(["min-remaining", "1", value], deps)).toBe(1);
+		expect(deps.updatePolicyStore).not.toHaveBeenCalled();
+	});
+
+	it("rejects min-remaining with a bare --weekly flag or extra args", async () => {
+		const deps = makeDeps({ version: 1, accounts: {} });
+		expect(await runAccountCommand(["min-remaining", "1", "10", "--weekly"], deps)).toBe(1);
+		expect(await runAccountCommand(["min-remaining", "1", "10", "extra"], deps)).toBe(1);
+		expect(await runAccountCommand(["min-remaining", "1"], deps)).toBe(1);
+		expect(deps.updatePolicyStore).not.toHaveBeenCalled();
+	});
 });
 
 

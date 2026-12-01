@@ -105,6 +105,7 @@ import {
 	PreemptiveQuotaScheduler,
 	readQuotaSchedulerSnapshot,
 	type QuotaSchedulerSnapshot,
+	type QuotaThresholdOverride,
 } from "./preemptive-quota-scheduler.js";
 import { ContextBudgetGuard } from "./context-budget-guard.js";
 import {
@@ -1781,6 +1782,16 @@ async function handleRequestInner(
 			requestId: traceId,
 			startedAt: requestStartedAt,
 		});
+		/**
+		 * Per-account preemptive-quota floor from `account min-remaining` policy,
+		 * or undefined when the account inherits the pool-wide thresholds. Read
+		 * through the per-request policy decision so CLI-side policy edits apply
+		 * to the next request without a proxy restart.
+		 */
+		const quotaFloorOverrideFor = (
+			account: { index: number } | null | undefined,
+		): QuotaThresholdOverride | undefined =>
+			account ? policyDecision?.quotaFloorByAccount?.[account.index] : undefined;
 		usageRecorder = createUsageRecorderForModel(context.model);
 		if (policyError) {
 			await usageRecorder.record({
@@ -2553,7 +2564,7 @@ async function handleRequestInner(
       observations:state.subscriptionQuotaObservations ??= new Map(),now:state.now,
       usesAdmissionBucket:!state.nativeOpenai && !isPinned,
       hasCachedQuotaBlock:()=>state.nativeOpenai === true && subscriptionQuotaPreference(quotaForScope(account,scope),state.now()).exhausted,
-      hasQuotaDeferral:()=>state.preemptiveQuotaScheduler.getDeferral(buildQuotaScheduleKey(account,context.family,context.model),state.now()).defer,
+      hasQuotaDeferral:()=>state.preemptiveQuotaScheduler.getDeferral(buildQuotaScheduleKey(account,context.family,context.model),state.now(),quotaFloorOverrideFor(account)).defer,
       clearQuotaScheduler:()=>state.preemptiveQuotaScheduler.clear(buildQuotaScheduleKey(account,context.family,context.model)),
      })) {
       if (!isPinned) return true;
@@ -3136,6 +3147,7 @@ async function handleRequestInner(
 			const preemptiveDeferral = state.preemptiveQuotaScheduler.getDeferral(
 				selectionQuotaScheduleKey,
 				state.now(),
+				quotaFloorOverrideFor(selected),
 			);
 			if (
 				!isTranscribeRequest &&
@@ -3309,7 +3321,7 @@ async function handleRequestInner(
 				const familyDeadline = context.model === LUNA_RESERVE_MODEL ? 0 :
 					quotaResetTime(refreshed.account, getQuotaKey(context.family), accountId);
 				const modelDeadline = quotaResetTime(refreshed.account, getQuotaKey(context.family, context.model), accountId);
-				const deferral = state.preemptiveQuotaScheduler.getDeferral(quotaScheduleKey, now);
+				const deferral = state.preemptiveQuotaScheduler.getDeferral(quotaScheduleKey, now, quotaFloorOverrideFor(refreshed.account));
 				const deferred = context.model !== LUNA_RESERVE_MODEL && deferral.defer && deferral.waitMs > 0;
 				if (Math.max(familyDeadline, modelDeadline) > now || deferred) {
 					refundConsumedPoolToken(refreshed.account);
@@ -4076,6 +4088,7 @@ async function handleRequestInner(
 				const quotaDeferral = state.preemptiveQuotaScheduler.getDeferral(
 					quotaScheduleKey,
 					state.now(),
+					quotaFloorOverrideFor(refreshed.account),
 				);
 				const nearExhaustionWaitMs =
 					(context.model === LUNA_RESERVE_MODEL || (state.nativeOpenai && requestScope && hasFreshOrdinaryUsagePermission(quotaForScope(refreshed.account,requestScope),state.now())))
@@ -4143,7 +4156,7 @@ async function handleRequestInner(
 					const snapshot = readSubscriptionQuotaEvent(event, state.now());
 					if (!snapshot) return;
 					observeQuota(snapshot, snapshot.planType);
-                    const deferral = state.preemptiveQuotaScheduler.getDeferral(quotaScheduleKey, state.now());
+                    const deferral = state.preemptiveQuotaScheduler.getDeferral(quotaScheduleKey, state.now(), quotaFloorOverrideFor(refreshed.account));
                     const nativeStreamPermission = state.nativeOpenai && requestScope &&
                         hasFreshOrdinaryUsagePermission(quotaForScope(refreshed.account, requestScope), state.now());
                     if (deferral.defer && !nativeStreamPermission) {

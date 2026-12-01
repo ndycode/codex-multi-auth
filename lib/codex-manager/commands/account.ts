@@ -36,6 +36,7 @@ function printAccountUsage(logInfo: (message: string) => void): void {
 			"  codex-multi-auth account priority <index> <0..9>",
 			"  codex-multi-auth account auto-prime <index> on|off",
 			"  codex-multi-auth account emergency-only <index> on|off",
+			"  codex-multi-auth account min-remaining <index> <off|0..100> [--weekly <off|0..100>]",
 			"  codex-multi-auth account pause|unpause|drain|undrain <index>",
 			"  codex-multi-auth account note <index> <text>",
 			"  codex-multi-auth account policy list [--json]",
@@ -73,6 +74,8 @@ function policySummary(store: AccountPolicyStore, storage: AccountStorageV3 | nu
 			priority: policy?.priority ?? 1,
 			autoPrime: policy?.autoPrime ?? false,
 			emergencyOnly: policy?.emergencyOnly ?? false,
+			minRemainingPercent5h: policy?.minRemainingPercent5h ?? null,
+			minRemainingPercent7d: policy?.minRemainingPercent7d ?? null,
 			paused: policy?.paused ?? false,
 			drained: policy?.drained ?? false,
 			note: policy?.note ?? null,
@@ -132,6 +135,11 @@ export async function runAccountCommand(
 				`priority=${entry.priority}`,
 				`auto-prime=${entry.autoPrime ? "on" : "off"}`,
 				entry.emergencyOnly ? "emergency-only" : null,
+				entry.minRemainingPercent5h !== null || entry.minRemainingPercent7d !== null
+					? `min-remaining=${entry.minRemainingPercent5h ?? "pool"}${
+						entry.minRemainingPercent7d !== null ? `/${entry.minRemainingPercent7d}w` : ""
+					}`
+					: null,
 				entry.paused ? "paused" : null,
 				entry.drained ? "drained" : null,
 				entry.tags.length > 0 ? `tags=${entry.tags.join(",")}` : null,
@@ -188,6 +196,57 @@ export async function runAccountCommand(
         logInfo(`Emergency-only ${rest[1]} for account ${resolved.index + 1}.`);
         return 0;
     }
+	if (command === "min-remaining") {
+		const weeklyFlagIndex = rest.indexOf("--weekly");
+		const restWithoutWeekly = weeklyFlagIndex >= 0
+			? [...rest.slice(0, weeklyFlagIndex), ...rest.slice(weeklyFlagIndex + 2)]
+			: rest;
+		const positional = restWithoutWeekly[1];
+		const weeklyValue = weeklyFlagIndex >= 0 ? rest[weeklyFlagIndex + 1] : undefined;
+		const extraArgs = restWithoutWeekly.slice(2);
+		/** number = percent floor, null = off, undefined = untouched, "invalid" = bad value. */
+		const parseFloor = (value: string | undefined): number | null | "invalid" | undefined => {
+			if (value === undefined) return undefined;
+			if (value === "off") return null;
+			if (!/^\d+$/.test(value)) return "invalid";
+			const parsed = Number.parseInt(value, 10);
+			return parsed >= 0 && parsed <= 100 ? parsed : "invalid";
+		};
+		const floor5h = parseFloor(positional);
+		const floor7d = parseFloor(weeklyValue);
+		if (
+			extraArgs.length > 0 ||
+			floor5h === "invalid" ||
+			floor7d === "invalid" ||
+			(weeklyFlagIndex >= 0 && floor7d === undefined)
+		) {
+			logError("min-remaining requires off or 0..100 per window; --weekly takes the same values.");
+			return 1;
+		}
+		if (floor5h === undefined && floor7d === undefined) {
+			logError("min-remaining requires a percent (0..100) or off, optionally with --weekly <off|0..100>.");
+			return 1;
+		}
+		await updateStore((store) => ({
+			result: upsertAccountPolicy(store, accountKey, (next) => {
+				if (floor5h !== undefined) {
+					if (floor5h === null) delete next.minRemainingPercent5h;
+					else next.minRemainingPercent5h = floor5h;
+				}
+				if (floor7d !== undefined) {
+					if (floor7d === null) delete next.minRemainingPercent7d;
+					else next.minRemainingPercent7d = floor7d;
+				}
+			}, now),
+			dirty: true,
+		}));
+		const describe = (value: number | null | undefined): string =>
+			value === undefined ? "unchanged" : value === null ? "off (pool default)" : `${value}%`;
+		logInfo(
+			`Min-remaining for account ${resolved.index + 1}: 5h ${describe(floor5h)}, weekly ${describe(floor7d)}.`,
+		);
+		return 0;
+	}
 	if (command === "auto-prime") {
         if (rest.length !== 2 || !["on", "off"].includes(rest[1] ?? "")) {
             logError("auto-prime requires on or off."); return 1;

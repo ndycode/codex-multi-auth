@@ -20,6 +20,16 @@ export interface QuotaDeferralDecision {
 	reason?: "rate-limit" | "quota-near-exhaustion";
 }
 
+/**
+ * Per-account override of the pool-wide remaining-percent thresholds, resolved
+ * from the account's stored policy (`account min-remaining`). `undefined` slots
+ * fall back to the scheduler's configured pool threshold.
+ */
+export interface QuotaThresholdOverride {
+	primary?: number;
+	secondary?: number;
+}
+
 export interface QuotaSchedulerOptions {
 	enabled?: boolean;
 	remainingPercentThresholdPrimary?: number;
@@ -71,6 +81,17 @@ function trustedResetWaitMs(
  */
 function clampInt(value: number, min: number, max: number): number {
 	return Math.max(min, Math.min(max, Math.floor(value)));
+}
+
+/**
+ * Resolve one slot's effective remaining-percent threshold: a valid per-account
+ * override wins, anything else (absent, non-finite, out of range) falls back to
+ * the pool threshold so a malformed policy row can never disable benching.
+ */
+function resolveThresholdOverride(override: number | undefined, fallback: number): number {
+	if (typeof override !== "number" || !Number.isFinite(override)) return fallback;
+	if (override < 0 || override > 100) return fallback;
+	return Math.floor(override);
 }
 
 /**
@@ -311,11 +332,24 @@ export class PreemptiveQuotaScheduler {
 		});
 	}
 
-	getDeferral(key: string, now = Date.now()): QuotaDeferralDecision {
+	getDeferral(
+		key: string,
+		now = Date.now(),
+		thresholdOverride?: QuotaThresholdOverride,
+	): QuotaDeferralDecision {
 		this.maybePrune(now);
 		if (!this.enabled) {
 			return { defer: false, waitMs: 0 };
 		}
+
+		const primaryThreshold = resolveThresholdOverride(
+			thresholdOverride?.primary,
+			this.primaryRemainingPercentThreshold,
+		);
+		const secondaryThreshold = resolveThresholdOverride(
+			thresholdOverride?.secondary,
+			this.secondaryRemainingPercentThreshold,
+		);
 
 		const snapshot = this.snapshots.get(key);
 		if (!snapshot) return { defer: false, waitMs: 0 };
@@ -370,25 +404,25 @@ export class PreemptiveQuotaScheduler {
 				Number.isFinite(window.windowMinutes) &&
 				window.windowMinutes >= 24 * 60
 			) {
-				return this.secondaryRemainingPercentThreshold;
+				return secondaryThreshold;
 			}
 			if (
 				typeof window.windowMinutes === "number" &&
 				Number.isFinite(window.windowMinutes) &&
 				window.windowMinutes > 0
 			) {
-				return this.primaryRemainingPercentThreshold;
+				return primaryThreshold;
 			}
 			return slotThreshold;
 		};
 		const primaryNearExhausted =
 			typeof snapshot.primary.usedPercent === "number" &&
 			Number.isFinite(snapshot.primary.usedPercent) &&
-			snapshot.primary.usedPercent >= 100 - thresholdForWindow(snapshot.primary, this.primaryRemainingPercentThreshold);
+			snapshot.primary.usedPercent >= 100 - thresholdForWindow(snapshot.primary, primaryThreshold);
 		const secondaryNearExhausted =
 			typeof snapshot.secondary.usedPercent === "number" &&
 			Number.isFinite(snapshot.secondary.usedPercent) &&
-			snapshot.secondary.usedPercent >= 100 - thresholdForWindow(snapshot.secondary, this.secondaryRemainingPercentThreshold);
+			snapshot.secondary.usedPercent >= 100 - thresholdForWindow(snapshot.secondary, secondaryThreshold);
 		const getNearExhaustedWait = (window: QuotaSchedulerWindow): number => {
 			const trustedWait = trustedResetWaitMs(window, snapshot, now);
 			return trustedWait === null ? this.maxDeferralMs : trustedWait;

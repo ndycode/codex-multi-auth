@@ -368,6 +368,7 @@ codex-multi-auth account weight <index> <0..10>
 codex-multi-auth account priority <index> <0..9>
 codex-multi-auth account auto-prime <index> on|off
 codex-multi-auth account emergency-only <index> on|off
+codex-multi-auth account min-remaining <index> <off|0..100> [--weekly <off|0..100>]
 codex-multi-auth account pause|unpause|drain|undrain <index>
 codex-multi-auth account note <index> <text>        # ≤500 chars
 codex-multi-auth account policy list [--json]
@@ -389,6 +390,20 @@ codex-multi-auth account policy list [--json]
   at `1`, sequential mode keeps the healthy active cursor.
 - `tag` values normalize to lowercase filesystem-safe labels and interact with
   routing-profile preferred/avoid tags.
+- `min-remaining` keeps a quota reserve on one account: the runtime benches it
+  once the observed remaining percent of the 5-hour window drops to the given
+  value, instead of the pool-wide preemptive threshold
+  (`preemptiveQuotaRemainingPercent5h`, default 5). The account still
+  participates fully in rotation above its floor, so this reserves headroom on
+  a shared account without removing it from the pool. `--weekly` floors the
+  7-day window the same way (`minRemainingPercent7d`); `off` clears a floor and
+  inherits the pool default again. Floor 0 disables preemptive benching for
+  that account (it still benches on a real 429). Floors apply wherever the
+  preemptive quota scheduler is active — including native app binds, where the
+  pool-wide threshold defaults to off. Setting preemptive quota off pool-wide
+  (`CODEX_AUTH_PREEMPTIVE_QUOTA_ENABLED=0`) also disables floors. The first
+  request that crosses the floor can still land (usage is observed from
+  response headers), so keep the floor above the burn of one request.
 
 ### Emergency subscription backups
 
