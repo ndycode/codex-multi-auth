@@ -279,7 +279,8 @@ export async function evaluateRuntimePolicy(input: {
 			quotaFloor.secondary = accountPolicy.minRemainingPercent7d;
 		}
 		if (quotaFloor.primary !== undefined || quotaFloor.secondary !== undefined) {
-			(quotaFloorByAccount ??= {})[account.index] = quotaFloor;
+			quotaFloorByAccount ??= {};
+			quotaFloorByAccount[account.index] = quotaFloor;
 		}
 		let boost = 0;
 		if (accountPolicy?.paused) {

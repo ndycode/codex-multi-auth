@@ -2603,10 +2603,11 @@ async function handleRequestInner(
      observations,quotaRejections:state.subscriptionQuotaRejections,now:state.now,
      clearQuotaScheduler:account=>state.preemptiveQuotaScheduler.clear(buildQuotaScheduleKey(account,context.family,context.model)),
      // A min-remaining bench is not exhaustion: native permission stays true
-     // above the floor, so recovery must not lift it.
-     holdsQuotaFloor:account=>{
+     // above the floor, so recovery must not lift it unless the fresh read
+     // shows the floor no longer crossed (e.g. after an out-of-band reset).
+     holdsQuotaFloor:(account,fresh)=>{
       const floor=quotaFloorOverrideFor(account);
-      return floor!==undefined&&state.preemptiveQuotaScheduler.getDeferral(buildQuotaScheduleKey(account,context.family,context.model),state.now(),floor).accountFloor===true;
+      return floor!==undefined&&state.preemptiveQuotaScheduler.isHeldByAccountFloor(buildQuotaScheduleKey(account,context.family,context.model),floor,state.now(),fresh);
      },
     });
     try { resetCreditState=await loadResetCreditState(); } catch { resetCreditState=null; }

@@ -8,8 +8,8 @@ bench the account once the 5-hour window (or, with `--weekly`, the 7-day
 window) reports that much remaining or less, instead of the pool-wide
 preemptive threshold. Nothing changes until you set a floor: accounts without
 one, and floors cleared with `off`, inherit the pool default. A floor of `0`
-removes the account's preemptive reserve; it then benches only once a window
-reports 100% used, or on a real 429.
+opts that window out of preemptive benching, even at 100% used; the account
+then benches only on a real 429.
 
 Floors also apply on native app binds, where the pool-wide threshold is off,
 and a fresh native usage permission does not lift them. They are disabled only

@@ -161,19 +161,30 @@ it("keeps native requests usable after a near-limit stream frame with fresh perm
  expect(quotaResetTime(manager.getAccountByIndex(0)!,getModelFamily("chat-fixture"))).toBe(0);
 });
 
-it("holds a min-remaining floor in native mode even with fresh permission", async () => {
- const now=Date.now();
+it.each(["stream frame","response headers"] as const)("holds a min-remaining floor in native mode even with fresh permission (%s)", async transport => {
+ // Start in the past: the clock advances below, and ledger rows written here
+ // must not post-date rows that later suites read as latest.
+ let now=Date.now()-10*60_000;
+ vi.spyOn(Date,"now").mockImplementation(()=>now);
  const manager=new AccountManager(undefined,createStorage(now,1));
  const evaluate=runtimePolicy.evaluateRuntimePolicy;
  vi.spyOn(runtimePolicy,"evaluateRuntimePolicy").mockImplementation(async input=>({...(await evaluate(input)),quotaFloorByAccount:{0:{primary:10}}}));
- const quota={updatedAt:now,status:200,model:"chat-fixture",ordinaryUsageAllowed:true,ordinaryUsageCheckedAt:now,primary:{usedPercent:95,resetAtMs:now+3600000},secondary:{}};
- const frame=`data: ${JSON.stringify({type:"codex.rate_limits",rate_limits:{primary:{used_percent:95,reset_at:Math.floor(now/1000)+3600}}})}\n\ndata: {"type":"response.completed","response":{}}\n\n`;
- const {fetchImpl}=createRecordingFetch(call=>call.url.includes("/models")?Response.json({models:[{slug:"chat-fixture"}]}):textEventStream(frame));
+ // Every quota read grants a fresh ordinary-usage permission at 95% used.
+ const quota=()=>({updatedAt:now,status:200,model:"chat-fixture",ordinaryUsageAllowed:true,ordinaryUsageCheckedAt:now,primary:{usedPercent:95,resetAtMs:now+3600000},secondary:{}});
+ const completed='data: {"type":"response.completed","response":{}}\n\n';
+ const frame=`data: ${JSON.stringify({type:"codex.rate_limits",rate_limits:{primary:{used_percent:95,reset_at:Math.floor(now/1000)+3600}}})}\n\n${completed}`;
+ const {calls,fetchImpl}=createRecordingFetch(call=>call.url.includes("/models")?Response.json({models:[{slug:"chat-fixture"}]})
+  :transport==="stream frame"?textEventStream(frame):textEventStream(completed,{"x-codex-primary-used-percent":"95","x-codex-primary-reset-after-seconds":"3600"}));
  // Native production default: the pool-wide preemptive threshold is off (0).
- const proxy=await startProxy({accountManager:manager,fetchImpl,options:{nativeOpenai:true,forcedAccountIndex:0,quotaRemainingPercentThreshold:undefined,readSubscriptionQuota:async()=>({byAccountId:{acc_1:quota},byEmail:{}})}});
- expect((await postResponsesWithHttp(proxy,{model:"chat-fixture",input:"synthetic",stream:true})).status).toBe(200);
- // Same traffic as above, but the account keeps 10% in reserve: fresh native permission must not lift that.
+ const proxy=await startProxy({accountManager:manager,fetchImpl,options:{nativeOpenai:true,forcedAccountIndex:0,now:()=>now,quotaRemainingPercentThreshold:undefined,readSubscriptionQuota:async()=>({byAccountId:{acc_1:quota()},byEmail:{}})}});
+ const send=async()=>(await postResponsesWithHttp(proxy,{model:"chat-fixture",input:"synthetic",stream:true})).status;
+ expect(await send()).toBe(200);
+ // The account keeps 10% in reserve: fresh native permission must not lift the bench the response revealed...
  expect(quotaResetTime(manager.getAccountByIndex(0)!,getModelFamily("chat-fixture"))).toBeGreaterThan(now);
+ // ...nor the selection-time check once that bench is due for its re-check.
+ now+=61_000;
+ expect(await send()).toBe(503);
+ expect(calls.filter(call=>call.url.endsWith("/responses"))).toHaveLength(1);
 });
 
 it.each(["deadline", "scheduler"] as const)("rechecks provider %s admission after refresh selects a blocked workspace", async blocker => {

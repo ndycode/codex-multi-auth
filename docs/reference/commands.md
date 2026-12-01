@@ -399,8 +399,8 @@ codex-multi-auth account policy list [--json]
   7-day window the same way (`minRemainingPercent7d`); `off` clears a floor and
   inherits the pool default again. Windows are matched by their reported
   duration, so on weekly-only plans (which report the 7-day window first) only
-  `--weekly` has an effect. Floor 0 removes the account's preemptive reserve:
-  it benches only once a window reports 100% used, or on a real 429. Floors
+  `--weekly` has an effect. Floor 0 opts that window out of preemptive
+  benching, even at 100% used; the account then benches only on a real 429. Floors
   apply wherever the preemptive quota scheduler is active — including native
   app binds, where the pool-wide threshold defaults to off and a fresh native
   usage permission does not lift a floor. Transcription and the separately

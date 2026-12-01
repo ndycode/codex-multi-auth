@@ -102,6 +102,14 @@ function clampInt(value: number, min: number, max: number): number {
 }
 
 /**
+ * Effective threshold of a window an explicit per-account floor of 0 opted out
+ * of preemptive benching: `usedPercent >= 100 - threshold` can never hold, so
+ * only a real 429 benches that window. A pool-wide threshold of 0 still
+ * benches at 100% used.
+ */
+const WINDOW_OPTED_OUT = Number.NEGATIVE_INFINITY;
+
+/**
  * Resolve one slot's effective remaining-percent threshold: a valid per-account
  * override wins, anything else (absent, non-finite, out of range) falls back to
  * the pool threshold so a malformed policy row can never disable benching.
@@ -109,7 +117,8 @@ function clampInt(value: number, min: number, max: number): number {
 function resolveThresholdOverride(override: number | undefined, fallback: number): number {
 	if (typeof override !== "number" || !Number.isFinite(override)) return fallback;
 	if (override < 0 || override > 100) return fallback;
-	return Math.floor(override);
+	const threshold = Math.floor(override);
+	return threshold === 0 ? WINDOW_OPTED_OUT : threshold;
 }
 
 /**
@@ -318,6 +327,22 @@ export class PreemptiveQuotaScheduler {
 		if (!key) return;
 		this.maybePrune(snapshot.updatedAt || Date.now());
 		this.snapshots.set(key, snapshot);
+	}
+
+	/**
+	 * Whether only the account's `min-remaining` floor defers `key`. When an
+	 * authoritative `fresh` usage read is given, it replaces the cached
+	 * snapshot first: an out-of-band reset since the last response must not be
+	 * judged on stale percentages.
+	 */
+	isHeldByAccountFloor(
+		key: string,
+		override: QuotaThresholdOverride,
+		now = Date.now(),
+		fresh?: QuotaSchedulerSnapshot,
+	): boolean {
+		if (fresh) this.update(key, fresh);
+		return this.getDeferral(key, now, override).accountFloor === true;
 	}
 
 	markRateLimited(key: string, retryAfterMs: number, now = Date.now()): void {

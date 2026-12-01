@@ -443,21 +443,64 @@ describe("preemptive quota scheduler", () => {
 		);
 	});
 
-	it("does not flag a floor 0 that matches a zero pool threshold", () => {
+	it.each([0, 5])("lets a floor of 0 opt a window out even when fully used (pool threshold %i)", (pool) => {
 		const scheduler = new PreemptiveQuotaScheduler({
-			remainingPercentThresholdPrimary: 0,
-			remainingPercentThresholdSecondary: 0,
+			remainingPercentThresholdPrimary: pool,
+			remainingPercentThresholdSecondary: pool,
 		});
-		scheduler.update("acc:model", {
+		scheduler.update("acc:5h", {
 			status: 200,
-			primary: { usedPercent: 100, resetAtMs: 65_000 },
+			primary: { usedPercent: 100, windowMinutes: 300, resetAtMs: 65_000 },
 			secondary: {},
 			updatedAt: 1_000,
 		});
+		scheduler.update("acc:7d", {
+			status: 200,
+			primary: { usedPercent: 10, windowMinutes: 300, resetAtMs: 65_000 },
+			secondary: { usedPercent: 100, windowMinutes: 10_080, resetAtMs: 600_000 },
+			updatedAt: 1_000,
+		});
 
-		const decision = scheduler.getDeferral("acc:model", 5_000, { primary: 0 });
-		expect(decision.defer).toBe(true);
-		expect(decision.accountFloor).toBeUndefined();
+		// The pool threshold alone benches both at 100% used...
+		expect(scheduler.getDeferral("acc:5h", 5_000).defer).toBe(true);
+		expect(scheduler.getDeferral("acc:7d", 5_000).defer).toBe(true);
+		// ...an explicit 0 on that window does not.
+		expect(scheduler.getDeferral("acc:5h", 5_000, { primary: 0 }).defer).toBe(false);
+		expect(scheduler.getDeferral("acc:7d", 5_000, { secondary: 0 }).defer).toBe(false);
+		// A 0 on the other window leaves this one on the pool threshold.
+		expect(scheduler.getDeferral("acc:7d", 5_000, { primary: 0 }).defer).toBe(true);
+	});
+
+	it("still benches a floor-0 window on a real 429", () => {
+		const scheduler = new PreemptiveQuotaScheduler({ remainingPercentThresholdPrimary: 5 });
+		scheduler.markRateLimited("acc:model", 30_000, 1_000);
+
+		expect(scheduler.getDeferral("acc:model", 5_000, { primary: 0, secondary: 0 })).toMatchObject({
+			defer: true,
+			reason: "rate-limit",
+		});
+	});
+
+	it("judges a held floor on a fresh usage read when one is given", () => {
+		const scheduler = new PreemptiveQuotaScheduler({ remainingPercentThresholdPrimary: 5 });
+		const floor = { primary: 30 };
+		scheduler.update("acc:model", {
+			status: 200,
+			primary: { usedPercent: 75, resetAtMs: 3_605_000 },
+			secondary: {},
+			updatedAt: 1_000,
+		});
+		expect(scheduler.isHeldByAccountFloor("acc:model", floor, 5_000)).toBe(true);
+
+		// An out-of-band reset: the fresh read replaces the stale 75%.
+		const fresh = {
+			status: 200,
+			primary: { usedPercent: 0, resetAtMs: 3_605_000 },
+			secondary: {},
+			updatedAt: 4_000,
+		};
+		expect(scheduler.isHeldByAccountFloor("acc:model", floor, 5_000, fresh)).toBe(false);
+		expect(scheduler.getDeferral("acc:model", 5_000, floor).defer).toBe(false);
 	});
 
 	it("per-account floor 0 opts an account out of preemptive benching", () => {
