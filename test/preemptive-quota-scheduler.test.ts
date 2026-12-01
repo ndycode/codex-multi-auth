@@ -517,6 +517,71 @@ describe("preemptive quota scheduler", () => {
 		expect(poolOnly.accountFloorCrossed).toBeUndefined();
 	});
 
+	it("shares measured floors across models while keeping a 429 on its own model", () => {
+		const scheduler = new PreemptiveQuotaScheduler();
+		const ordinaryKey = "acc:ordinary";
+		scheduler.updateFromObservation(ordinaryKey, {
+			status: 200,
+			primary: { usedPercent: 75 },
+			secondary: {},
+			updatedAt: 1_000,
+		});
+		scheduler.markRateLimited("acc:model-a", 60_000, 2_000);
+
+		expect(scheduler.getDeferral("acc:model-a", 3_000, { primary: 30 }, ordinaryKey).reason).toBe("rate-limit");
+		expect(scheduler.getDeferral("acc:model-b", 3_000, { primary: 30 }, ordinaryKey)).toMatchObject({
+			defer: true,
+			accountFloorCrossed: true,
+		});
+		expect(scheduler.getDeferral("acc:model-b", 3_000, { primary: 20 }, ordinaryKey).defer).toBe(false);
+		expect(scheduler.getDeferral("acc:model-b", 3_000).defer).toBe(false);
+
+		scheduler.updateFromObservation(ordinaryKey, {
+			status: 200,
+			primary: { usedPercent: 5 },
+			secondary: {},
+			updatedAt: 4_000,
+		});
+		expect(scheduler.getDeferral("acc:model-b", 4_000, { primary: 30 }, ordinaryKey).defer).toBe(false);
+		expect(scheduler.getDeferral("acc:model-a", 4_000, { primary: 30 }, ordinaryKey).reason).toBe("rate-limit");
+	});
+
+	it("uses the newest reading for each window when a recovery read arrives late", () => {
+		const scheduler = new PreemptiveQuotaScheduler();
+		const floor = { secondary: 30 };
+		const read = (updatedAt: number, weeklyUsage?: number) => ({
+			status: 200,
+			primary: { usedPercent: 10 },
+			secondary: { usedPercent: weeklyUsage },
+			updatedAt,
+		});
+		scheduler.updateFromObservation("acc:model", read(1_000, 75));
+		scheduler.updateFromObservation("acc:model", read(4_000));
+
+		expect(scheduler.isHeldByAccountFloor("acc:model", floor, 5_000, read(3_000, 0))).toBe(false);
+
+		scheduler.updateFromObservation("acc:model", read(4_500, 75));
+		expect(scheduler.isHeldByAccountFloor("acc:model", floor, 5_000, read(3_000, 0))).toBe(true);
+	});
+
+	it("keeps a measured floor through an active retry and after it expires", () => {
+		const scheduler = new PreemptiveQuotaScheduler();
+		const floor = { secondary: 30 };
+		scheduler.update("acc:model", {
+			status: 200,
+			primary: {},
+			secondary: { usedPercent: 75 },
+			updatedAt: 1_000,
+		});
+		scheduler.markRateLimited("acc:model", 120_000, 2_000);
+		expect(scheduler.getDeferral("acc:model", 3_000, floor)).toMatchObject({
+			reason: "rate-limit",
+			accountFloorCrossed: true,
+		});
+		expect(scheduler.isHeldByAccountFloor("acc:model", floor, 122_001)).toBe(true);
+		expect(scheduler.getDeferral("acc:model", 122_001, { secondary: 0 }).defer).toBe(false);
+	});
+
 	it("keeps a newer floor-crossing observation over an older fresh read", () => {
 		const scheduler = new PreemptiveQuotaScheduler({ remainingPercentThresholdPrimary: 5 });
 		const floor = { primary: 10 };

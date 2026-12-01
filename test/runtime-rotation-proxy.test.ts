@@ -173,17 +173,17 @@ it.each(["stream frame","response headers"] as const)("holds a min-remaining flo
  const quota=()=>({updatedAt:now,status:200,model:"chat-fixture",ordinaryUsageAllowed:true,ordinaryUsageCheckedAt:now,primary:{usedPercent:95,resetAtMs:now+3600000},secondary:{}});
  const completed='data: {"type":"response.completed","response":{}}\n\n';
  const frame=`data: ${JSON.stringify({type:"codex.rate_limits",rate_limits:{primary:{used_percent:95,reset_at:Math.floor(now/1000)+3600}}})}\n\n${completed}`;
- const {calls,fetchImpl}=createRecordingFetch(call=>call.url.includes("/models")?Response.json({models:[{slug:"chat-fixture"}]})
+ const {calls,fetchImpl}=createRecordingFetch(call=>call.url.includes("/models")?Response.json({models:[{slug:"chat-fixture"},{slug:"chat-fixture-alt"}]})
   :transport==="stream frame"?textEventStream(frame):textEventStream(completed,{"x-codex-primary-used-percent":"95","x-codex-primary-reset-after-seconds":"3600"}));
  // Native production default: the pool-wide preemptive threshold is off (0).
  const proxy=await startProxy({accountManager:manager,fetchImpl,options:{nativeOpenai:true,forcedAccountIndex:0,now:()=>now,quotaRemainingPercentThreshold:undefined,readSubscriptionQuota:async()=>({byAccountId:{acc_1:quota()},byEmail:{}})}});
- const send=async()=>(await postResponsesWithHttp(proxy,{model:"chat-fixture",input:"synthetic",stream:true})).status;
+ const send=async(model="chat-fixture")=>(await postResponsesWithHttp(proxy,{model,input:"synthetic",stream:true})).status;
  expect(await send()).toBe(200);
  // The account keeps 10% in reserve: fresh native permission must not lift the bench the response revealed...
  expect(quotaResetTime(manager.getAccountByIndex(0)!,getModelFamily("chat-fixture"))).toBeGreaterThan(now);
- // ...nor the selection-time check once that bench is due for its re-check.
+ // The floor also holds a different ordinary model once the first bench is due for re-check.
  now+=61_000;
- expect(await send()).toBe(503);
+ expect(await send("chat-fixture-alt")).toBe(503);
  expect(calls.filter(call=>call.url.endsWith("/responses"))).toHaveLength(1);
 });
 
@@ -4072,8 +4072,8 @@ describe("runtime rotation proxy", () => {
 			fetchImpl,
 			options: { forcedAccountIndex: 0, now: () => now },
 		});
-		const send = async (): Promise<number> => {
-			const response = await postResponses(proxy, { model: "gpt-5-codex", stream: true });
+		const send = async (model = "gpt-5-codex"): Promise<number> => {
+			const response = await postResponses(proxy, { model, stream: true });
 			await response.text();
 			return response.status;
 		};
@@ -4086,7 +4086,8 @@ describe("runtime rotation proxy", () => {
 			quotaResetTime(accountManager.getAccountByIndex(0)!, getModelFamily("gpt-5-codex")) - now,
 		).toBeLessThanOrEqual(60_000);
 		now += 61_000;
-		expect(await send()).toBe(HTTP_STATUS.SERVICE_UNAVAILABLE);
+		// A different ordinary model shares the same quota and floor.
+		expect(await send("gpt-5.2")).toBe(HTTP_STATUS.SERVICE_UNAVAILABLE);
 		// Clearing the floor frees the account at the next re-check.
 		floor = undefined;
 		now += 61_000;

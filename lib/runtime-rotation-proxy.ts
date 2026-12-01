@@ -7,12 +7,12 @@ import { createAutomaticSubscriptionCheck } from "./runtime/automatic-subscripti
 import { ClientCancellationError } from "./request/client-cancellation.js";
 import { fetchWithProxy } from "./request/proxy-fetch.js";
 import { createNativeAccountStorageReader } from "./runtime/native-account-storage.js";
-import { resetSnapshotQuota, resetReceiptIdentity } from "./runtime/reset-credits.js";
+import { mergeResetQuotaObservation, resetSnapshotQuota, resetReceiptIdentity } from "./runtime/reset-credits.js";
 import { createResetCreditService, loadResetCreditState } from "./runtime/account-reset-credits.js";
 import { ConfirmedResetReconciler, settleReceiptBaselines, type ReceiptRead } from "./runtime/confirmed-reset-reconciler.js";
 import { recoverResetQuota, primaryPoolFullyExhausted } from "./runtime/reset-credit-routing.js";
 import { readSubscriptionQuotaEvent } from "./runtime/subscription-quota-event.js";
-import { loadQuotaCache } from "./quota-cache.js";
+import { loadQuotaCache, type QuotaCacheEntry } from "./quota-cache.js";
 import { findQuotaCacheEntryForAccount } from "./quota-readiness.js";
 import { hasFreshOrdinaryUsagePermission, subscriptionQuotaPreference, compareSubscriptionQuota, type SubscriptionQuotaPreference } from "./runtime/subscription-quota-order.js";
 import { inferenceAccountKey } from "./runtime/inference-activity.js";
@@ -419,6 +419,11 @@ export function buildQuotaScheduleKey(
 	const workspace = account.workspaces?.length ? servingWorkspaceId ?? selectedQuotaWorkspace(account) : undefined;
     const scope = workspace ? `workspace:${modelScopeId(workspace)}:` : "";
 	return `${buildQuotaScheduleAccountPrefix(account)}${scope}${model ?? family}`;
+}
+
+function buildOrdinaryQuotaKey(account: ManagedAccount, servingWorkspaceId?: string): string {
+	const workspace = servingWorkspaceId ?? selectedQuotaWorkspace(account);
+	return `${buildQuotaScheduleAccountPrefix(account)}ordinary-quota:${workspace ? modelScopeId(workspace) : ""}`;
 }
 
 const DEFAULT_MAX_RUNTIME_ACCOUNT_ATTEMPTS = 4;
@@ -1793,7 +1798,19 @@ async function handleRequestInner(
 		const quotaFloorOverrideFor = (
 			account: { index: number } | null | undefined,
 		): QuotaThresholdOverride | undefined =>
-			account ? policyDecision?.quotaFloorByAccount?.[account.index] : undefined;
+			account && context.model !== LUNA_RESERVE_MODEL
+				? policyDecision?.quotaFloorByAccount?.[account.index]
+				: undefined;
+		const getQuotaDeferral = (account: ManagedAccount, key: string, workspaceId?: string) =>
+			state.preemptiveQuotaScheduler.getDeferral(
+				key, state.now(), quotaFloorOverrideFor(account), buildOrdinaryQuotaKey(account, workspaceId),
+			);
+		const holdsOrdinaryQuotaFloor = (account: ManagedAccount, workspaceId: string, fresh?: QuotaCacheEntry) => {
+			const key = buildOrdinaryQuotaKey(account, workspaceId);
+			if (fresh) state.preemptiveQuotaScheduler.updateFromObservation(key, fresh);
+			const floor = quotaFloorOverrideFor(account);
+			return floor !== undefined && state.preemptiveQuotaScheduler.isHeldByAccountFloor(key, floor, state.now());
+		};
 		usageRecorder = createUsageRecorderForModel(context.model);
 		if (policyError) {
 			await usageRecorder.record({
@@ -2183,7 +2200,7 @@ async function handleRequestInner(
    const reset=resetCreditState?.snapshots[scope.id];
    const latest = observed && observed.updatedAt >= (cached?.updatedAt ?? 0) ? observed : cached;
    if(reset && reset.updatedAt > (latest?.updatedAt??0) && reset.updatedAt <= state.now() && state.now()-reset.updatedAt<=60000) {
-    return mergeQuotaSchedulerSnapshotWindows(latest??undefined,resetSnapshotQuota(reset));
+    return mergeResetQuotaObservation(latest,resetSnapshotQuota(reset));
    }
    return latest;
   };
@@ -2569,14 +2586,11 @@ async function handleRequestInner(
       observations:state.subscriptionQuotaObservations ??= new Map(),now:state.now,
       usesAdmissionBucket:!state.nativeOpenai && !isPinned,
       hasCachedQuotaBlock:()=>state.nativeOpenai === true && subscriptionQuotaPreference(quotaForScope(account,scope),state.now()).exhausted,
-      hasQuotaDeferral:()=>state.preemptiveQuotaScheduler.getDeferral(buildQuotaScheduleKey(account,context.family,context.model),state.now(),quotaFloorOverrideFor(account)).defer,
-      clearQuotaScheduler:()=>state.preemptiveQuotaScheduler.clear(buildQuotaScheduleKey(account,context.family,context.model)),
+      hasQuotaDeferral:()=>getQuotaDeferral(account,buildQuotaScheduleKey(account,context.family,context.model,scope.accountId),scope.accountId).defer,
+      clearQuotaScheduler:()=>state.preemptiveQuotaScheduler.clear(buildQuotaScheduleKey(account,context.family,context.model,scope.accountId)),
       // Same fresh-read floor check as recoverPrimaryQuota: a receipt that
       // leaves the floor crossed must not lift the bench.
-      holdsQuotaFloor:fresh=>{
-       const floor=quotaFloorOverrideFor(account);
-       return floor!==undefined&&state.preemptiveQuotaScheduler.isHeldByAccountFloor(buildQuotaScheduleKey(account,context.family,context.model),floor,state.now(),fresh);
-      },
+      holdsQuotaFloor:fresh=>holdsOrdinaryQuotaFloor(account,scope.accountId,fresh),
      })) {
       if (!isPinned) return true;
       recovered = true;
@@ -2610,14 +2624,11 @@ async function handleRequestInner(
     const recovered=await recoverResetQuota({model:context.model,family:context.family,native:true,pinned:false,manager:accountManager,
      scopes:primaryWorkspaceCandidates(),quotaForScope,priorityByAccount:policyDecision?.priorityByAccount,preferredIndex:storageMeta.pinnedAccountIndex,service:createResetCreditService(accountManager),
      observations,quotaRejections:state.subscriptionQuotaRejections,now:state.now,
-     clearQuotaScheduler:account=>state.preemptiveQuotaScheduler.clear(buildQuotaScheduleKey(account,context.family,context.model)),
+     clearQuotaScheduler:(account,scope)=>state.preemptiveQuotaScheduler.clear(buildQuotaScheduleKey(account,context.family,context.model,scope.accountId)),
      // A min-remaining bench is not exhaustion: native permission stays true
      // above the floor, so recovery must not lift it unless the fresh read
      // shows the floor no longer crossed (e.g. after an out-of-band reset).
-     holdsQuotaFloor:(account,fresh)=>{
-      const floor=quotaFloorOverrideFor(account);
-      return floor!==undefined&&state.preemptiveQuotaScheduler.isHeldByAccountFloor(buildQuotaScheduleKey(account,context.family,context.model),floor,state.now(),fresh);
-     },
+     holdsQuotaFloor:(account,scope,fresh)=>holdsOrdinaryQuotaFloor(account,scope.accountId,fresh),
     });
     try { resetCreditState=await loadResetCreditState(); } catch { resetCreditState=null; }
     return recovered;
@@ -3172,11 +3183,7 @@ async function handleRequestInner(
             const selectedScopeId = selectedScope?.id ?? workspaceModelScopes(selected).find(scope=>scope.routable)?.id;
             const selectedWorkspaceId = selectedQuotaWorkspace(selected);
             const nativePermission = selectedScope && hasFreshOrdinaryUsagePermission(quotaForScope(selected,selectedScope),state.now());
-			const preemptiveDeferral = state.preemptiveQuotaScheduler.getDeferral(
-				selectionQuotaScheduleKey,
-				state.now(),
-				quotaFloorOverrideFor(selected),
-			);
+			const preemptiveDeferral = getQuotaDeferral(selected, selectionQuotaScheduleKey, selectedScope?.accountId);
 			if (
 				!isTranscribeRequest &&
 				context.model !== LUNA_RESERVE_MODEL &&
@@ -3351,13 +3358,15 @@ async function handleRequestInner(
 			// Provider refresh may change the selected workspace after admission.
 			// Recheck its actual bounds before dispatch, without claiming another
 			// pool token or half-open circuit probe through a selection restart.
-			if (!state.nativeOpenai && isResponsesRequest && accountId) {
+			if (isResponsesRequest && accountId) {
 				const now = state.now();
-				const familyDeadline = context.model === LUNA_RESERVE_MODEL ? 0 :
+				const familyDeadline = state.nativeOpenai || context.model === LUNA_RESERVE_MODEL ? 0 :
 					quotaResetTime(refreshed.account, getQuotaKey(context.family), accountId);
-				const modelDeadline = quotaResetTime(refreshed.account, getQuotaKey(context.family, context.model), accountId);
-				const deferral = state.preemptiveQuotaScheduler.getDeferral(quotaScheduleKey, now, quotaFloorOverrideFor(refreshed.account));
-				const deferred = context.model !== LUNA_RESERVE_MODEL && deferral.defer && deferral.waitMs > 0;
+				const modelDeadline = state.nativeOpenai ? 0 :
+					quotaResetTime(refreshed.account, getQuotaKey(context.family, context.model), accountId);
+				const deferral = getQuotaDeferral(refreshed.account, quotaScheduleKey, accountId);
+				const deferred = context.model !== LUNA_RESERVE_MODEL && deferral.defer && deferral.waitMs > 0 &&
+					(!state.nativeOpenai || deferral.accountFloorCrossed === true);
 				if (Math.max(familyDeadline, modelDeadline) > now || deferred) {
 					refundConsumedPoolToken(refreshed.account);
 					accountSkipReasons.set(refreshed.account.index, "rate-limited");
@@ -3628,6 +3637,9 @@ async function handleRequestInner(
 				const previous = requestScope ? quotaForScope(refreshed.account, requestScope) : undefined;
 				const merged = mergeQuotaSchedulerSnapshotWindows(previous ?? undefined, snapshot);
 				state.preemptiveQuotaScheduler.update(quotaScheduleKey, merged);
+				if (snapshot.status >= 200 && snapshot.status < 300) {
+					state.preemptiveQuotaScheduler.updateFromObservation(buildOrdinaryQuotaKey(refreshed.account, accountId), snapshot);
+				}
 				if (state.nativeOpenai && requestScope && isResponsesRequest) {
 					const observations = state.subscriptionQuotaObservations ??= new Map();
 					const key = JSON.stringify([requestScope.id, context.model]);
@@ -4120,11 +4132,7 @@ async function handleRequestInner(
 			// the forecast keeps reporting this working account as unavailable.
 			// No-op when no reason is recorded, so the hot path stays write-free.
 			if (!isTranscribeRequest) {
-				const quotaDeferral = state.preemptiveQuotaScheduler.getDeferral(
-					quotaScheduleKey,
-					state.now(),
-					quotaFloorOverrideFor(refreshed.account),
-				);
+				const quotaDeferral = getQuotaDeferral(refreshed.account, quotaScheduleKey, accountId);
 				const nearExhaustionWaitMs =
 					(context.model === LUNA_RESERVE_MODEL || (quotaDeferral.accountFloorCrossed !== true && state.nativeOpenai && requestScope && hasFreshOrdinaryUsagePermission(quotaForScope(refreshed.account,requestScope),state.now())))
 						? 0
@@ -4191,7 +4199,7 @@ async function handleRequestInner(
 					const snapshot = readSubscriptionQuotaEvent(event, state.now());
 					if (!snapshot) return;
 					observeQuota(snapshot, snapshot.planType);
-                    const deferral = state.preemptiveQuotaScheduler.getDeferral(quotaScheduleKey, state.now(), quotaFloorOverrideFor(refreshed.account));
+                    const deferral = getQuotaDeferral(refreshed.account, quotaScheduleKey, accountId);
                     const nativeStreamPermission = state.nativeOpenai && requestScope &&
                         hasFreshOrdinaryUsagePermission(quotaForScope(refreshed.account, requestScope), state.now());
                     if (deferral.defer && (!nativeStreamPermission || deferral.accountFloorCrossed === true)) {

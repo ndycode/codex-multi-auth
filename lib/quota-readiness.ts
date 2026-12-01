@@ -94,7 +94,7 @@ export function quotaUsedPercentIsExhausted(
 	);
 }
 
-function quotaWindowIsExhausted(
+export function quotaWindowIsExhausted(
 	window: QuotaWindowLike | undefined,
 	now = Date.now(),
 	updatedAt?: number,

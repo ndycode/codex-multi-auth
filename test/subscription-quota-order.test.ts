@@ -35,6 +35,22 @@ it("reserves exactly five percent and stops treating hourly stale observations a
  expect(subscriptionQuotaPreference({...quota(0,-1),updatedAt:now-3600000},now).exhausted).toBe(false);
 });
 
+it("keeps a carried exhaustion gate after its ordering hint expires", () => {
+ const exhaustedAt = now - 20 * 60_000;
+ const entry = {
+  ...quota(0, 24),
+  primary: {usedPercent: 5},
+  secondary: {...quota(0, 24).secondary, usageObservedAt: exhaustedAt},
+ };
+ expect(subscriptionQuotaPreference(entry, now)).toMatchObject({
+  remainingPercent: 95, exhausted: true, observedAt: exhaustedAt,
+ });
+ expect(subscriptionQuotaPreference({...entry, ordinaryUsageAllowed: true}, now).exhausted).toBe(false);
+ expect(subscriptionQuotaPreference({
+  ...entry, secondary: {...entry.secondary, usageObservedAt: now - 60 * 60_000},
+ }, now).exhausted).toBe(false);
+});
+
 it("prioritizes an earlier reset even when a later reset has far more remaining quota",()=>{
  expect(compareSubscriptionQuota(subscriptionQuotaPreference(quota(7,2),now),subscriptionQuotaPreference(quota(90,3),now))).toBeLessThan(0);
  expect(compareSubscriptionQuota(subscriptionQuotaPreference(quota(40,2),now),subscriptionQuotaPreference(quota(10,2),now))).toBeLessThan(0);

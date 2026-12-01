@@ -4,8 +4,8 @@ import { quotaResetTime, workspaceQuotaKey } from "../accounts/rate-limits.js";
 import { LUNA_RESERVE_MODEL } from "../constants.js";
 import type { ModelFamily } from "../prompts/codex.js";
 import type { QuotaCacheEntry } from "../quota-cache.js";
-import { mergeQuotaSchedulerSnapshotWindows, QUOTA_FLOOR_RECHECK_MS } from "../preemptive-quota-scheduler.js";
-import { resetReceiptIdentity, resetSnapshotQuota, type ResetCreditService, type ResetSnapshot } from "./reset-credits.js";
+import { QUOTA_FLOOR_RECHECK_MS } from "../preemptive-quota-scheduler.js";
+import { mergeResetQuotaObservation, resetReceiptIdentity, resetSnapshotQuota, type ResetCreditService, type ResetSnapshot } from "./reset-credits.js";
 import { workspaceModelScopes } from "./workspace-model-scopes.js";
 
 type ResetState = Awaited<ReturnType<ResetCreditService["status"]>>;
@@ -161,8 +161,9 @@ export class ConfirmedResetReconciler {
 				options.observations.delete(options.observations.keys().next().value ?? "");
 			}
 			const fresh = resetSnapshotQuota(snapshot);
-			const previous = options.observations.get(key);
-			options.observations.set(key, mergeQuotaSchedulerSnapshotWindows(previous, fresh));
+			const merged = mergeResetQuotaObservation(options.observations.get(key), fresh);
+			options.observations.set(key, merged);
+			if (merged.ordinaryUsageAllowed !== true) return false;
 			// Ordinary usage being allowed is exactly what a floor reserves: a
 			// reset that leaves the floor crossed (e.g. weekly) keeps the bench.
 			if (options.holdsQuotaFloor?.(fresh)) {

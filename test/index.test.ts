@@ -3280,9 +3280,9 @@ describe("OpenAIOAuthPlugin fetch handler", () => {
 		});
 
 		expect(policySpy).toHaveBeenCalled();
-		expect(deferralSpy).toHaveBeenCalledWith(expect.any(String), expect.any(Number), {
-			primary: 25,
-		});
+		expect(deferralSpy).toHaveBeenCalledWith(
+			expect.any(String), expect.any(Number), { primary: 25 }, expect.stringContaining("ordinary-quota"),
+		);
 		policySpy.mockRestore();
 		deferralSpy.mockRestore();
 	});
@@ -7565,6 +7565,7 @@ describe("OpenAIOAuthPlugin runtime toast forwarding", () => {
 			expect.stringContaining("acc-c"),
 			expect.any(Number),
 			{ primary: 40 },
+			expect.stringContaining("ordinary-quota"),
 		);
 	});
 

@@ -98,6 +98,38 @@ it("keeps omitted weekly usage when a partial reset read is followed by a partia
 	expect(scheduler.isHeldByAccountFloor(key, floor, replenished.updatedAt)).toBe(false);
 });
 
+it("does not overwrite a newer weekly observation with a delayed receipt read", async () => {
+	const f = fixture();
+	const scheduler = new PreemptiveQuotaScheduler();
+	const key = JSON.stringify([f.args.scope.id, f.args.model]);
+	const floor = { secondary: 30 };
+	let now = f.args.now();
+	const previous = {
+		model: f.args.model,
+		status: 200,
+		primary: { usedPercent: 5 },
+		secondary: { usedPercent: 75 },
+		updatedAt: now + 1_000,
+	};
+	const read = async () => {
+		f.args.observations.set(key, previous);
+		scheduler.update(key, previous);
+		now += 2_000;
+		return { ...f.snapshot, secondary: { usedPercent: 0 } };
+	};
+
+	expect(await f.reconciler.reconcile({
+		...f.args,
+		read,
+		now: () => now,
+		holdsQuotaFloor: (fresh) => scheduler.isHeldByAccountFloor(key, floor, now, fresh),
+	})).toBe(false);
+
+	const streamUpdate = { ...previous, updatedAt: now, secondary: {} };
+	scheduler.update(key, mergeQuotaSchedulerSnapshotWindows(f.args.observations.get(key), streamUpdate));
+	expect(scheduler.isHeldByAccountFloor(key, floor, now)).toBe(true);
+});
+
 it("rechecks a floor-held receipt so clearing the floor releases the account", async () => {
 	const f = fixture();
 	let clock = f.args.now();
