@@ -546,6 +546,38 @@ describe("preemptive quota scheduler", () => {
 		expect(scheduler.getDeferral("acc:model-a", 4_000, { primary: 30 }, ordinaryKey).reason).toBe("rate-limit");
 	});
 
+	it("honors floor-crossing usage reported by a later 429", () => {
+		const scheduler = new PreemptiveQuotaScheduler();
+		const ordinaryKey = "acc:ordinary";
+		const modelKey = "acc:model-a";
+		const floor = { primary: 10 };
+		scheduler.updateOrdinaryQuota(ordinaryKey, {
+			status: 200,
+			primary: { usedPercent: 70 },
+			secondary: {},
+			updatedAt: 1_000,
+		});
+		const rejection = {
+			status: 429,
+			primary: { usedPercent: 94, resetAtMs: 900_000 },
+			secondary: {},
+			updatedAt: 2_000,
+		};
+		scheduler.update(modelKey, rejection);
+		scheduler.markRateLimited(modelKey, 30_000, 2_000);
+		expect(scheduler.getDeferral(modelKey, 3_000, floor, ordinaryKey)).toMatchObject({
+			reason: "rate-limit", accountFloorCrossed: true,
+		});
+		expect(scheduler.getDeferral(modelKey, 33_000, floor, ordinaryKey)).toMatchObject({
+			reason: "quota-near-exhaustion", accountFloorCrossed: true,
+		});
+
+		scheduler.updateOrdinaryQuota(ordinaryKey, rejection);
+		expect(scheduler.getDeferral("acc:model-b", 3_000, floor, ordinaryKey)).toMatchObject({
+			reason: "quota-near-exhaustion", accountFloorCrossed: true,
+		});
+	});
+
 	it("uses the newest reading for each window when a recovery read arrives late", () => {
 		const scheduler = new PreemptiveQuotaScheduler();
 		const floor = { secondary: 30 };

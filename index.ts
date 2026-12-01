@@ -1947,8 +1947,8 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 											);
 											if (quotaSnapshot) {
 												preemptiveQuotaScheduler.update(quotaScheduleKey, quotaSnapshot);
-												if (response.ok && model !== LUNA_RESERVE_MODEL) {
-													preemptiveQuotaScheduler.updateFromObservation(ordinaryQuotaKey(entitlementAccountKey), quotaSnapshot);
+												if (model !== LUNA_RESERVE_MODEL) {
+													preemptiveQuotaScheduler.updateOrdinaryQuota(ordinaryQuotaKey(entitlementAccountKey), quotaSnapshot);
 												}
 											}
 
@@ -2813,8 +2813,8 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 																		`${fallbackEntitlementAccountKey}:${model ?? modelFamily}`,
 																		fallbackSnapshot,
 																	);
-																	if (fallbackResponse.ok && model !== LUNA_RESERVE_MODEL) {
-																		preemptiveQuotaScheduler.updateFromObservation(
+																	if (model !== LUNA_RESERVE_MODEL) {
+																		preemptiveQuotaScheduler.updateOrdinaryQuota(
 																			ordinaryQuotaKey(fallbackEntitlementAccountKey),
 																			fallbackSnapshot,
 																		);

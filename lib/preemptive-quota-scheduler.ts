@@ -356,6 +356,16 @@ export class PreemptiveQuotaScheduler {
 		this.update(key, mergeQuotaSchedulerSnapshotWindows(this.snapshots.get(key), fresh));
 	}
 
+	updateOrdinaryQuota(key: string, snapshot: QuotaSchedulerSnapshot): void {
+		const { primary, secondary, status, updatedAt } = snapshot;
+		const successful = status >= 200 && status < 300;
+		const measuredRejection = status === 429 &&
+			[primary, secondary].some((window) => Number.isFinite(window.usedPercent));
+		if (successful || measuredRejection) {
+			this.updateFromObservation(key, { status: 200, primary, secondary, updatedAt });
+		}
+	}
+
 	/**
 	 * Whether the account's explicit `min-remaining` floor is crossed for
 	 * `key`. A read supersedes cached usage for each window it reports
@@ -455,7 +465,9 @@ export class PreemptiveQuotaScheduler {
 
 		// Account floors use measured ordinary quota shared by models in one workspace.
 		const ordinarySnapshot = thresholdOverride && ordinaryQuotaKey ? recentSnapshot(ordinaryQuotaKey) : undefined;
-		const snapshot = ordinarySnapshot ?? modelSnapshot;
+		const snapshot = ordinarySnapshot && modelSnapshot
+			? { ...mergeQuotaSchedulerSnapshotWindows(modelSnapshot, ordinarySnapshot), status: 200 }
+			: ordinarySnapshot ?? modelSnapshot;
 		if (!snapshot) return rateLimit ?? { defer: false, waitMs: 0 };
 		const cacheRemainingMs = snapshot.updatedAt + RATE_LIMIT_CACHE_TTL_MS - now;
 
@@ -493,7 +505,7 @@ export class PreemptiveQuotaScheduler {
 			return Math.max(0, Math.min(trustedWait ?? this.maxDeferralMs, usageRemainingMs));
 		};
 		const nearExhaustedWaitFor = (primary: number, secondary: number): number => {
-			if (snapshot.status === 429 && (!thresholdOverride || snapshot.rateLimitedUntilMs === undefined)) return 0;
+			if (snapshot.status === 429 && !thresholdOverride) return 0;
 			const thresholds = { primary, secondary };
 			const primaryNearExhausted =
 				typeof snapshot.primary.usedPercent === "number" &&

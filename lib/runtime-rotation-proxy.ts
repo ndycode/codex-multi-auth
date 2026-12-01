@@ -3637,9 +3637,7 @@ async function handleRequestInner(
 				const previous = requestScope ? quotaForScope(refreshed.account, requestScope) : undefined;
 				const merged = mergeQuotaSchedulerSnapshotWindows(previous ?? undefined, snapshot);
 				state.preemptiveQuotaScheduler.update(quotaScheduleKey, merged);
-				if (snapshot.status >= 200 && snapshot.status < 300) {
-					state.preemptiveQuotaScheduler.updateFromObservation(buildOrdinaryQuotaKey(refreshed.account, accountId), snapshot);
-				}
+				state.preemptiveQuotaScheduler.updateOrdinaryQuota(buildOrdinaryQuotaKey(refreshed.account, accountId), snapshot);
 				if (state.nativeOpenai && requestScope && isResponsesRequest) {
 					const observations = state.subscriptionQuotaObservations ??= new Map();
 					const key = JSON.stringify([requestScope.id, context.model]);
