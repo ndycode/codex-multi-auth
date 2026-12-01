@@ -5,6 +5,8 @@ export interface QuotaSchedulerWindow {
 	usedPercent?: number;
 	windowMinutes?: number;
 	resetAtMs?: number;
+	/** Original timestamp when a later frame did not report this window's usage. */
+	usageObservedAt?: number;
 }
 
 export interface QuotaSchedulerSnapshot {
@@ -12,6 +14,8 @@ export interface QuotaSchedulerSnapshot {
 	primary: QuotaSchedulerWindow;
 	secondary: QuotaSchedulerWindow;
 	updatedAt: number;
+	/** Retry-after from markRateLimited, independent of measured quota windows. */
+	rateLimitedUntilMs?: number;
 }
 
 export interface QuotaDeferralDecision {
@@ -239,10 +243,10 @@ export function readQuotaSchedulerSnapshot(headers: Headers, status: number, now
  * and reset fields are window properties, so the last known values remain
  * authoritative until a frame explicitly replaces them.
  */
-export function mergeQuotaSchedulerSnapshotWindows(
+export function mergeQuotaSchedulerSnapshotWindows<T extends QuotaSchedulerSnapshot>(
 	previous: QuotaSchedulerSnapshot | undefined,
-	current: QuotaSchedulerSnapshot,
-): QuotaSchedulerSnapshot {
+	current: T,
+): Omit<T, "primary" | "secondary"> & Pick<QuotaSchedulerSnapshot, "primary" | "secondary"> {
 	const mergeWindow = (
 		previousWindow: QuotaSchedulerWindow | undefined,
 		currentWindow: QuotaSchedulerWindow,
@@ -254,10 +258,20 @@ export function mergeQuotaSchedulerSnapshotWindows(
 			// window. An expired reset only remains useful as a staleness marker
 			// when the frame carried no usage replacement at all.
 			(currentWindow.usedPercent === undefined || previousResetAtMs > current.updatedAt);
+		const previousUsageAt = previousWindow?.usageObservedAt ?? previous?.updatedAt;
+		const carryUsage =
+			currentWindow.usedPercent === undefined &&
+			previousWindow?.usedPercent !== undefined &&
+			previousUsageAt !== undefined &&
+			previousUsageAt <= current.updatedAt &&
+			current.updatedAt - previousUsageAt < RATE_LIMIT_CACHE_TTL_MS &&
+			(previousResetAtMs === undefined || current.updatedAt < previousResetAtMs);
+		const usageObservedAt = carryUsage ? previousUsageAt : currentWindow.usageObservedAt;
 		return {
-			usedPercent: currentWindow.usedPercent ?? previousWindow?.usedPercent,
+			usedPercent: carryUsage ? previousWindow.usedPercent : currentWindow.usedPercent,
 			windowMinutes: currentWindow.windowMinutes ?? previousWindow?.windowMinutes,
 			resetAtMs: currentWindow.resetAtMs ?? (carryPreviousReset ? previousResetAtMs : undefined),
+			...(usageObservedAt !== undefined ? { usageObservedAt } : {}),
 		};
 	};
 	return {
@@ -267,12 +281,8 @@ export function mergeQuotaSchedulerSnapshotWindows(
 	};
 }
 
-interface CachedQuotaSchedulerSnapshot extends QuotaSchedulerSnapshot {
-	usageObservedAt?: { primary?: number; secondary?: number };
-}
-
 export class PreemptiveQuotaScheduler {
-	private readonly snapshots = new Map<string, CachedQuotaSchedulerSnapshot>();
+	private readonly snapshots = new Map<string, QuotaSchedulerSnapshot>();
 	private enabled: boolean;
 	private primaryRemainingPercentThreshold: number;
 	private secondaryRemainingPercentThreshold: number;
@@ -356,24 +366,7 @@ export class PreemptiveQuotaScheduler {
 	): boolean {
 		const cached = this.snapshots.get(key);
 		if (fresh && (!cached || cached.updatedAt <= fresh.updatedAt)) {
-			// A 429 can carry synthetic usage from markRateLimited. Only quota
-			// observations can establish a floor when the fresh read omits usage.
-			const recent = cached && cached.status !== 429 && now - cached.updatedAt < RATE_LIMIT_CACHE_TTL_MS
-				? cached
-				: undefined;
-			const snapshot: CachedQuotaSchedulerSnapshot = {
-				...mergeQuotaSchedulerSnapshotWindows(recent, fresh),
-				// A partial read does not renew the cache life of carried usage.
-				usageObservedAt: {
-					primary: fresh.primary.usedPercent === undefined
-						? recent?.usageObservedAt?.primary ?? recent?.updatedAt
-						: undefined,
-					secondary: fresh.secondary.usedPercent === undefined
-						? recent?.usageObservedAt?.secondary ?? recent?.updatedAt
-						: undefined,
-				},
-			};
-			this.update(key, snapshot);
+			this.update(key, mergeQuotaSchedulerSnapshotWindows(cached, fresh));
 		}
 		return this.getDeferral(key, now, override).accountFloorCrossed === true;
 	}
@@ -396,14 +389,20 @@ export class PreemptiveQuotaScheduler {
 				quotaLeftPercentFromUsed(existingPrimary.usedPercent) === 0);
 		const existingPrimaryResetAtMs =
 			existingPrimaryIsRateLimit ? (existingPrimary?.resetAtMs ?? 0) : 0;
-		const nextResetAtMs = Math.max(existingPrimaryResetAtMs, now + waitMs);
+		const rateLimitedUntilMs = Math.max(
+			existingPrimaryResetAtMs,
+			existing?.rateLimitedUntilMs ?? 0,
+			now + waitMs,
+		);
+		const preserveUsageTime = (window: QuotaSchedulerWindow | undefined): QuotaSchedulerWindow => {
+			if (window?.usedPercent === undefined) return window ?? {};
+			return { ...window, usageObservedAt: window.usageObservedAt ?? existing?.updatedAt };
+		};
 		this.snapshots.set(key, {
 			status: 429,
-			primary: {
-				usedPercent: 100,
-				resetAtMs: nextResetAtMs,
-			},
-			secondary: existing?.secondary ? { ...existing.secondary } : {},
+			rateLimitedUntilMs,
+			primary: preserveUsageTime(existing?.primary),
+			secondary: preserveUsageTime(existing?.secondary),
 			updatedAt: Math.max(existing?.updatedAt ?? 0, now),
 		});
 	}
@@ -451,12 +450,15 @@ export class PreemptiveQuotaScheduler {
 			return quotaLeftPercentFromUsed(window.usedPercent) === 0;
 		};
 		const waitCandidates = [snapshot.primary, snapshot.secondary]
-			.filter(isRateLimitWindow)
+			.filter((window) =>
+				now < (window.usageObservedAt ?? snapshot.updatedAt) + RATE_LIMIT_CACHE_TTL_MS &&
+				isRateLimitWindow(window),
+			)
 			.map((window) => window.resetAtMs)
 			.filter((value): value is number => typeof value === "number" && Number.isFinite(value) && value > now)
 			.map((value) => value - now)
 			.filter((value) => value > 0);
-		const longestWait = waitCandidates.length > 0 ? Math.max(...waitCandidates) : 0;
+		const longestWait = Math.max(0, ...waitCandidates, (snapshot.rateLimitedUntilMs ?? now) - now);
 
 		if (snapshot.status === 429 && longestWait > 0) {
 			const bounded = Math.min(longestWait, this.maxDeferralMs, cacheRemainingMs);
@@ -492,11 +494,9 @@ export class PreemptiveQuotaScheduler {
 			}
 			return slotThreshold;
 		};
-		const getNearExhaustedWait = (
-			window: QuotaSchedulerWindow,
-			observedAt = snapshot.updatedAt,
-		): number => {
+		const getNearExhaustedWait = (window: QuotaSchedulerWindow): number => {
 			const trustedWait = trustedResetWaitMs(window, snapshot, now);
+			const observedAt = window.usageObservedAt ?? snapshot.updatedAt;
 			const usageRemainingMs = observedAt + RATE_LIMIT_CACHE_TTL_MS - now;
 			return Math.max(0, Math.min(trustedWait ?? this.maxDeferralMs, usageRemainingMs));
 		};
@@ -512,8 +512,8 @@ export class PreemptiveQuotaScheduler {
 				Number.isFinite(snapshot.secondary.usedPercent) &&
 				snapshot.secondary.usedPercent >= 100 - thresholdForWindow(snapshot.secondary, secondary, thresholds);
 			return Math.max(
-				primaryNearExhausted ? getNearExhaustedWait(snapshot.primary, snapshot.usageObservedAt?.primary) : 0,
-				secondaryNearExhausted ? getNearExhaustedWait(snapshot.secondary, snapshot.usageObservedAt?.secondary) : 0,
+				primaryNearExhausted ? getNearExhaustedWait(snapshot.primary) : 0,
+				secondaryNearExhausted ? getNearExhaustedWait(snapshot.secondary) : 0,
 			);
 		};
 		const nearExhaustedWait = nearExhaustedWaitFor(primaryThreshold, secondaryThreshold);
@@ -588,7 +588,11 @@ export class PreemptiveQuotaScheduler {
 	prune(now = Date.now()): number {
 		let removed = 0;
 		for (const [key, snapshot] of this.snapshots.entries()) {
-			const latestReset = Math.max(snapshot.primary.resetAtMs ?? 0, snapshot.secondary.resetAtMs ?? 0);
+			const latestReset = Math.max(
+				snapshot.primary.resetAtMs ?? 0,
+				snapshot.secondary.resetAtMs ?? 0,
+				snapshot.rateLimitedUntilMs ?? 0,
+			);
 			if (latestReset > 0 && latestReset <= now) {
 				this.snapshots.delete(key);
 				removed += 1;

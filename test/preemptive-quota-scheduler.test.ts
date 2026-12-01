@@ -645,6 +645,43 @@ describe("preemptive quota scheduler", () => {
 		})).toBe(false);
 	});
 
+	it.each([undefined, 0])("keeps weekly evidence through a rate-limit marker until recovery reports weekly usage (%s)", (weeklyUsage) => {
+		const scheduler = new PreemptiveQuotaScheduler();
+		const floor = { secondary: 30 };
+		const observedAt = 1_000;
+		const expiresAt = observedAt + RATE_LIMIT_CACHE_TTL_MS;
+		scheduler.update("acc:model", {
+			status: 200,
+			primary: {},
+			secondary: { usedPercent: 75, windowMinutes: 10_080 },
+			updatedAt: observedAt,
+		});
+		scheduler.markRateLimited("acc:model", 60_000, expiresAt - 3_000);
+		const fresh = {
+			status: 200,
+			primary: { usedPercent: 0 },
+			secondary: { usedPercent: weeklyUsage },
+			updatedAt: expiresAt - 2_000,
+		};
+		expect(scheduler.isHeldByAccountFloor("acc:model", floor, expiresAt - 1_000, fresh)).toBe(weeklyUsage === undefined);
+		expect(scheduler.getDeferral("acc:model", expiresAt, floor).defer).toBe(false);
+	});
+
+	it("keeps a weekly-only primary observation through a rate-limit marker", () => {
+		const scheduler = new PreemptiveQuotaScheduler();
+		const floor = { secondary: 30 };
+		scheduler.update("acc:model", {
+			status: 200,
+			primary: { usedPercent: 75, windowMinutes: 10_080 },
+			secondary: {},
+			updatedAt: 1_000,
+		});
+		scheduler.markRateLimited("acc:model", 60_000, 2_000);
+
+		const partial = { status: 200, primary: {}, secondary: {}, updatedAt: 4_000 };
+		expect(scheduler.isHeldByAccountFloor("acc:model", floor, 5_000, partial)).toBe(true);
+	});
+
 	it("does not turn a rate-limit marker into floor evidence after a partial recovery read", () => {
 		const scheduler = new PreemptiveQuotaScheduler();
 		scheduler.markRateLimited("acc:model", 60_000, 1_000);

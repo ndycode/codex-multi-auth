@@ -65,6 +65,19 @@ it('never spends a reset credit while a candidate held at its floor still has qu
  f.account.lastRateLimitReason='quota';f.account.rateLimitResetTimes={codex:Date.now()+90000};
  await recoverResetQuota({...f.args,quotaForScope:()=>({...f.args.quotaForScope(),primary:{usedPercent:70}}),holdsQuotaFloor:account=>account===f.account});
  expect(f.service.automatic).not.toHaveBeenCalled();expect(f.service.status).toHaveBeenCalled();});
+it('lets a newer quota rejection supersede stale capacity at the floor', async () => {
+ const f = fixture();
+ const proof = {key:f.scope.id, accountId:f.scope.accountId, observedAt:999};
+ await recoverResetQuota({
+  ...f.args,
+  quotaForScope: () => ({...f.args.quotaForScope(), primary:{usedPercent:70}, ordinaryUsageAllowed:true}),
+  holdsQuotaFloor: account => account === f.account,
+  quotaRejections: new Map([[JSON.stringify([f.scope.id, f.args.model]), proof]]),
+ });
+ expect(f.service.automatic).toHaveBeenCalledExactlyOnceWith(
+  [{key:f.scope.id, accountId:f.scope.accountId}], [proof],
+ );
+});
 it('still allows a last-resort reset for a floored account that is genuinely exhausted',async()=>{const f=fixture();
  // 100% used: past its floor, but no ordinary quota left to protect.
  await recoverResetQuota({...f.args,holdsQuotaFloor:account=>account===f.account});

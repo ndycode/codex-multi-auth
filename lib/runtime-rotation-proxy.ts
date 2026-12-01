@@ -2181,8 +2181,11 @@ async function handleRequestInner(
    const cached = findQuotaCacheEntryForAccount(subscriptionQuotaCache,account,accountManager.getAccountsSnapshot(),undefined,scope.accountId);
    const observed = state.subscriptionQuotaObservations?.get(JSON.stringify([scope.id,context.model]));
    const reset=resetCreditState?.snapshots[scope.id];
-   if(reset && reset.updatedAt > Math.max(cached?.updatedAt??0,observed?.updatedAt??0) && reset.updatedAt <= state.now() && state.now()-reset.updatedAt<=60000)return resetSnapshotQuota(reset);
-   return observed && observed.updatedAt >= (cached?.updatedAt ?? 0) ? observed : cached;
+   const latest = observed && observed.updatedAt >= (cached?.updatedAt ?? 0) ? observed : cached;
+   if(reset && reset.updatedAt > (latest?.updatedAt??0) && reset.updatedAt <= state.now() && state.now()-reset.updatedAt<=60000) {
+    return mergeQuotaSchedulerSnapshotWindows(latest??undefined,resetSnapshotQuota(reset));
+   }
+   return latest;
   };
   // A stored `switch` pin is a hard constraint in native mode too (#702), not a
   // preference: it fails with codex_pinned_account_unavailable rather than

@@ -4,6 +4,7 @@ import { LUNA_RESERVE_MODEL } from '../constants.js';
 import type { ModelFamily } from '../prompts/codex.js';
 import type { QuotaCacheEntry } from '../quota-cache.js';
 import { parseModelRoute } from '../model-route-policy.js';
+import { mergeQuotaSchedulerSnapshotWindows } from '../preemptive-quota-scheduler.js';
 import { subscriptionQuotaPreference } from './subscription-quota-order.js';
 import { resetSnapshotQuota, isResetSubscription, type ResetSnapshot, type ResetCreditService, type ResetExhaustionEvidence } from './reset-credits.js';
 import { workspaceModelScopes } from './workspace-model-scopes.js';
@@ -73,6 +74,7 @@ export async function recoverResetQuota(options:{
  // a credit. A floored account that is genuinely exhausted does not.
  // Confirmed scheduled recovery below still runs.
  const floorHeldCapacity=candidates.some(({account,scope})=>options.holdsQuotaFloor?.(account)===true&&
+  !rejectionForScope(account,scope)&&
   !subscriptionQuotaPreference(options.quotaForScope(account,scope),options.now()).exhausted);
  if(!floorHeldCapacity)await options.service.automatic(targets,evidence);
  const state=await options.service.status();let recovered=false;
@@ -88,7 +90,8 @@ export async function recoverResetQuota(options:{
    :previous?.updatedAt??0;
   if(!snapshot||snapshot.updatedAt<Math.max(previousAt,rejectedAt)||options.now()-snapshot.updatedAt>60000||snapshot.updatedAt>options.now())continue;
   const fresh=resetSnapshotQuota(snapshot);
-  options.observations.set(JSON.stringify([scope.id,options.model]),fresh);
+  options.observations.set(JSON.stringify([scope.id,options.model]),
+   mergeQuotaSchedulerSnapshotWindows(previous??undefined,fresh));
   // Judge the floor on this read, not on the percentages that benched the account.
   if(snapshot.ordinaryUsageAllowed!==true||options.holdsQuotaFloor?.(account,fresh))continue;
   clearRecoveredScopeQuota({...options,account,scope,family});

@@ -23,12 +23,21 @@ export function subscriptionQuotaPreference(entry: QuotaCacheEntry | null | unde
  const plan = planType === "free" ? "free" : ["plus", "pro", "promax", "prolite", "team", "business", "self_serve_business_prolite", "enterprise", "edu", "edu_plus", "edu_pro"].includes(planType ?? "") ? "subscription" : "unknown";
  const result: SubscriptionQuotaPreference = {plan, remainingPercent:null, resetAtMs:null, urgency:null, exhausted:!hasFreshOrdinaryUsagePermission(entry,now)&&isQuotaCacheEntryExhausted(entry,now), observedAt:entry?.updatedAt ?? null};
  if (!entry || !Number.isFinite(entry.updatedAt) || entry.updatedAt > now || now-entry.updatedAt > SUBSCRIPTION_QUOTA_MAX_AGE_MS || entry.status !== 200) return result;
- const windows = [entry.primary,entry.secondary].filter(w => typeof w.usedPercent === "number" && Number.isFinite(w.usedPercent) && w.usedPercent >= 0 && w.usedPercent <= 100 && !(typeof w.resetAtMs === "number" && w.resetAtMs <= now) && !(w.resetAtMs === undefined && typeof w.windowMinutes === "number" && w.windowMinutes > 0 && now >= entry.updatedAt + w.windowMinutes * 60_000));
+ const windows = [entry.primary, entry.secondary].filter(window => {
+  const observedAt = window.usageObservedAt ?? entry.updatedAt;
+  return typeof window.usedPercent === "number" && Number.isFinite(window.usedPercent) &&
+   window.usedPercent >= 0 && window.usedPercent <= 100 &&
+   observedAt <= now && now - observedAt <= SUBSCRIPTION_QUOTA_MAX_AGE_MS &&
+   !(typeof window.resetAtMs === "number" && window.resetAtMs <= now) &&
+   !(window.resetAtMs === undefined && typeof window.windowMinutes === "number" &&
+    window.windowMinutes > 0 && now >= observedAt + window.windowMinutes * 60_000);
+ });
  // Unknown reset of a tighter window must not be replaced with an easier window.
  windows.sort((a,b)=>(b.usedPercent ?? 0)-(a.usedPercent ?? 0) || (a.resetAtMs ?? Infinity)-(b.resetAtMs ?? Infinity));
  const window = windows[0];
  if (!window) return result;
  result.remainingPercent = 100-(window.usedPercent ?? 0);
+ result.observedAt = window.usageObservedAt ?? entry.updatedAt;
  result.exhausted = result.remainingPercent === 0 && !hasFreshOrdinaryUsagePermission(entry,now);
  if (typeof window.resetAtMs === "number" && Number.isFinite(window.resetAtMs) && window.resetAtMs > now) {
   result.resetAtMs=window.resetAtMs;

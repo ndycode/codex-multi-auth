@@ -4,6 +4,7 @@ import { getTokenTracker } from "../lib/rotation.js";
 import { currentRejectionSequence, getRuntimeTrackerKey, AccountManager, resetRejectionSequenceForTests } from "../lib/accounts.js";
 import { ConfirmedResetReconciler, settleReceiptBaselines } from "../lib/runtime/confirmed-reset-reconciler.js";
 import { workspaceModelScopes } from "../lib/runtime/workspace-model-scopes.js";
+import { mergeQuotaSchedulerSnapshotWindows, PreemptiveQuotaScheduler } from "../lib/preemptive-quota-scheduler.js";
 import type { ResetSnapshot } from "../lib/runtime/reset-credits.js";
 
 beforeEach(() => {
@@ -54,6 +55,47 @@ it("keeps a min-remaining floor bench when the receipt's fresh read still crosse
 	expect(holdsQuotaFloor).toHaveBeenCalledWith(expect.objectContaining({ordinaryUsageAllowed:true, primary:expect.objectContaining({usedPercent:0})}));
 	expect(f.account.rateLimitResetTimes).toEqual(deadlines);
 	expect(f.args.clearQuotaScheduler).not.toHaveBeenCalled();
+});
+
+it("keeps omitted weekly usage when a partial reset read is followed by a partial stream update", async () => {
+	const f = fixture();
+	const scheduler = new PreemptiveQuotaScheduler();
+	const key = JSON.stringify([f.args.scope.id, f.args.model]);
+	const now = f.args.now();
+	const floor = { secondary: 30 };
+	const previous = {
+		model: f.args.model,
+		status: 200,
+		primary: { usedPercent: 100 },
+		secondary: { usedPercent: 75, windowMinutes: 10_080, resetAtMs: now + 300_000 },
+		updatedAt: now - 1_000,
+	};
+	f.args.observations.set(key, previous);
+	scheduler.update(key, previous);
+
+	expect(await f.reconciler.reconcile({
+		...f.args,
+		holdsQuotaFloor: (fresh) => scheduler.isHeldByAccountFloor(key, floor, now, fresh),
+	})).toBe(false);
+
+	const streamUpdate = {
+		status: 200,
+		primary: { usedPercent: 5 },
+		secondary: {},
+		updatedAt: now + 1_000,
+	};
+	const merged = mergeQuotaSchedulerSnapshotWindows(f.args.observations.get(key), streamUpdate);
+	scheduler.update(key, merged);
+	expect(merged.secondary).toMatchObject({ usedPercent: 75, usageObservedAt: previous.updatedAt });
+	expect(scheduler.isHeldByAccountFloor(key, floor, streamUpdate.updatedAt)).toBe(true);
+
+	const replenished = mergeQuotaSchedulerSnapshotWindows(merged, {
+		...streamUpdate,
+		secondary: { usedPercent: 0 },
+		updatedAt: now + 2_000,
+	});
+	scheduler.update(key, replenished);
+	expect(scheduler.isHeldByAccountFloor(key, floor, replenished.updatedAt)).toBe(false);
 });
 
 it("rechecks a floor-held receipt so clearing the floor releases the account", async () => {
