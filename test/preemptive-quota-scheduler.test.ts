@@ -471,6 +471,28 @@ describe("preemptive quota scheduler", () => {
 		expect(scheduler.getDeferral("acc:7d", 5_000, { primary: 0 }).defer).toBe(true);
 	});
 
+	it("classifies mixed overrides by the windows they did not opt out", () => {
+		const scheduler = new PreemptiveQuotaScheduler({
+			remainingPercentThresholdPrimary: 5,
+			remainingPercentThresholdSecondary: 5,
+		});
+		scheduler.update("acc:model", {
+			status: 200,
+			primary: { usedPercent: 96, windowMinutes: 300, resetAtMs: 3_605_000 },
+			secondary: { usedPercent: 80, windowMinutes: 10_080, resetAtMs: 3_605_000 },
+			updatedAt: 1_000,
+		});
+
+		// The 5h window is opted out, so only the 25% weekly floor defers.
+		const floored = scheduler.getDeferral("acc:model", 5_000, { primary: 0, secondary: 25 });
+		expect(floored).toMatchObject({ defer: true, accountFloor: true });
+		expect(floored.waitMs).toBe(QUOTA_FLOOR_RECHECK_MS);
+		// A floor below the pool threshold is not floor-only: the pool still defers at 96%.
+		const lowered = scheduler.getDeferral("acc:model", 5_000, { primary: 4 });
+		expect(lowered.defer).toBe(true);
+		expect(lowered.accountFloor).toBeUndefined();
+	});
+
 	it("still benches a floor-0 window on a real 429", () => {
 		const scheduler = new PreemptiveQuotaScheduler({ remainingPercentThresholdPrimary: 5 });
 		scheduler.markRateLimited("acc:model", 30_000, 1_000);

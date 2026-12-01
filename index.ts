@@ -1687,7 +1687,36 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 										let shortRateLimitRetryCount = 0;
 										let successAccountForResponse = account;
 										let successEntitlementAccountKey = entitlementAccountKey;
+										let isSameAccountRetry = false;
 										while (true) {
+											// A same-account retry follows a response that may have
+											// shown this account crossing its `min-remaining` floor.
+											// Rotate instead of spending the reserve. Only a floor-only
+											// deferral counts here: short 429 retries are deliberate.
+											if (isSameAccountRetry) {
+												const retryFloorDeferral =
+													preemptiveQuotaScheduler.getDeferral(
+														quotaScheduleKey,
+														Date.now(),
+														runtimePolicyDecision?.quotaFloorByAccount?.[
+															account.index
+														],
+													);
+												if (retryFloorDeferral.accountFloor === true) {
+													accountManager.markRateLimitedWithReason(
+														account,
+														retryFloorDeferral.waitMs,
+														modelFamily,
+														"quota",
+														model,
+													);
+													accountManager.saveToDiskDebounced();
+													runtimeMetrics.accountRotations++;
+													runtimeMetrics.lastError = `Preemptive quota deferral for account ${account.index + 1}`;
+													break;
+												}
+											}
+											isSameAccountRetry = true;
 											if (
 												!tryConsumeOutboundRequestAttempt(
 													"primary",
@@ -2607,6 +2636,25 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 																logWarn(
 																	`Skipping account ${fallbackAccount.index + 1} due to cached entitlement block (${formatWaitTime(fallbackEntitlementBlock.waitMs)} remaining).`,
 																);
+																continue;
+															}
+															// Failover dispatches directly, so apply the same
+															// quota deferral (and `min-remaining` floor) as the
+															// normal selection path before spending this account.
+															const fallbackQuotaDeferral =
+																preemptiveQuotaScheduler.getDeferral(
+																	`${fallbackEntitlementAccountKey}:${model ?? modelFamily}`,
+																	Date.now(),
+																	runtimePolicyDecision?.quotaFloorByAccount?.[
+																		fallbackAccount.index
+																	],
+																);
+															if (
+																fallbackQuotaDeferral.defer &&
+																fallbackQuotaDeferral.waitMs > 0
+															) {
+																runtimeMetrics.accountRotations++;
+																runtimeMetrics.lastError = `Preemptive quota deferral for account ${fallbackAccount.index + 1}`;
 																continue;
 															}
 

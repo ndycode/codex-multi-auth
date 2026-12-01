@@ -481,11 +481,15 @@ export class PreemptiveQuotaScheduler {
 		};
 		const nearExhaustedWait = nearExhaustedWaitFor(primaryThreshold, secondaryThreshold);
 		if (nearExhaustedWait > 0) {
+			// Floor-only means the deferral disappears once the overrides stop
+			// raising thresholds above the pool's. Cap each pool threshold at the
+			// effective one, so a window an override lowered or opted out (0) does
+			// not count as an independent pool block.
 			const accountFloor =
 				thresholdOverride !== undefined &&
 				nearExhaustedWaitFor(
-					this.primaryRemainingPercentThreshold,
-					this.secondaryRemainingPercentThreshold,
+					Math.min(this.primaryRemainingPercentThreshold, primaryThreshold),
+					Math.min(this.secondaryRemainingPercentThreshold, secondaryThreshold),
 				) === 0;
 			const waitMs = Math.min(nearExhaustedWait, cacheRemainingMs);
 			return {

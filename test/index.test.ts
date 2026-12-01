@@ -6723,6 +6723,232 @@ describe("OpenAIOAuthPlugin runtime toast forwarding", () => {
 		expect(saveToDiskDebounced).not.toHaveBeenCalled();
 	});
 
+	it("skips a stream failover candidate held at its min-remaining floor", async () => {
+		const { AccountManager } = await import("../lib/accounts.js");
+		const { PreemptiveQuotaScheduler } = await import(
+			"../lib/preemptive-quota-scheduler.js"
+		);
+		const runtimePolicy = await import("../lib/policy/runtime-policy.js");
+		const fetchHelpersModule = await import("../lib/request/fetch-helpers.js");
+		const streamFailoverModule = await import(
+			"../lib/request/stream-failover.js"
+		);
+		const currentAccount = {
+			index: 0,
+			accountId: "acc-1",
+			email: "alpha@example.com",
+			refreshToken: "refresh-1",
+			accessToken: "access-alpha",
+		};
+		const fallbackAccount = {
+			index: 1,
+			accountId: "acc-2",
+			email: "beta@example.com",
+			refreshToken: "refresh-2",
+			accessToken: "access-beta",
+		};
+		const manager = {
+			getAccountCount: () => 2,
+			getCurrentOrNextForFamilyHybrid: () => currentAccount,
+			getCurrentOrNextForFamily: () => currentAccount,
+			getCurrentWorkspace: () => null,
+			getAccountByIndex: (index: number) =>
+				index === fallbackAccount.index ? fallbackAccount : currentAccount,
+			getAccountsSnapshot: () => [currentAccount, fallbackAccount],
+			isAccountAvailableForFamily: (index: number) =>
+				index === fallbackAccount.index,
+			toAuthDetails: (
+				account: typeof currentAccount | typeof fallbackAccount,
+			) => ({
+				type: "oauth" as const,
+				access: account.accessToken,
+				refresh: account.refreshToken,
+				expires: Date.now() + 60_000,
+			}),
+			hasRefreshToken: () => true,
+			saveToDiskDebounced: () => {},
+			updateFromAuth: () => {},
+			clearAuthFailures: () => {},
+			incrementAuthFailures: () => 1,
+			saveToDisk: async () => {},
+			markAccountCoolingDown: () => {},
+			markRateLimited: () => {},
+			markRateLimitedWithReason: () => {},
+			consumeToken: () => true,
+			refundToken: () => {},
+			syncCodexCliActiveSelectionForIndex: async () => {},
+			markSwitched: () => {},
+			removeAccount: () => {},
+			recordFailure: () => {},
+			recordSuccess: () => {},
+			recordRateLimit: () => {},
+			getMinWaitTimeForFamily: () => 0,
+			shouldShowAccountToast: () => false,
+			markToastShown: () => {},
+			setActiveIndex: () => null,
+		};
+		vi.spyOn(AccountManager, "loadFromDisk").mockResolvedValueOnce(
+			manager as never,
+		);
+		const evaluate = runtimePolicy.evaluateRuntimePolicy;
+		vi.spyOn(runtimePolicy, "evaluateRuntimePolicy").mockImplementation(
+			async (input) => ({
+				...(await evaluate(input)),
+				quotaFloorByAccount: { [fallbackAccount.index]: { primary: 40 } },
+			}),
+		);
+		// The fallback account's last response showed it at its 40% floor.
+		const getDeferral = PreemptiveQuotaScheduler.prototype.getDeferral;
+		vi.spyOn(PreemptiveQuotaScheduler.prototype, "getDeferral").mockImplementation(
+			function (this: InstanceType<typeof PreemptiveQuotaScheduler>, key, now, override) {
+				return key.startsWith("account:acc-2") && override?.primary === 40
+					? { defer: true, waitMs: 60_000, reason: "quota-near-exhaustion", accountFloor: true }
+					: getDeferral.call(this, key, now, override);
+			},
+		);
+		vi.mocked(fetchHelpersModule.transformRequestForCodex).mockImplementation(
+			async (init, _url, _userConfig, _codexMode, body) => ({
+				updatedInit: {
+					...(init as RequestInit),
+					body: JSON.stringify(body ?? {}),
+				},
+				body: (body ?? {
+					model: "gpt-5.1",
+					stream: true,
+				}) as {
+					model: string;
+					stream?: boolean;
+				},
+			}),
+		);
+		const pendingFailovers: Array<Promise<unknown>> = [];
+		vi.spyOn(streamFailoverModule, "withStreamingFailover").mockImplementation(
+			(initialResponse, getFallbackResponse) => {
+				pendingFailovers.push(getFallbackResponse(1, 0));
+				return initialResponse;
+			},
+		);
+		globalThis.fetch = vi
+			.fn()
+			.mockResolvedValue(new Response("data: ok\n\n", { status: 200 }));
+
+		const mockClient = createMockClient();
+		const { OpenAIOAuthPlugin } = await import("../index.js");
+		const plugin = (await OpenAIOAuthPlugin({
+			client: mockClient,
+		} as never)) as unknown as PluginType;
+		const sdk = await plugin.auth.loader(getOAuthAuth, {
+			options: {},
+			models: {},
+		});
+		const response = await sdk.fetch!(
+			"https://api.openai.com/v1/chat/completions",
+			{
+				method: "POST",
+				body: JSON.stringify({ model: "gpt-5.1", stream: true }),
+			},
+		);
+		const [fallback] = await Promise.all(pendingFailovers);
+
+		expect(response.status).toBe(200);
+		// Only the primary request was sent; failover did not spend the reserve.
+		expect(fallback).toBeNull();
+		expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+	});
+
+	it("rotates instead of retrying the same account once it reaches its min-remaining floor", async () => {
+		const { AccountManager } = await import("../lib/accounts.js");
+		const { PreemptiveQuotaScheduler } = await import(
+			"../lib/preemptive-quota-scheduler.js"
+		);
+		const markRateLimitedWithReason = vi.fn();
+		const account = {
+			index: 0,
+			accountId: "acc-1",
+			email: "alpha@example.com",
+			refreshToken: "refresh-1",
+		};
+		const manager = {
+			getAccountCount: () => 1,
+			getCurrentOrNextForFamilyHybrid: () => account,
+			getCurrentOrNextForFamily: () => account,
+			getCurrentWorkspace: () => null,
+			getAccountByIndex: () => null,
+			getAccountsSnapshot: () => [],
+			isAccountAvailableForFamily: () => true,
+			toAuthDetails: () => ({
+				type: "oauth" as const,
+				access: "access-token",
+				refresh: "refresh-1",
+				expires: Date.now() + 60_000,
+			}),
+			hasRefreshToken: () => true,
+			saveToDiskDebounced: () => {},
+			updateFromAuth: () => {},
+			clearAuthFailures: () => {},
+			incrementAuthFailures: () => 1,
+			saveToDisk: async () => {},
+			markAccountCoolingDown: () => {},
+			markRateLimited: () => {},
+			markRateLimitedWithReason,
+			consumeToken: () => true,
+			refundToken: () => {},
+			syncCodexCliActiveSelectionForIndex: async () => {},
+			markSwitched: () => {},
+			removeAccount: () => {},
+			recordFailure: () => {},
+			recordSuccess: () => {},
+			recordRateLimit: () => {},
+			getMinWaitTimeForFamily: () => 0,
+			shouldShowAccountToast: () => false,
+			markToastShown: () => {},
+			setActiveIndex: () => null,
+		};
+		vi.spyOn(AccountManager, "loadFromDisk").mockResolvedValue(
+			manager as never,
+		);
+		// Free before the first attempt; at its floor by the same-account retry.
+		let deferralChecks = 0;
+		vi.spyOn(PreemptiveQuotaScheduler.prototype, "getDeferral").mockImplementation(
+			() => {
+				deferralChecks += 1;
+				return deferralChecks === 1
+					? { defer: false, waitMs: 0 }
+					: { defer: true, waitMs: 60_000, reason: "quota-near-exhaustion", accountFloor: true };
+			},
+		);
+		globalThis.fetch = vi
+			.fn()
+			.mockRejectedValueOnce(new Error("socket hang up"))
+			.mockResolvedValueOnce(
+				new Response(JSON.stringify({ content: "ok" }), { status: 200 }),
+			);
+
+		const mockClient = createMockClient();
+		const { OpenAIOAuthPlugin } = await import("../index.js");
+		const plugin = (await OpenAIOAuthPlugin({
+			client: mockClient,
+		} as never)) as unknown as PluginType;
+		const sdk = await plugin.auth.loader(getOAuthAuth, {
+			options: {},
+			models: {},
+		});
+		await sdk.fetch!("https://api.openai.com/v1/chat/completions", {
+			method: "POST",
+			body: JSON.stringify({ model: "gpt-5.1" }),
+		});
+
+		// The network error alone would retry the same account; the floor stops it.
+		expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+		expect(markRateLimitedWithReason).toHaveBeenCalledWith(
+			account,
+			60_000,
+			expect.anything(),
+			"quota",
+			expect.anything(),
+		);
+	});
+
 	it("forwards persistence error toast arguments through manual OAuth flow", async () => {
 		const authModule = await import("../lib/auth/auth.js");
 		const storageModule = await import("../lib/storage.js");
