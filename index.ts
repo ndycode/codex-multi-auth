@@ -1112,8 +1112,11 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 								runtimeMetrics.lastRequestAt = Date.now();
 								syncRuntimeObservability(requestTraceId);
 								let runtimePolicyDecision: RuntimePolicyDecision | null = null;
+								let runtimePolicyState: Awaited<
+									ReturnType<typeof loadRuntimePolicyState>
+								> | null = null;
 								try {
-									const runtimePolicyState = await loadRuntimePolicyState();
+									runtimePolicyState = await loadRuntimePolicyState();
 									runtimePolicyDecision = await evaluateRuntimePolicy({
 										state: runtimePolicyState,
 										accounts: accountManager.getAccountsSnapshot(),
@@ -1136,7 +1139,7 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 									statusCode: null,
 									errorCode: "plugin_host_request_failed",
 								};
-								if (!runtimePolicyDecision) {
+								const runtimePolicyUnavailable = (): Response => {
 									runtimeMetrics.failedRequests += 1;
 									runtimeMetrics.lastError = "Runtime policy unavailable";
 									syncRuntimeObservability(requestTraceId);
@@ -1157,6 +1160,9 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 											headers: { "content-type": "application/json; charset=utf-8" },
 										},
 									);
+								};
+								if (!runtimePolicyDecision) {
+									return runtimePolicyUnavailable();
 								}
 								if (runtimePolicyDecision && !runtimePolicyDecision.allowed) {
 									runtimeMetrics.failedRequests += 1;
@@ -1488,6 +1494,32 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 												accountManager.removeAccount(account);
 												sessionAffinityStore?.reindexAfterRemoval(removedIndex);
 												accountManager.saveToDiskDebounced();
+												// Removal renumbers the survivors, so index-keyed policy
+												// entries (blocks, emergency reserves, quota floors) must
+												// be rebuilt for the remaining accounts.
+												if (runtimePolicyState) {
+													try {
+														const reevaluated = await evaluateRuntimePolicy({
+															state: runtimePolicyState,
+															accounts: accountManager.getAccountsSnapshot(),
+															model: model ?? null,
+															capabilityPolicy: capabilityPolicyStore,
+														});
+														runtimePolicyDecision = reevaluated;
+														blockedAccountIndexes.clear();
+														for (const index of [
+															...reevaluated.blockedAccountIndexes,
+															...(reevaluated.emergencyAccountIndexes ?? []),
+														]) {
+															blockedAccountIndexes.add(index);
+														}
+													} catch {
+														logWarn(
+															"Runtime policy evaluation failed after account removal; request blocked.",
+														);
+														return runtimePolicyUnavailable();
+													}
+												}
 												await showRuntimeToast(
 													client,
 													`Removed ${accountLabel} after ${failures} consecutive auth failures. Run 'codex-multi-auth login' to re-add.`,
@@ -1598,6 +1630,38 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 												promptCacheKey: effectivePromptCacheKey,
 											},
 										);
+										const quotaScheduleKey = `${entitlementAccountKey}:${model ?? modelFamily}`;
+										const capabilityModelKey = model ?? modelFamily;
+										// Honor the account's `min-remaining` floor here too, not just
+										// in the runtime proxy. Check before compaction: its `/compact`
+										// request already spends this account's quota.
+										const quotaDeferral = preemptiveQuotaScheduler.getDeferral(
+											quotaScheduleKey,
+											Date.now(),
+											runtimePolicyDecision?.quotaFloorByAccount?.[account.index],
+										);
+										if (quotaDeferral.defer && quotaDeferral.waitMs > 0) {
+											accountManager.markRateLimitedWithReason(
+												account,
+												quotaDeferral.waitMs,
+												modelFamily,
+												"quota",
+												model,
+											);
+											// A floor-only bench is a reserve on a healthy account,
+											// not a rate limit: keep its health score intact.
+											if (quotaDeferral.accountFloor !== true) {
+												accountManager.recordRateLimit(
+													account,
+													modelFamily,
+													model,
+												);
+											}
+											runtimeMetrics.accountRotations++;
+											runtimeMetrics.lastError = `Preemptive quota deferral for account ${account.index + 1}`;
+											accountManager.saveToDiskDebounced();
+											continue;
+										}
 										if (transformedBody && pendingFastSessionInputTrim) {
 											const activeFastSessionInputTrim =
 												pendingFastSessionInputTrim;
@@ -1631,37 +1695,6 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 												};
 											}
 										}
-										const quotaScheduleKey = `${entitlementAccountKey}:${model ?? modelFamily}`;
-										const capabilityModelKey = model ?? modelFamily;
-										// Honor the account's `min-remaining` floor here too, not just
-										// in the runtime proxy.
-										const quotaDeferral = preemptiveQuotaScheduler.getDeferral(
-											quotaScheduleKey,
-											Date.now(),
-											runtimePolicyDecision?.quotaFloorByAccount?.[account.index],
-										);
-										if (quotaDeferral.defer && quotaDeferral.waitMs > 0) {
-											accountManager.markRateLimitedWithReason(
-												account,
-												quotaDeferral.waitMs,
-												modelFamily,
-												"quota",
-												model,
-											);
-											// A floor-only bench is a reserve on a healthy account,
-											// not a rate limit: keep its health score intact.
-											if (quotaDeferral.accountFloor !== true) {
-												accountManager.recordRateLimit(
-													account,
-													modelFamily,
-													model,
-												);
-											}
-											runtimeMetrics.accountRotations++;
-											runtimeMetrics.lastError = `Preemptive quota deferral for account ${account.index + 1}`;
-											accountManager.saveToDiskDebounced();
-											continue;
-										}
 
 										// Consume a token before making the request for proactive rate limiting
 										const tokenConsumed = accountManager.consumeToken(
@@ -1691,8 +1724,8 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 										while (true) {
 											// A same-account retry follows a response that may have
 											// shown this account crossing its `min-remaining` floor.
-											// Rotate instead of spending the reserve. Only a floor-only
-											// deferral counts here: short 429 retries are deliberate.
+											// Rotate instead of spending the reserve. Only a crossed
+											// floor counts here: short 429 retries are deliberate.
 											if (isSameAccountRetry) {
 												const retryFloorDeferral =
 													preemptiveQuotaScheduler.getDeferral(
@@ -1702,7 +1735,7 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 															account.index
 														],
 													);
-												if (retryFloorDeferral.accountFloor === true) {
+												if (retryFloorDeferral.accountFloorCrossed === true) {
 													accountManager.markRateLimitedWithReason(
 														account,
 														retryFloorDeferral.waitMs,

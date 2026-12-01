@@ -2222,6 +2222,51 @@ describe("OpenAIOAuthPlugin fetch handler", () => {
 		expect(upstreamBody.input).toEqual(compactedInput);
 	});
 
+	it("checks the account's quota floor before sending a compaction request", async () => {
+		const fetchHelpers = await import("../lib/request/fetch-helpers.js");
+		const { PreemptiveQuotaScheduler } = await import(
+			"../lib/preemptive-quota-scheduler.js"
+		);
+		const longInput = Array.from({ length: 12 }, (_value, index) => ({
+			type: "message",
+			role: index === 0 ? "developer" : "user",
+			content: index === 0 ? "system prompt" : `message-${index}`,
+		}));
+		vi.mocked(fetchHelpers.transformRequestForCodex).mockResolvedValueOnce({
+			updatedInit: {
+				method: "POST",
+				body: JSON.stringify({ model: "gpt-5-mini", input: longInput }),
+			},
+			body: { model: "gpt-5-mini", input: longInput },
+			deferredFastSessionInputTrim: {
+				maxItems: 8,
+				preferLatestUserOnly: false,
+			},
+		});
+		// Every account is held at its floor.
+		vi.spyOn(PreemptiveQuotaScheduler.prototype, "getDeferral").mockReturnValue({
+			defer: true,
+			waitMs: 60_000,
+			reason: "quota-near-exhaustion",
+			accountFloor: true,
+			accountFloorCrossed: true,
+		});
+		globalThis.fetch = vi
+			.fn()
+			.mockResolvedValue(new Response(JSON.stringify({ output: [] }), { status: 200 }));
+
+		const { sdk } = await setupPlugin();
+		await sdk.fetch!("https://api.openai.com/v1/chat", {
+			method: "POST",
+			body: JSON.stringify({ model: "gpt-5-mini", input: longInput }),
+		});
+
+		// The `/compact` request would already spend the floored account's quota.
+		expect(
+			vi.mocked(globalThis.fetch).mock.calls.map(([url]) => String(url)),
+		).not.toContain("https://api.openai.com/v1/chat/compact");
+	});
+
 	it("does not rerun fast-session compaction after rotating to another account", async () => {
 		const { AccountManager } = await import("../lib/accounts.js");
 		const fetchHelpers = await import("../lib/request/fetch-helpers.js");
@@ -6802,7 +6847,7 @@ describe("OpenAIOAuthPlugin runtime toast forwarding", () => {
 		vi.spyOn(PreemptiveQuotaScheduler.prototype, "getDeferral").mockImplementation(
 			function (this: InstanceType<typeof PreemptiveQuotaScheduler>, key, now, override) {
 				return key.startsWith("account:acc-2") && override?.primary === 40
-					? { defer: true, waitMs: 60_000, reason: "quota-near-exhaustion", accountFloor: true }
+					? { defer: true, waitMs: 60_000, reason: "quota-near-exhaustion", accountFloor: true, accountFloorCrossed: true }
 					: getDeferral.call(this, key, now, override);
 			},
 		);
@@ -6914,7 +6959,7 @@ describe("OpenAIOAuthPlugin runtime toast forwarding", () => {
 				deferralChecks += 1;
 				return deferralChecks === 1
 					? { defer: false, waitMs: 0 }
-					: { defer: true, waitMs: 60_000, reason: "quota-near-exhaustion", accountFloor: true };
+					: { defer: true, waitMs: 60_000, reason: "quota-near-exhaustion", accountFloor: true, accountFloorCrossed: true };
 			},
 		);
 		globalThis.fetch = vi
@@ -6946,6 +6991,113 @@ describe("OpenAIOAuthPlugin runtime toast forwarding", () => {
 			expect.anything(),
 			"quota",
 			expect.anything(),
+		);
+	});
+
+	it("rebuilds index-keyed quota floors after removing an account", async () => {
+		const { AccountManager } = await import("../lib/accounts.js");
+		const { PreemptiveQuotaScheduler } = await import(
+			"../lib/preemptive-quota-scheduler.js"
+		);
+		const runtimePolicy = await import("../lib/policy/runtime-policy.js");
+		const fetchHelpersModule = await import("../lib/request/fetch-helpers.js");
+		type FixtureAccount = {
+			index: number;
+			accountId: string;
+			email: string;
+			refreshToken: string;
+			disabled?: boolean;
+		};
+		const removed: FixtureAccount = { index: 0, accountId: "acc-a", email: "a@example.com", refreshToken: "refresh-a" };
+		const disabled: FixtureAccount = { index: 1, accountId: "acc-b", email: "b@example.com", refreshToken: "refresh-b", disabled: true };
+		const floored: FixtureAccount = { index: 2, accountId: "acc-c", email: "c@example.com", refreshToken: "refresh-c" };
+		let accounts = [removed, disabled, floored];
+		const manager = {
+			getAccountCount: () => accounts.length,
+			getCurrentOrNextForFamilyHybrid: () => accounts.find((entry) => !entry.disabled) ?? null,
+			getCurrentOrNextForFamily: () => accounts.find((entry) => !entry.disabled) ?? null,
+			getCurrentWorkspace: () => null,
+			getAccountByIndex: (index: number) => accounts[index] ?? null,
+			getAccountsSnapshot: () => accounts.map((entry) => ({ ...entry })),
+			isAccountAvailableForFamily: (index: number) => accounts[index]?.disabled !== true,
+			toAuthDetails: (entry: FixtureAccount) => ({
+				type: "oauth" as const,
+				access: `access-${entry.accountId}`,
+				refresh: entry.refreshToken,
+				expires: Date.now() + 60_000,
+			}),
+			hasRefreshToken: () => true,
+			saveToDiskDebounced: () => {},
+			updateFromAuth: () => {},
+			clearAuthFailures: () => {},
+			incrementAuthFailures: () => 99,
+			saveToDisk: async () => {},
+			markAccountCoolingDown: () => {},
+			markRateLimited: () => {},
+			markRateLimitedWithReason: () => {},
+			consumeToken: () => true,
+			refundToken: () => {},
+			syncCodexCliActiveSelectionForIndex: async () => {},
+			markSwitched: () => {},
+			// Like AccountManager.removeAccount: the survivors are renumbered.
+			removeAccount: (entry: FixtureAccount) => {
+				accounts = accounts.filter((candidate) => candidate !== entry);
+				accounts.forEach((candidate, index) => {
+					candidate.index = index;
+				});
+			},
+			recordFailure: () => {},
+			recordSuccess: () => {},
+			recordRateLimit: () => {},
+			getMinWaitTimeForFamily: () => 0,
+			shouldShowAccountToast: () => false,
+			markToastShown: () => {},
+			setActiveIndex: () => null,
+		};
+		vi.spyOn(AccountManager, "loadFromDisk").mockResolvedValue(manager as never);
+		// Only the first account needs a refresh, and it fails for good, so it is removed.
+		vi.spyOn(fetchHelpersModule, "shouldRefreshToken").mockImplementation(
+			(auth) => (auth as { refresh?: string }).refresh === "refresh-a",
+		);
+		vi.mocked(fetchHelpersModule.refreshAndUpdateToken).mockRejectedValueOnce(
+			new Error("invalid_grant"),
+		);
+		const evaluate = runtimePolicy.evaluateRuntimePolicy;
+		vi.spyOn(runtimePolicy, "evaluateRuntimePolicy").mockImplementation(
+			async (input) => ({
+				...(await evaluate(input)),
+				quotaFloorByAccount: Object.fromEntries(
+					input.accounts
+						.filter((entry) => entry.accountId === "acc-c")
+						.map((entry) => [entry.index, { primary: 40 }]),
+				),
+			}),
+		);
+		const deferralSpy = vi.spyOn(PreemptiveQuotaScheduler.prototype, "getDeferral");
+		globalThis.fetch = vi
+			.fn()
+			.mockResolvedValue(new Response(JSON.stringify({ content: "ok" }), { status: 200 }));
+
+		const mockClient = createMockClient();
+		const { OpenAIOAuthPlugin } = await import("../index.js");
+		const plugin = (await OpenAIOAuthPlugin({
+			client: mockClient,
+		} as never)) as unknown as PluginType;
+		const sdk = await plugin.auth.loader(getOAuthAuth, {
+			options: {},
+			models: {},
+		});
+		await sdk.fetch!("https://api.openai.com/v1/chat/completions", {
+			method: "POST",
+			body: JSON.stringify({ model: "gpt-5.1" }),
+		});
+
+		// acc-c moved from index 2 to 1; its own floor must still apply to it.
+		expect(floored.index).toBe(1);
+		expect(deferralSpy).toHaveBeenCalledWith(
+			expect.stringContaining("acc-c"),
+			expect.any(Number),
+			{ primary: 40 },
 		);
 	});
 

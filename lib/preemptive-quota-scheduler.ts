@@ -21,12 +21,20 @@ export interface QuotaDeferralDecision {
 	/**
 	 * Set when a near-exhaustion deferral comes only from a per-account
 	 * `min-remaining` floor: the pool-wide thresholds alone would not defer.
-	 * The account still has ordinary quota, so a fresh native usage permission
-	 * must not lift this deferral the way it lifts a pool-threshold one.
-	 * `waitMs` is capped at {@link QUOTA_FLOOR_RECHECK_MS} so callers that
-	 * persist the bench re-check it against the live policy soon.
+	 * `waitMs` is then capped at {@link QUOTA_FLOOR_RECHECK_MS} so callers that
+	 * persist the bench re-check it against the live policy soon, and callers
+	 * should not charge the account's health for it. Implies
+	 * `accountFloorCrossed`.
 	 */
 	accountFloor?: true;
+	/**
+	 * Set when a near-exhaustion deferral crosses an explicit per-account
+	 * floor, whether or not a pool threshold also applies. The account still
+	 * has the quota that floor reserves, so a fresh native usage permission or
+	 * a recovery read must not lift this deferral the way it lifts a
+	 * pool-threshold one.
+	 */
+	accountFloorCrossed?: true;
 }
 
 /**
@@ -330,10 +338,11 @@ export class PreemptiveQuotaScheduler {
 	}
 
 	/**
-	 * Whether only the account's `min-remaining` floor defers `key`. When an
-	 * authoritative `fresh` usage read is given, it replaces the cached
-	 * snapshot first: an out-of-band reset since the last response must not be
-	 * judged on stale percentages.
+	 * Whether the account's explicit `min-remaining` floor is crossed for
+	 * `key`. An authoritative `fresh` usage read replaces the cached snapshot
+	 * first unless the cached one is newer: an out-of-band reset since the
+	 * last response must not be judged on stale percentages, and an older read
+	 * must not erase a newer floor-crossing observation.
 	 */
 	isHeldByAccountFloor(
 		key: string,
@@ -341,8 +350,9 @@ export class PreemptiveQuotaScheduler {
 		now = Date.now(),
 		fresh?: QuotaSchedulerSnapshot,
 	): boolean {
-		if (fresh) this.update(key, fresh);
-		return this.getDeferral(key, now, override).accountFloor === true;
+		const cached = this.snapshots.get(key);
+		if (fresh && !(cached && cached.updatedAt > fresh.updatedAt)) this.update(key, fresh);
+		return this.getDeferral(key, now, override).accountFloorCrossed === true;
 	}
 
 	markRateLimited(key: string, retryAfterMs: number, now = Date.now()): void {
@@ -491,12 +501,22 @@ export class PreemptiveQuotaScheduler {
 					Math.min(this.primaryRemainingPercentThreshold, primaryThreshold),
 					Math.min(this.secondaryRemainingPercentThreshold, secondaryThreshold),
 				) === 0;
+			// Crossed means a window passes its own explicit floor; windows
+			// without one (or opted out with 0) are ignored here.
+			const accountFloorCrossed =
+				accountFloor ||
+				(thresholdOverride !== undefined &&
+					nearExhaustedWaitFor(
+						resolveThresholdOverride(thresholdOverride.primary, WINDOW_OPTED_OUT),
+						resolveThresholdOverride(thresholdOverride.secondary, WINDOW_OPTED_OUT),
+					) > 0);
 			const waitMs = Math.min(nearExhaustedWait, cacheRemainingMs);
 			return {
 				defer: true,
 				waitMs: accountFloor ? Math.min(waitMs, QUOTA_FLOOR_RECHECK_MS) : waitMs,
 				reason: "quota-near-exhaustion",
 				...(accountFloor ? { accountFloor: true as const } : {}),
+				...(accountFloorCrossed ? { accountFloorCrossed: true as const } : {}),
 			};
 		}
 

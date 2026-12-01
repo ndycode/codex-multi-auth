@@ -493,6 +493,58 @@ describe("preemptive quota scheduler", () => {
 		expect(lowered.accountFloor).toBeUndefined();
 	});
 
+	it("reports a crossed explicit floor even when a pool threshold also applies", () => {
+		const scheduler = new PreemptiveQuotaScheduler({
+			remainingPercentThresholdPrimary: 5,
+			remainingPercentThresholdSecondary: 5,
+		});
+		scheduler.update("acc:model", {
+			status: 200,
+			primary: { usedPercent: 98, windowMinutes: 300, resetAtMs: 3_605_000 },
+			secondary: { usedPercent: 10, windowMinutes: 10_080, resetAtMs: 3_605_000 },
+			updatedAt: 1_000,
+		});
+
+		// Both the 5% pool threshold and the 30% floor apply at 98% used: the
+		// floor is crossed (native permission must not lift it) but not floor-only.
+		const both = scheduler.getDeferral("acc:model", 5_000, { primary: 30 });
+		expect(both).toMatchObject({ defer: true, accountFloorCrossed: true });
+		expect(both.accountFloor).toBeUndefined();
+		expect(scheduler.isHeldByAccountFloor("acc:model", { primary: 30 }, 5_000)).toBe(true);
+		// A floor on the other window is not crossed by a pool-only block.
+		const poolOnly = scheduler.getDeferral("acc:model", 5_000, { secondary: 30 });
+		expect(poolOnly.defer).toBe(true);
+		expect(poolOnly.accountFloorCrossed).toBeUndefined();
+	});
+
+	it("keeps a newer floor-crossing observation over an older fresh read", () => {
+		const scheduler = new PreemptiveQuotaScheduler({ remainingPercentThresholdPrimary: 5 });
+		const floor = { primary: 10 };
+		scheduler.update("acc:model", {
+			status: 200,
+			primary: { usedPercent: 92, resetAtMs: 3_700_000 },
+			secondary: {},
+			updatedAt: 110_000,
+		});
+
+		// A reset read taken before that response must not erase it...
+		const older = {
+			status: 200,
+			primary: { usedPercent: 50, resetAtMs: 3_700_000 },
+			secondary: {},
+			updatedAt: 100_000,
+		};
+		expect(scheduler.isHeldByAccountFloor("acc:model", floor, 120_000, older)).toBe(true);
+		// ...while a read taken after it, showing recovered usage, releases the floor.
+		const newer = {
+			status: 200,
+			primary: { usedPercent: 0, resetAtMs: 3_700_000 },
+			secondary: {},
+			updatedAt: 115_000,
+		};
+		expect(scheduler.isHeldByAccountFloor("acc:model", floor, 120_000, newer)).toBe(false);
+	});
+
 	it("still benches a floor-0 window on a real 429", () => {
 		const scheduler = new PreemptiveQuotaScheduler({ remainingPercentThresholdPrimary: 5 });
 		scheduler.markRateLimited("acc:model", 30_000, 1_000);

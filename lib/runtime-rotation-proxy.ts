@@ -3173,7 +3173,7 @@ async function handleRequestInner(
 				context.model !== LUNA_RESERVE_MODEL &&
 				// Native permission proves ordinary quota remains, which is
 				// exactly what a min-remaining floor reserves; it cannot lift one.
-				(!nativePermission || preemptiveDeferral.accountFloor === true) &&
+				(!nativePermission || preemptiveDeferral.accountFloorCrossed === true) &&
 				preemptiveDeferral.defer &&
 				preemptiveDeferral.waitMs > 0
 			) {
@@ -4117,7 +4117,7 @@ async function handleRequestInner(
 					quotaFloorOverrideFor(refreshed.account),
 				);
 				const nearExhaustionWaitMs =
-					(context.model === LUNA_RESERVE_MODEL || (quotaDeferral.accountFloor !== true && state.nativeOpenai && requestScope && hasFreshOrdinaryUsagePermission(quotaForScope(refreshed.account,requestScope),state.now())))
+					(context.model === LUNA_RESERVE_MODEL || (quotaDeferral.accountFloorCrossed !== true && state.nativeOpenai && requestScope && hasFreshOrdinaryUsagePermission(quotaForScope(refreshed.account,requestScope),state.now())))
 						? 0
 						: quotaDeferral.defer
 							? quotaDeferral.waitMs
@@ -4185,7 +4185,7 @@ async function handleRequestInner(
                     const deferral = state.preemptiveQuotaScheduler.getDeferral(quotaScheduleKey, state.now(), quotaFloorOverrideFor(refreshed.account));
                     const nativeStreamPermission = state.nativeOpenai && requestScope &&
                         hasFreshOrdinaryUsagePermission(quotaForScope(refreshed.account, requestScope), state.now());
-                    if (deferral.defer && (!nativeStreamPermission || deferral.accountFloor === true)) {
+                    if (deferral.defer && (!nativeStreamPermission || deferral.accountFloorCrossed === true)) {
                         const target = responseStateTarget();
                         const scopeId = modelScopeId("oauth", resolveAccountRecordId(target.account), accountId);
                         target.accountManager.markRateLimitedWithReason(target.account, deferral.waitMs,
