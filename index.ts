@@ -2557,7 +2557,9 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 													);
 													return deferral.defer && deferral.waitMs > 0;
 												};
-												const streamFallbackCandidateOrder =
+												// Rebuilt when failover runs: a quota window can reset
+												// between the response headers and the failover.
+												const buildStreamFallbackCandidateOrder = (): number[] =>
 													buildAdaptiveStreamFailoverCandidateOrder(
 														account.index,
 														accountSnapshotList.filter(
@@ -2575,6 +2577,8 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 															>
 														>,
 													);
+												const streamFallbackCandidateOrder =
+													buildStreamFallbackCandidateOrder();
 												runtimeMetrics.lastStreamFailoverCandidateCount =
 													streamFallbackCandidateOrder.length;
 												runtimeMetrics.streamFailoverCandidatesConsidered +=
@@ -2594,7 +2598,7 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 														}
 														runtimeMetrics.streamFailoverAttempts += 1;
 
-														for (const candidateIndex of streamFallbackCandidateOrder) {
+														for (const candidateIndex of buildStreamFallbackCandidateOrder()) {
 															if (abortSignal?.aborted) {
 																return null;
 															}

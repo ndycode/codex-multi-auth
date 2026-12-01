@@ -56,6 +56,24 @@ it("keeps a min-remaining floor bench when the receipt's fresh read still crosse
 	expect(f.args.clearQuotaScheduler).not.toHaveBeenCalled();
 });
 
+it("rechecks a floor-held receipt so clearing the floor releases the account", async () => {
+	const f = fixture();
+	let clock = f.args.now();
+	let floorHeld = true;
+	const args = {
+		...f.args,
+		now: () => clock,
+		read: vi.fn(async () => ({...f.snapshot, updatedAt: clock})),
+		holdsQuotaFloor: () => floorHeld,
+	};
+	expect(await f.reconciler.reconcile(args)).toBe(false);
+	// The floor is cleared; the held verdict is not reused past the re-check interval.
+	floorHeld = false;
+	clock += 61_000;
+	expect(await f.reconciler.reconcile(args)).toBe(true);
+	expect(f.args.clearQuotaScheduler).toHaveBeenCalledTimes(1);
+});
+
 it("applies a receipt once and preserves a later 429, even with the same deadline", async () => {
 	const f = fixture();
 	expect(await f.run()).toBe(true);

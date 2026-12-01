@@ -29,8 +29,8 @@ export async function recoverResetQuota(options:{
  service:Pick<ResetCreditService,'automatic'> & {status:()=>Promise<{snapshots:Awaited<ReturnType<ResetCreditService['status']>>['snapshots']}>};
  quotaRejections?:ReadonlyMap<string,ResetExhaustionEvidence>;
  observations:Map<string,QuotaCacheEntry>;clearQuotaScheduler:(account:ManagedAccount)=>void;now:()=>number;
- /** True while the account sits at its own `min-remaining` floor on the `fresh` read: it has ordinary quota by design, so permission does not lift that bench. */
- holdsQuotaFloor?:(account:ManagedAccount,fresh:QuotaCacheEntry)=>boolean;
+ /** True while the account sits at its own `min-remaining` floor (judged on `fresh` when given): it has ordinary quota by design, so it vetoes credit spending and permission does not lift that bench. */
+ holdsQuotaFloor?:(account:ManagedAccount,fresh?:QuotaCacheEntry)=>boolean;
 }):Promise<boolean>{
  if(options.model===LUNA_RESERVE_MODEL||!options.native||options.pinned||parseModelRoute(options.model).kind!=='oauth')return false;
  const family=options.family??'codex';
@@ -68,7 +68,10 @@ export async function recoverResetQuota(options:{
   return quota.exhausted&&quota.observedAt!==null
    ?[{key:scope.id,accountId:scope.accountId,observedAt:quota.observedAt}]:[];
  });
- await options.service.automatic(targets,evidence);
+ // A floor-held account (an `org-*` workspace is not a redemption target, so
+ // the service cannot see it) still has ordinary quota: never spend a credit
+ // while one exists. Confirmed scheduled recovery below still runs.
+ if(!candidates.some(({account})=>options.holdsQuotaFloor?.(account)===true))await options.service.automatic(targets,evidence);
  const state=await options.service.status();let recovered=false;
  for(const {account,scope} of candidates){
   const snapshot=state.snapshots[scope.id];const previous=options.quotaForScope(account,scope);
