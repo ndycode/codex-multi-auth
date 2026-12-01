@@ -3287,6 +3287,38 @@ describe("OpenAIOAuthPlugin fetch handler", () => {
 		deferralSpy.mockRestore();
 	});
 
+	it("does not hold Luna Reserve requests to ordinary-quota floors", async () => {
+		const runtimePolicy = await import("../lib/policy/runtime-policy.js");
+		const fetchHelpers = await import("../lib/request/fetch-helpers.js");
+		const evaluate = runtimePolicy.evaluateRuntimePolicy;
+		vi.spyOn(runtimePolicy, "evaluateRuntimePolicy").mockImplementation(async (input) => ({
+			...(await evaluate(input)),
+			quotaFloorByAccount: Object.fromEntries(
+				input.accounts.map((account) => [account.index, { primary: 25 }]),
+			),
+		}));
+		vi.mocked(fetchHelpers.transformRequestForCodex).mockResolvedValueOnce({
+			updatedInit: { method: "POST", body: JSON.stringify({ model: "gpt-reserve" }) },
+			body: { model: "gpt-reserve" },
+		});
+		const { PreemptiveQuotaScheduler } = await import(
+			"../lib/preemptive-quota-scheduler.js"
+		);
+		const deferralSpy = vi.spyOn(PreemptiveQuotaScheduler.prototype, "getDeferral");
+		globalThis.fetch = vi
+			.fn()
+			.mockResolvedValue(new Response(JSON.stringify({ content: "ok" }), { status: 200 }));
+
+		const { sdk } = await setupPlugin();
+		await sdk.fetch!("https://api.openai.com/v1/chat", {
+			method: "POST",
+			body: JSON.stringify({ model: "gpt-reserve" }),
+		});
+
+		expect(deferralSpy).toHaveBeenCalled();
+		expect(deferralSpy.mock.calls.every(([, , override]) => override === undefined)).toBe(true);
+	});
+
 	it("notifies preemptive quota scheduler on 502 overload responses", async () => {
 		const { PreemptiveQuotaScheduler } = await import(
 			"../lib/preemptive-quota-scheduler.js"

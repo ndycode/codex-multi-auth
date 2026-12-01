@@ -60,7 +60,15 @@ it('applies confirmed scheduled recovery even when no credit was consumed',async
 it('keeps a min-remaining floor bench even when native permission is positive',async()=>{const f=fixture();f.account.lastRateLimitReason='quota';const until=Date.now()+90000;f.account.rateLimitResetTimes={codex:until};const holdsQuotaFloor=vi.fn((account:unknown)=>account===f.account);expect(await recoverResetQuota({...f.args,holdsQuotaFloor})).toBe(false);expect(f.clear).not.toHaveBeenCalled();expect(f.account.rateLimitResetTimes).toEqual({codex:until});expect(f.observations.size).toBe(1);
  // The floor is judged on the fresh read, not on the percentages that benched the account.
  expect(holdsQuotaFloor).toHaveBeenCalledWith(f.account,expect.objectContaining({updatedAt:1000,ordinaryUsageAllowed:true,primary:expect.objectContaining({usedPercent:0})}));});
-it('never spends a reset credit while a candidate is held at its min-remaining floor',async()=>{const f=fixture();await recoverResetQuota({...f.args,holdsQuotaFloor:account=>account===f.account});expect(f.service.automatic).not.toHaveBeenCalled();expect(f.service.status).toHaveBeenCalled();});
+it('never spends a reset credit while a candidate held at its floor still has quota',async()=>{const f=fixture();
+ // Benched by its floor at 70% used: ordinary quota remains.
+ f.account.lastRateLimitReason='quota';f.account.rateLimitResetTimes={codex:Date.now()+90000};
+ await recoverResetQuota({...f.args,quotaForScope:()=>({...f.args.quotaForScope(),primary:{usedPercent:70}}),holdsQuotaFloor:account=>account===f.account});
+ expect(f.service.automatic).not.toHaveBeenCalled();expect(f.service.status).toHaveBeenCalled();});
+it('still allows a last-resort reset for a floored account that is genuinely exhausted',async()=>{const f=fixture();
+ // 100% used: past its floor, but no ordinary quota left to protect.
+ await recoverResetQuota({...f.args,holdsQuotaFloor:account=>account===f.account});
+ expect(f.service.automatic).toHaveBeenCalled();});
 it('does not erase authentication cooldowns or policy-blocked candidates',async()=>{const f=fixture();f.account.cooldownReason='auth-failure';f.account.coolingDownUntil=Date.now()+100000;await recoverResetQuota(f.args);expect(f.service.automatic).not.toHaveBeenCalled();expect(f.account.cooldownReason).toBe('auth-failure');});
 it('requires positive native permission before clearing blockers',async()=>{const f=fixture();const until=Date.now()+90000;f.service.status.mockResolvedValue({snapshots:{}});f.account.rateLimitResetTimes={codex:until};expect(await recoverResetQuota(f.args)).toBe(false);expect(f.account.rateLimitResetTimes).toEqual({codex:until});});
 

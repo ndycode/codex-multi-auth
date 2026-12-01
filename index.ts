@@ -114,6 +114,7 @@ import {
 	CODEX_BASE_URL,
 	DUMMY_API_KEY,
 	LOG_STAGES,
+	LUNA_RESERVE_MODEL,
 	PLUGIN_NAME,
 	PROVIDER_ID,
 } from "./lib/constants.js";
@@ -1195,6 +1196,15 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 									return runtimePolicyBlocked(runtimePolicyDecision);
 								}
 
+								// `min-remaining` floor for an account, read through the current
+								// (possibly re-evaluated) decision. Luna Reserve is metered
+								// separately, so floors on ordinary quota never hold it, as in
+								// the runtime proxy.
+								const quotaFloorFor = (index: number) =>
+									model === LUNA_RESERVE_MODEL
+										? undefined
+										: runtimePolicyDecision?.quotaFloorByAccount?.[index];
+
 								// This host cannot prove ordinary capacity and permitted reset
 								// recovery are exhausted, so emergency accounts stay reserved.
 								const blockedAccountIndexes = new Set([
@@ -1645,7 +1655,7 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 										const quotaDeferral = preemptiveQuotaScheduler.getDeferral(
 											quotaScheduleKey,
 											Date.now(),
-											runtimePolicyDecision?.quotaFloorByAccount?.[account.index],
+											quotaFloorFor(account.index),
 										);
 										if (quotaDeferral.defer && quotaDeferral.waitMs > 0) {
 											accountManager.markRateLimitedWithReason(
@@ -1738,9 +1748,7 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 													preemptiveQuotaScheduler.getDeferral(
 														quotaScheduleKey,
 														Date.now(),
-														runtimePolicyDecision?.quotaFloorByAccount?.[
-															account.index
-														],
+														quotaFloorFor(account.index),
 													);
 												if (retryFloorDeferral.accountFloorCrossed === true) {
 													accountManager.markRateLimitedWithReason(
@@ -2553,7 +2561,7 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 													const deferral = preemptiveQuotaScheduler.getDeferral(
 														`${resolveEntitlementAccountKey(candidate)}:${model ?? modelFamily}`,
 														Date.now(),
-														runtimePolicyDecision?.quotaFloorByAccount?.[candidate.index],
+														quotaFloorFor(candidate.index),
 													);
 													return deferral.defer && deferral.waitMs > 0;
 												};
@@ -2706,9 +2714,7 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 																preemptiveQuotaScheduler.getDeferral(
 																	`${fallbackEntitlementAccountKey}:${model ?? modelFamily}`,
 																	Date.now(),
-																	runtimePolicyDecision?.quotaFloorByAccount?.[
-																		fallbackAccount.index
-																	],
+																	quotaFloorFor(fallbackAccount.index),
 																);
 															if (
 																fallbackQuotaDeferral.defer &&

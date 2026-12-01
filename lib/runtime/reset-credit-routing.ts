@@ -68,10 +68,13 @@ export async function recoverResetQuota(options:{
   return quota.exhausted&&quota.observedAt!==null
    ?[{key:scope.id,accountId:scope.accountId,observedAt:quota.observedAt}]:[];
  });
- // A floor-held account (an `org-*` workspace is not a redemption target, so
- // the service cannot see it) still has ordinary quota: never spend a credit
- // while one exists. Confirmed scheduled recovery below still runs.
- if(!candidates.some(({account})=>options.holdsQuotaFloor?.(account)===true))await options.service.automatic(targets,evidence);
+ // A floor-held account that still has ordinary quota (an `org-*` workspace
+ // is not a redemption target, so the service cannot see it) vetoes spending
+ // a credit. A floored account that is genuinely exhausted does not.
+ // Confirmed scheduled recovery below still runs.
+ const floorHeldCapacity=candidates.some(({account,scope})=>options.holdsQuotaFloor?.(account)===true&&
+  !subscriptionQuotaPreference(options.quotaForScope(account,scope),options.now()).exhausted);
+ if(!floorHeldCapacity)await options.service.automatic(targets,evidence);
  const state=await options.service.status();let recovered=false;
  for(const {account,scope} of candidates){
   const snapshot=state.snapshots[scope.id];const previous=options.quotaForScope(account,scope);

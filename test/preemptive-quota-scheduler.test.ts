@@ -545,6 +545,27 @@ describe("preemptive quota scheduler", () => {
 		expect(scheduler.isHeldByAccountFloor("acc:model", floor, 120_000, newer)).toBe(false);
 	});
 
+	it("caps what a floor adds when a pool block on another window ends sooner", () => {
+		const scheduler = new PreemptiveQuotaScheduler({
+			remainingPercentThresholdPrimary: 5,
+			remainingPercentThresholdSecondary: 5,
+		});
+		scheduler.update("acc:model", {
+			status: 200,
+			// 5h: 70% used against a 40% floor, resets in an hour.
+			primary: { usedPercent: 70, windowMinutes: 300, resetAtMs: 3_605_000 },
+			// Weekly: 96% used against the 5% pool threshold, resets in 10 seconds.
+			secondary: { usedPercent: 96, windowMinutes: 10_080, resetAtMs: 15_000 },
+			updatedAt: 1_000,
+		});
+
+		const decision = scheduler.getDeferral("acc:model", 5_000, { primary: 40 });
+		expect(decision).toMatchObject({ defer: true, accountFloorCrossed: true });
+		expect(decision.accountFloor).toBeUndefined();
+		// Not the floor window's hour: the floor's part is capped for a re-check.
+		expect(decision.waitMs).toBe(QUOTA_FLOOR_RECHECK_MS);
+	});
+
 	it("still benches a floor-0 window on a real 429", () => {
 		const scheduler = new PreemptiveQuotaScheduler({ remainingPercentThresholdPrimary: 5 });
 		scheduler.markRateLimited("acc:model", 30_000, 1_000);

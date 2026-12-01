@@ -38,7 +38,8 @@ export interface QuotaDeferralDecision {
 }
 
 /**
- * Longest wait a floor-only deferral reports. A floor is policy, not upstream
+ * Longest wait an account floor adds to a deferral (a floor-only deferral
+ * reports at most this; a pool block keeps its own wait). A floor is policy, not upstream
  * state: capping the recorded bench lets a lowered or cleared floor take
  * effect within this interval, while the in-memory snapshot keeps holding a
  * floor that still applies. Real 429 and pool-threshold waits are not capped,
@@ -495,12 +496,14 @@ export class PreemptiveQuotaScheduler {
 			// raising thresholds above the pool's. Cap each pool threshold at the
 			// effective one, so a window an override lowered or opted out (0) does
 			// not count as an independent pool block.
-			const accountFloor =
-				thresholdOverride !== undefined &&
-				nearExhaustedWaitFor(
-					Math.min(this.primaryRemainingPercentThreshold, primaryThreshold),
-					Math.min(this.secondaryRemainingPercentThreshold, secondaryThreshold),
-				) === 0;
+			const poolWait =
+				thresholdOverride === undefined
+					? nearExhaustedWait
+					: nearExhaustedWaitFor(
+						Math.min(this.primaryRemainingPercentThreshold, primaryThreshold),
+						Math.min(this.secondaryRemainingPercentThreshold, secondaryThreshold),
+					);
+			const accountFloor = thresholdOverride !== undefined && poolWait === 0;
 			// Crossed means a window passes its own explicit floor; windows
 			// without one (or opted out with 0) are ignored here.
 			const accountFloorCrossed =
@@ -510,10 +513,17 @@ export class PreemptiveQuotaScheduler {
 						resolveThresholdOverride(thresholdOverride.primary, WINDOW_OPTED_OUT),
 						resolveThresholdOverride(thresholdOverride.secondary, WINDOW_OPTED_OUT),
 					) > 0);
-			const waitMs = Math.min(nearExhaustedWait, cacheRemainingMs);
+			// The pool's own block keeps its full wait; whatever the floors add on
+			// top is capped so a lowered or cleared floor is re-checked soon (e.g.
+			// a weekly pool block ending in seconds next to a 5h floor ending in
+			// an hour must not persist the hour).
+			const waitMs = Math.min(
+				Math.max(poolWait, Math.min(nearExhaustedWait, QUOTA_FLOOR_RECHECK_MS)),
+				cacheRemainingMs,
+			);
 			return {
 				defer: true,
-				waitMs: accountFloor ? Math.min(waitMs, QUOTA_FLOOR_RECHECK_MS) : waitMs,
+				waitMs,
 				reason: "quota-near-exhaustion",
 				...(accountFloor ? { accountFloor: true as const } : {}),
 				...(accountFloorCrossed ? { accountFloorCrossed: true as const } : {}),
