@@ -16,6 +16,8 @@ export interface QuotaCacheWindow {
 	usedPercent?: number;
 	windowMinutes?: number;
 	resetAtMs?: number;
+	/** Original usage time for a window carried into a newer runtime observation. */
+	usageObservedAt?: number;
 }
 
 export interface QuotaCacheEntry {

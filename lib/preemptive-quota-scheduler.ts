@@ -5,6 +5,8 @@ export interface QuotaSchedulerWindow {
 	usedPercent?: number;
 	windowMinutes?: number;
 	resetAtMs?: number;
+	/** Original timestamp when a later frame did not report this window's usage. */
+	usageObservedAt?: number;
 }
 
 export interface QuotaSchedulerSnapshot {
@@ -12,12 +14,51 @@ export interface QuotaSchedulerSnapshot {
 	primary: QuotaSchedulerWindow;
 	secondary: QuotaSchedulerWindow;
 	updatedAt: number;
+	/** Retry-after from markRateLimited, independent of measured quota windows. */
+	rateLimitedUntilMs?: number;
 }
 
 export interface QuotaDeferralDecision {
 	defer: boolean;
 	waitMs: number;
 	reason?: "rate-limit" | "quota-near-exhaustion";
+	/**
+	 * Set when a near-exhaustion deferral comes only from a per-account
+	 * `min-remaining` floor: the pool-wide thresholds alone would not defer.
+	 * `waitMs` is then capped at {@link QUOTA_FLOOR_RECHECK_MS} so callers that
+	 * persist the bench re-check it against the live policy soon, and callers
+	 * should not charge the account's health for it. Implies
+	 * `accountFloorCrossed`.
+	 */
+	accountFloor?: true;
+	/**
+	 * Set when a near-exhaustion deferral crosses an explicit per-account
+	 * floor, whether or not a pool threshold also applies. The account still
+	 * has the quota that floor reserves, so a fresh native usage permission or
+	 * a recovery read must not lift this deferral the way it lifts a
+	 * pool-threshold one.
+	 */
+	accountFloorCrossed?: true;
+}
+
+/**
+ * Longest wait an account floor adds to a deferral (a floor-only deferral
+ * reports at most this; a pool block keeps its own wait). A floor is policy, not upstream
+ * state: capping the recorded bench lets a lowered or cleared floor take
+ * effect within this interval, while the in-memory snapshot keeps holding a
+ * floor that still applies. Real 429 and pool-threshold waits are not capped,
+ * and persisted deadlines merge with max, so this never shortens them.
+ */
+export const QUOTA_FLOOR_RECHECK_MS = 60_000;
+
+/**
+ * Per-account override of the pool-wide remaining-percent thresholds, resolved
+ * from the account's stored policy (`account min-remaining`). `undefined` slots
+ * fall back to the scheduler's configured pool threshold.
+ */
+export interface QuotaThresholdOverride {
+	primary?: number;
+	secondary?: number;
 }
 
 export interface QuotaSchedulerOptions {
@@ -71,6 +112,26 @@ function trustedResetWaitMs(
  */
 function clampInt(value: number, min: number, max: number): number {
 	return Math.max(min, Math.min(max, Math.floor(value)));
+}
+
+/**
+ * Effective threshold of a window an explicit per-account floor of 0 opted out
+ * of preemptive benching: `usedPercent >= 100 - threshold` can never hold, so
+ * only a real 429 benches that window. A pool-wide threshold of 0 still
+ * benches at 100% used.
+ */
+const WINDOW_OPTED_OUT = Number.NEGATIVE_INFINITY;
+
+/**
+ * Resolve one slot's effective remaining-percent threshold: a valid per-account
+ * override wins, anything else (absent, non-finite, out of range) falls back to
+ * the pool threshold so a malformed policy row can never disable benching.
+ */
+function resolveThresholdOverride(override: number | undefined, fallback: number): number {
+	if (typeof override !== "number" || !Number.isFinite(override)) return fallback;
+	if (override < 0 || override > 100) return fallback;
+	const threshold = Math.floor(override);
+	return threshold === 0 ? WINDOW_OPTED_OUT : threshold;
 }
 
 /**
@@ -177,34 +238,44 @@ export function readQuotaSchedulerSnapshot(headers: Headers, status: number, now
 }
 
 /**
- * Merge a newer partial quota frame with the previous observation. Streaming
- * quota frames often refresh usage without repeating window metadata; duration
- * and reset fields are window properties, so the last known values remain
- * authoritative until a frame explicitly replaces them.
+ * Merge partial frames by each window's usage timestamp. Retain measured
+ * usage through its original cache lifetime and retain the latest frame's
+ * status and retry metadata.
  */
-export function mergeQuotaSchedulerSnapshotWindows(
+export function mergeQuotaSchedulerSnapshotWindows<T extends QuotaSchedulerSnapshot>(
 	previous: QuotaSchedulerSnapshot | undefined,
-	current: QuotaSchedulerSnapshot,
-): QuotaSchedulerSnapshot {
+	current: T,
+): Omit<T, "primary" | "secondary"> & Pick<QuotaSchedulerSnapshot, "primary" | "secondary"> {
+	const previousFrameIsNewer = previous !== undefined && previous.updatedAt > current.updatedAt;
+	const latest = previousFrameIsNewer ? { ...current, ...previous } : current;
 	const mergeWindow = (
 		previousWindow: QuotaSchedulerWindow | undefined,
 		currentWindow: QuotaSchedulerWindow,
 	): QuotaSchedulerWindow => {
-		const previousResetAtMs = previousWindow?.resetAtMs;
-		const carryPreviousReset =
-			typeof previousResetAtMs === "number" &&
-			// Fresh usage without a reset timestamp belongs to the current
-			// window. An expired reset only remains useful as a staleness marker
-			// when the frame carried no usage replacement at all.
-			(currentWindow.usedPercent === undefined || previousResetAtMs > current.updatedAt);
+		const previousUsageAt = previousWindow?.usedPercent === undefined
+			? undefined : previousWindow.usageObservedAt ?? previous?.updatedAt;
+		const currentUsageAt = currentWindow.usedPercent === undefined
+			? undefined : currentWindow.usageObservedAt ?? current.updatedAt;
+		const usePrevious = previousUsageAt !== undefined &&
+			(currentUsageAt === undefined || previousUsageAt > currentUsageAt);
+		const usageWindow = usePrevious ? previousWindow : currentWindow;
+		const usageAt = usePrevious ? previousUsageAt : currentUsageAt;
+		const newerWindow = previousFrameIsNewer ? previousWindow : currentWindow;
+		const olderWindow = previousFrameIsNewer ? currentWindow : previousWindow;
+		const carryReset = olderWindow?.resetAtMs !== undefined &&
+			(usageAt === undefined || olderWindow.resetAtMs > usageAt);
+		const usable = usageAt !== undefined &&
+			latest.updatedAt - usageAt < RATE_LIMIT_CACHE_TTL_MS &&
+			(usageWindow?.resetAtMs === undefined || latest.updatedAt < usageWindow.resetAtMs);
 		return {
-			usedPercent: currentWindow.usedPercent ?? previousWindow?.usedPercent,
-			windowMinutes: currentWindow.windowMinutes ?? previousWindow?.windowMinutes,
-			resetAtMs: currentWindow.resetAtMs ?? (carryPreviousReset ? previousResetAtMs : undefined),
+			usedPercent: usable ? usageWindow?.usedPercent : undefined,
+			windowMinutes: newerWindow?.windowMinutes ?? olderWindow?.windowMinutes,
+			resetAtMs: newerWindow?.resetAtMs ?? (carryReset ? olderWindow?.resetAtMs : undefined),
+			...(usable && usageAt !== latest.updatedAt ? { usageObservedAt: usageAt } : {}),
 		};
 	};
 	return {
-		...current,
+		...latest,
 		primary: mergeWindow(previous?.primary, current.primary),
 		secondary: mergeWindow(previous?.secondary, current.secondary),
 	};
@@ -281,6 +352,35 @@ export class PreemptiveQuotaScheduler {
 		this.snapshots.set(key, snapshot);
 	}
 
+	updateFromObservation(key: string, fresh: QuotaSchedulerSnapshot): void {
+		this.update(key, mergeQuotaSchedulerSnapshotWindows(this.snapshots.get(key), fresh));
+	}
+
+	updateOrdinaryQuota(key: string, snapshot: QuotaSchedulerSnapshot): void {
+		const { primary, secondary, status, updatedAt } = snapshot;
+		const successful = status >= 200 && status < 300;
+		const measuredRejection = status === 429 &&
+			[primary, secondary].some((window) => Number.isFinite(window.usedPercent));
+		if (successful || measuredRejection) {
+			this.updateFromObservation(key, { status: 200, primary, secondary, updatedAt });
+		}
+	}
+
+	/**
+	 * Whether the account's explicit `min-remaining` floor is crossed for
+	 * `key`. A read supersedes cached usage for each window it reports
+	 * when its observation of that window is at least as recent.
+	 */
+	isHeldByAccountFloor(
+		key: string,
+		override: QuotaThresholdOverride,
+		now = Date.now(),
+		fresh?: QuotaSchedulerSnapshot,
+	): boolean {
+		if (fresh) this.updateFromObservation(key, fresh);
+		return this.getDeferral(key, now, override).accountFloorCrossed === true;
+	}
+
 	markRateLimited(key: string, retryAfterMs: number, now = Date.now()): void {
 		if (!key) return;
 		const waitMs = Number.isFinite(retryAfterMs) ? Math.max(0, Math.floor(retryAfterMs)) : 0;
@@ -299,61 +399,77 @@ export class PreemptiveQuotaScheduler {
 				quotaLeftPercentFromUsed(existingPrimary.usedPercent) === 0);
 		const existingPrimaryResetAtMs =
 			existingPrimaryIsRateLimit ? (existingPrimary?.resetAtMs ?? 0) : 0;
-		const nextResetAtMs = Math.max(existingPrimaryResetAtMs, now + waitMs);
+		const rateLimitedUntilMs = Math.max(
+			existingPrimaryResetAtMs,
+			existing?.rateLimitedUntilMs ?? 0,
+			now + waitMs,
+		);
+		const preserveUsageTime = (window: QuotaSchedulerWindow | undefined): QuotaSchedulerWindow => {
+			if (window?.usedPercent === undefined) return window ?? {};
+			return { ...window, usageObservedAt: window.usageObservedAt ?? existing?.updatedAt };
+		};
 		this.snapshots.set(key, {
 			status: 429,
-			primary: {
-				usedPercent: 100,
-				resetAtMs: nextResetAtMs,
-			},
-			secondary: existing?.secondary ? { ...existing.secondary } : {},
+			rateLimitedUntilMs,
+			primary: preserveUsageTime(existing?.primary),
+			secondary: preserveUsageTime(existing?.secondary),
 			updatedAt: Math.max(existing?.updatedAt ?? 0, now),
 		});
 	}
 
-	getDeferral(key: string, now = Date.now()): QuotaDeferralDecision {
+	getDeferral(
+		key: string,
+		now = Date.now(),
+		thresholdOverride?: QuotaThresholdOverride,
+		ordinaryQuotaKey?: string,
+	): QuotaDeferralDecision {
 		this.maybePrune(now);
 		if (!this.enabled) {
 			return { defer: false, waitMs: 0 };
 		}
 
-		const snapshot = this.snapshots.get(key);
-		if (!snapshot) return { defer: false, waitMs: 0 };
-		const cacheRemainingMs = snapshot.updatedAt + RATE_LIMIT_CACHE_TTL_MS - now;
-		if (cacheRemainingMs <= 0) {
-			this.snapshots.delete(key);
-			return { defer: false, waitMs: 0 };
-		}
+		const primaryThreshold = resolveThresholdOverride(
+			thresholdOverride?.primary,
+			this.primaryRemainingPercentThreshold,
+		);
+		const secondaryThreshold = resolveThresholdOverride(
+			thresholdOverride?.secondary,
+			this.secondaryRemainingPercentThreshold,
+		);
 
-		// For a 429 deferral, only count a window whose reset is genuinely a
-		// rate-limit / exhaustion window. A window carrying a healthy usedPercent
-		// (e.g. a weekly secondary at 30% from a prior 200 snapshot) is NOT the
-		// thing the 429 is about; folding its ~7d reset in would bench the account
-		// for the full deferral cap on a transient 429 (stress audit H4). A window
-		// with no usedPercent, or one that is exhausted, still counts.
-		const isRateLimitWindow = (window: {
-			usedPercent?: number;
-			resetAtMs?: number;
-		}): boolean => {
-			if (typeof window.usedPercent !== "number" || !Number.isFinite(window.usedPercent)) {
-				return true;
+		const recentSnapshot = (snapshotKey: string): QuotaSchedulerSnapshot | undefined => {
+			const snapshot = this.snapshots.get(snapshotKey);
+			if (snapshot && snapshot.updatedAt + RATE_LIMIT_CACHE_TTL_MS <= now) {
+				this.snapshots.delete(snapshotKey);
+				return undefined;
 			}
-			return quotaLeftPercentFromUsed(window.usedPercent) === 0;
+			return snapshot;
 		};
-		const waitCandidates = [snapshot.primary, snapshot.secondary]
-			.filter(isRateLimitWindow)
-			.map((window) => window.resetAtMs)
-			.filter((value): value is number => typeof value === "number" && Number.isFinite(value) && value > now)
-			.map((value) => value - now)
-			.filter((value) => value > 0);
-		const longestWait = waitCandidates.length > 0 ? Math.max(...waitCandidates) : 0;
-
-		if (snapshot.status === 429 && longestWait > 0) {
-			const bounded = Math.min(longestWait, this.maxDeferralMs, cacheRemainingMs);
-			if (bounded > 0) {
-				return { defer: true, waitMs: bounded, reason: "rate-limit" };
-			}
+		const modelSnapshot = recentSnapshot(key);
+		let rateLimit: QuotaDeferralDecision | undefined;
+		if (modelSnapshot?.status === 429) {
+			// Only the rejected model owns its retry deadline. Ignore healthy
+			// windows when inferring a deadline from a 429 observation.
+			const waitCandidates = [modelSnapshot.primary, modelSnapshot.secondary]
+				.filter((window) =>
+					now < (window.usageObservedAt ?? modelSnapshot.updatedAt) + RATE_LIMIT_CACHE_TTL_MS &&
+					(quotaLeftPercentFromUsed(window.usedPercent) ?? 0) === 0,
+				)
+				.map((window) => window.resetAtMs)
+				.filter((value): value is number => typeof value === "number" && Number.isFinite(value) && value > now)
+				.map((value) => value - now);
+			const longestWait = Math.max(0, ...waitCandidates, (modelSnapshot.rateLimitedUntilMs ?? now) - now);
+			const bounded = Math.min(longestWait, this.maxDeferralMs, modelSnapshot.updatedAt + RATE_LIMIT_CACHE_TTL_MS - now);
+			if (bounded > 0) rateLimit = { defer: true, waitMs: bounded, reason: "rate-limit" };
 		}
+
+		// Account floors use measured ordinary quota shared by models in one workspace.
+		const ordinarySnapshot = thresholdOverride && ordinaryQuotaKey ? recentSnapshot(ordinaryQuotaKey) : undefined;
+		const snapshot = ordinarySnapshot && modelSnapshot
+			? { ...mergeQuotaSchedulerSnapshotWindows(modelSnapshot, ordinarySnapshot), status: 200 }
+			: ordinarySnapshot ?? modelSnapshot;
+		if (!snapshot) return rateLimit ?? { defer: false, waitMs: 0 };
+		const cacheRemainingMs = snapshot.updatedAt + RATE_LIMIT_CACHE_TTL_MS - now;
 
 		// The primary/secondary slots describe ordering, not duration. Some
 		// weekly-only subscriptions report their 7d window in the primary slot,
@@ -364,52 +480,88 @@ export class PreemptiveQuotaScheduler {
 		const thresholdForWindow = (
 			window: QuotaSchedulerWindow,
 			slotThreshold: number,
+			thresholds: { primary: number; secondary: number },
 		): number => {
 			if (
 				typeof window.windowMinutes === "number" &&
 				Number.isFinite(window.windowMinutes) &&
 				window.windowMinutes >= 24 * 60
 			) {
-				return this.secondaryRemainingPercentThreshold;
+				return thresholds.secondary;
 			}
 			if (
 				typeof window.windowMinutes === "number" &&
 				Number.isFinite(window.windowMinutes) &&
 				window.windowMinutes > 0
 			) {
-				return this.primaryRemainingPercentThreshold;
+				return thresholds.primary;
 			}
 			return slotThreshold;
 		};
-		const primaryNearExhausted =
-			typeof snapshot.primary.usedPercent === "number" &&
-			Number.isFinite(snapshot.primary.usedPercent) &&
-			snapshot.primary.usedPercent >= 100 - thresholdForWindow(snapshot.primary, this.primaryRemainingPercentThreshold);
-		const secondaryNearExhausted =
-			typeof snapshot.secondary.usedPercent === "number" &&
-			Number.isFinite(snapshot.secondary.usedPercent) &&
-			snapshot.secondary.usedPercent >= 100 - thresholdForWindow(snapshot.secondary, this.secondaryRemainingPercentThreshold);
 		const getNearExhaustedWait = (window: QuotaSchedulerWindow): number => {
 			const trustedWait = trustedResetWaitMs(window, snapshot, now);
-			return trustedWait === null ? this.maxDeferralMs : trustedWait;
+			const observedAt = window.usageObservedAt ?? snapshot.updatedAt;
+			const usageRemainingMs = observedAt + RATE_LIMIT_CACHE_TTL_MS - now;
+			return Math.max(0, Math.min(trustedWait ?? this.maxDeferralMs, usageRemainingMs));
 		};
-		const nearExhaustedWait = Math.max(
-			primaryNearExhausted && snapshot.status !== 429
-				? getNearExhaustedWait(snapshot.primary)
-				: 0,
-			secondaryNearExhausted && snapshot.status !== 429
-				? getNearExhaustedWait(snapshot.secondary)
-				: 0,
-		);
+		const nearExhaustedWaitFor = (primary: number, secondary: number): number => {
+			if (snapshot.status === 429 && !thresholdOverride) return 0;
+			const thresholds = { primary, secondary };
+			const primaryNearExhausted =
+				typeof snapshot.primary.usedPercent === "number" &&
+				Number.isFinite(snapshot.primary.usedPercent) &&
+				snapshot.primary.usedPercent >= 100 - thresholdForWindow(snapshot.primary, primary, thresholds);
+			const secondaryNearExhausted =
+				typeof snapshot.secondary.usedPercent === "number" &&
+				Number.isFinite(snapshot.secondary.usedPercent) &&
+				snapshot.secondary.usedPercent >= 100 - thresholdForWindow(snapshot.secondary, secondary, thresholds);
+			return Math.max(
+				primaryNearExhausted ? getNearExhaustedWait(snapshot.primary) : 0,
+				secondaryNearExhausted ? getNearExhaustedWait(snapshot.secondary) : 0,
+			);
+		};
+		const nearExhaustedWait = nearExhaustedWaitFor(primaryThreshold, secondaryThreshold);
 		if (nearExhaustedWait > 0) {
+			// Floor-only means the deferral disappears once the overrides stop
+			// raising thresholds above the pool's. Cap each pool threshold at the
+			// effective one, so a window an override lowered or opted out (0) does
+			// not count as an independent pool block.
+			const poolWait =
+				thresholdOverride === undefined
+					? nearExhaustedWait
+					: nearExhaustedWaitFor(
+						Math.min(this.primaryRemainingPercentThreshold, primaryThreshold),
+						Math.min(this.secondaryRemainingPercentThreshold, secondaryThreshold),
+					);
+			const accountFloor = thresholdOverride !== undefined && poolWait === 0;
+			// Crossed means a window passes its own explicit floor; windows
+			// without one (or opted out with 0) are ignored here.
+			const accountFloorCrossed =
+				accountFloor ||
+				(thresholdOverride !== undefined &&
+					nearExhaustedWaitFor(
+						resolveThresholdOverride(thresholdOverride.primary, WINDOW_OPTED_OUT),
+						resolveThresholdOverride(thresholdOverride.secondary, WINDOW_OPTED_OUT),
+					) > 0);
+			if (rateLimit) return accountFloorCrossed ? { ...rateLimit, accountFloorCrossed: true } : rateLimit;
+			// The pool's own block keeps its full wait; whatever the floors add on
+			// top is capped so a lowered or cleared floor is re-checked soon (e.g.
+			// a weekly pool block ending in seconds next to a 5h floor ending in
+			// an hour must not persist the hour).
+			const waitMs = Math.min(
+				Math.max(poolWait, Math.min(nearExhaustedWait, QUOTA_FLOOR_RECHECK_MS)),
+				cacheRemainingMs,
+			);
 			return {
 				defer: true,
-				waitMs: Math.min(nearExhaustedWait, cacheRemainingMs),
+				waitMs,
 				reason: "quota-near-exhaustion",
+				...(accountFloor ? { accountFloor: true as const } : {}),
+				...(accountFloorCrossed ? { accountFloorCrossed: true as const } : {}),
 			};
 		}
 
-		return { defer: false, waitMs: 0 };
+		return rateLimit ?? { defer: false, waitMs: 0 };
 	}
 
 	/**
@@ -441,8 +593,17 @@ export class PreemptiveQuotaScheduler {
 	prune(now = Date.now()): number {
 		let removed = 0;
 		for (const [key, snapshot] of this.snapshots.entries()) {
-			const latestReset = Math.max(snapshot.primary.resetAtMs ?? 0, snapshot.secondary.resetAtMs ?? 0);
-			if (latestReset > 0 && latestReset <= now) {
+			const latestReset = Math.max(
+				snapshot.primary.resetAtMs ?? 0,
+				snapshot.secondary.resetAtMs ?? 0,
+				snapshot.rateLimitedUntilMs ?? 0,
+			);
+			const hasUsageWithoutReset = [snapshot.primary, snapshot.secondary].some((window) =>
+				window.usedPercent !== undefined && window.resetAtMs === undefined &&
+				(window.usageObservedAt ?? snapshot.updatedAt) + RATE_LIMIT_CACHE_TTL_MS > now,
+			);
+			if (snapshot.updatedAt + RATE_LIMIT_CACHE_TTL_MS <= now ||
+				(latestReset > 0 && latestReset <= now && !hasUsageWithoutReset)) {
 				this.snapshots.delete(key);
 				removed += 1;
 			}

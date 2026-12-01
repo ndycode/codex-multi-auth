@@ -28,6 +28,7 @@ import { tool } from "@codex-ai/plugin/tool";
 import type { Auth } from "@codex-ai/sdk";
 import {
 	AccountManager,
+	type ManagedAccount,
 	extractAccountEmail,
 	extractAccountId,
 	formatAccountLabel,
@@ -114,6 +115,7 @@ import {
 	CODEX_BASE_URL,
 	DUMMY_API_KEY,
 	LOG_STAGES,
+	LUNA_RESERVE_MODEL,
 	PLUGIN_NAME,
 	PROVIDER_ID,
 } from "./lib/constants.js";
@@ -303,6 +305,7 @@ import {
 import { verifyRuntimeFlaggedAccounts } from "./lib/runtime/verify-flagged.js";
 import { SessionAffinityStore } from "./lib/session-affinity.js";
 import { clearAccountsAndCredentialSidecars } from "./lib/storage/credential-sidecars.js";
+import { getAccountIdentityKey } from "./lib/storage/identity.js";
 import { registerCleanup } from "./lib/shutdown.js";
 import {
 	type AccountStorageV3,
@@ -1112,14 +1115,47 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 								runtimeMetrics.lastRequestAt = Date.now();
 								syncRuntimeObservability(requestTraceId);
 								let runtimePolicyDecision: RuntimePolicyDecision | null = null;
-								try {
-									const runtimePolicyState = await loadRuntimePolicyState();
-									runtimePolicyDecision = await evaluateRuntimePolicy({
-										state: runtimePolicyState,
-										accounts: accountManager.getAccountsSnapshot(),
+								let runtimePolicyState: Awaited<
+									ReturnType<typeof loadRuntimePolicyState>
+								> | null = null;
+								const accountPolicyIdentity = (account: ManagedAccount) =>
+									account.recordId?.trim() || getAccountIdentityKey(account);
+								let policyIndexByAccount = new Map<ManagedAccount, number>();
+								let policyIndexByIdentity = new Map<string, number>();
+								const accountPolicyIndex = (account: ManagedAccount): number | undefined => {
+									// Refresh can enrich a legacy identity on a live account. A reload
+									// creates new objects, so also remember stable account identities.
+									const liveIndex = policyIndexByAccount.get(account);
+									if (liveIndex !== undefined) return liveIndex;
+									const identity = accountPolicyIdentity(account);
+									return identity === undefined ? undefined : policyIndexByIdentity.get(identity);
+								};
+								const evaluateAccountPolicy = async (
+									state: Awaited<ReturnType<typeof loadRuntimePolicyState>>,
+								): Promise<RuntimePolicyDecision> => {
+									const snapshots = accountManager.getAccountsSnapshot();
+									const accountIndexes = new Map<ManagedAccount, number>();
+									const identityIndexes = new Map<string, number>();
+									for (const account of snapshots) {
+										const { index } = account;
+										const live = accountManager.getAccountByIndex?.(index) ?? account;
+										accountIndexes.set(live, index);
+										const identity = accountPolicyIdentity(account);
+										if (identity !== undefined) identityIndexes.set(identity, index);
+									}
+									const decision = await evaluateRuntimePolicy({
+										state,
+										accounts: snapshots,
 										model: model ?? null,
 										capabilityPolicy: capabilityPolicyStore,
 									});
+									policyIndexByAccount = accountIndexes;
+									policyIndexByIdentity = identityIndexes;
+									return decision;
+								};
+								try {
+									runtimePolicyState = await loadRuntimePolicyState();
+									runtimePolicyDecision = await evaluateAccountPolicy(runtimePolicyState);
 								} catch {
 									logWarn("Runtime policy evaluation failed; request blocked.");
 								}
@@ -1136,7 +1172,7 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 									statusCode: null,
 									errorCode: "plugin_host_request_failed",
 								};
-								if (!runtimePolicyDecision) {
+								const runtimePolicyUnavailable = (): Response => {
 									runtimeMetrics.failedRequests += 1;
 									runtimeMetrics.lastError = "Runtime policy unavailable";
 									syncRuntimeObservability(requestTraceId);
@@ -1157,34 +1193,58 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 											headers: { "content-type": "application/json; charset=utf-8" },
 										},
 									);
+								};
+								if (!runtimePolicyDecision) {
+									return runtimePolicyUnavailable();
 								}
-								if (runtimePolicyDecision && !runtimePolicyDecision.allowed) {
+								const runtimePolicyBlocked = (
+									decision: RuntimePolicyDecision,
+								): Response => {
 									runtimeMetrics.failedRequests += 1;
 									runtimeMetrics.lastError = "Runtime policy blocked request";
 									syncRuntimeObservability(requestTraceId);
 									usageCompletion = {
 										outcome: "blocked",
-										statusCode: runtimePolicyDecision.statusCode,
-										errorCode: runtimePolicyDecision.errorCode,
+										statusCode: decision.statusCode,
+										errorCode: decision.errorCode,
 									};
 									return new Response(
 										JSON.stringify({
 											error: {
 												message: "Runtime policy blocked this local request.",
-												code:
-													runtimePolicyDecision.errorCode ??
-													"policy_blocked",
-												reasons: runtimePolicyDecision.reasons,
+												code: decision.errorCode ?? "policy_blocked",
+												reasons: decision.reasons,
 											},
 										}),
 										{
-											status: runtimePolicyDecision.statusCode,
+											status: decision.statusCode,
 											headers: {
 												"content-type": "application/json; charset=utf-8",
 											},
 										},
 									);
+								};
+								if (runtimePolicyDecision && !runtimePolicyDecision.allowed) {
+									return runtimePolicyBlocked(runtimePolicyDecision);
 								}
+
+								// `min-remaining` floor for an account, read through the current
+								// (possibly re-evaluated) decision. Luna Reserve is metered
+								// separately, so floors on ordinary quota never hold it, as in
+								// the runtime proxy.
+								const quotaFloorFor = (index: number | undefined) =>
+									model === LUNA_RESERVE_MODEL || index === undefined
+										? undefined
+										: runtimePolicyDecision?.quotaFloorByAccount?.[index];
+
+								const ordinaryQuotaKey = (accountKey: string) => `${accountKey}:ordinary-quota`;
+								const getAccountQuotaDeferral = (accountKey: string, policyIndex: number | undefined) =>
+									preemptiveQuotaScheduler.getDeferral(
+										`${accountKey}:${model ?? modelFamily}`,
+										Date.now(),
+										quotaFloorFor(policyIndex),
+										ordinaryQuotaKey(accountKey),
+									);
 
 								// This host cannot prove ordinary capacity and permitted reset
 								// recovery are exhausted, so emergency accounts stay reserved.
@@ -1192,6 +1252,10 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 									...(runtimePolicyDecision?.blockedAccountIndexes ?? []),
 									...(runtimePolicyDecision?.emergencyAccountIndexes ?? []),
 								]);
+								const isBlockedAccount = (account: ManagedAccount): boolean => {
+									const index = accountPolicyIndex(account);
+									return index !== undefined && blockedAccountIndexes.has(index);
+								};
 								const abortSignal = requestInit?.signal ?? init?.signal ?? null;
 								const sleep = createAbortableSleep(abortSignal);
 								const poolCooldownRemainingMs =
@@ -1303,42 +1367,18 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 									let retryNextAccountBeforeFallback = false;
 									let usedPreferredSessionAccount = false;
 									const capabilityBoostByAccount: Record<number, number> = {};
-									type AccountSnapshotCandidate = {
-										index: number;
-										accountId?: string;
-										email?: string;
-									};
-									const accountSnapshotSource = accountManager as {
-										getAccountsSnapshot?: () => AccountSnapshotCandidate[];
-										getAccountByIndex?: (
-											index: number,
-										) => AccountSnapshotCandidate | null;
-									};
-									const accountSnapshotList =
-										typeof accountSnapshotSource.getAccountsSnapshot ===
-										"function"
-											? (accountSnapshotSource.getAccountsSnapshot() ?? [])
-											: [];
-									if (
-										accountSnapshotList.length === 0 &&
-										typeof accountSnapshotSource.getAccountByIndex ===
-											"function"
-									) {
-										for (
-											let accountSnapshotIndex = 0;
-											accountSnapshotIndex < accountCount;
-											accountSnapshotIndex += 1
-										) {
-											const candidate =
-												accountSnapshotSource.getAccountByIndex(
-													accountSnapshotIndex,
-												);
-											if (candidate) {
-												accountSnapshotList.push(candidate);
-											}
+									const readAccountSnapshots = (): ManagedAccount[] => {
+										const snapshots = accountManager.getAccountsSnapshot?.() ?? [];
+										if (snapshots.length > 0) return snapshots;
+
+										const count = accountManager.getAccountCount();
+										for (let index = 0; index < count; index += 1) {
+											const candidate = accountManager.getAccountByIndex?.(index);
+											if (candidate) snapshots.push(candidate);
 										}
-									}
-									for (const candidate of accountSnapshotList) {
+										return snapshots;
+									};
+									for (const candidate of readAccountSnapshots()) {
 										const accountKey = resolveEntitlementAccountKey(candidate);
 										capabilityBoostByAccount[candidate.index] =
 											capabilityPolicyStore.getBoost(
@@ -1369,14 +1409,12 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 													preferredSessionAccountIndex,
 													modelFamily,
 													model,
-												) &&
-												!blockedAccountIndexes.has(
-													preferredSessionAccountIndex,
 												)
 											) {
 												account = accountManager.getAccountByIndex(
 													preferredSessionAccountIndex,
 												);
+												if (account && isBlockedAccount(account)) account = null;
 												if (account) {
 													account.lastUsed = Date.now();
 													accountManager.markSwitched(
@@ -1391,13 +1429,17 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 										}
 
 										if (!account) {
+											// The selector needs live indexes for the accounts blocked by policy.
+											const liveBlockedAccountIndexes = blockedAccountIndexes.size === 0
+												? blockedAccountIndexes
+												: new Set(readAccountSnapshots().filter(isBlockedAccount).map((candidate) => candidate.index));
 											account = accountManager.getCurrentOrNextForFamilyHybrid(
 												modelFamily,
 												model,
 												{
 													pidOffsetEnabled,
 													scoreBoostByAccount: capabilityBoostByAccount,
-													blockedAccountIndexes,
+													blockedAccountIndexes: liveBlockedAccountIndexes,
 												},
 											);
 										}
@@ -1405,7 +1447,7 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 											break;
 										}
 										attempted.add(account.index);
-										if (blockedAccountIndexes.has(account.index)) {
+										if (isBlockedAccount(account)) {
 											continue;
 										}
 										// Log account selection for debugging rotation
@@ -1488,6 +1530,31 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 												accountManager.removeAccount(account);
 												sessionAffinityStore?.reindexAfterRemoval(removedIndex);
 												accountManager.saveToDiskDebounced();
+												// Removal renumbers the survivors, so index-keyed policy
+												// entries (blocks, emergency reserves, quota floors) must
+												// be rebuilt for the remaining accounts.
+												if (runtimePolicyState) {
+													try {
+														const reevaluated = await evaluateAccountPolicy(runtimePolicyState);
+														runtimePolicyDecision = reevaluated;
+														// A concurrent request can exhaust a budget meanwhile.
+														if (!reevaluated.allowed) {
+															return runtimePolicyBlocked(reevaluated);
+														}
+														blockedAccountIndexes.clear();
+														for (const index of [
+															...reevaluated.blockedAccountIndexes,
+															...(reevaluated.emergencyAccountIndexes ?? []),
+														]) {
+															blockedAccountIndexes.add(index);
+														}
+													} catch {
+														logWarn(
+															"Runtime policy evaluation failed after account removal; request blocked.",
+														);
+														return runtimePolicyUnavailable();
+													}
+												}
 												await showRuntimeToast(
 													client,
 													`Removed ${accountLabel} after ${failures} consecutive auth failures. Run 'codex-multi-auth login' to re-add.`,
@@ -1598,6 +1665,34 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 												promptCacheKey: effectivePromptCacheKey,
 											},
 										);
+										const quotaScheduleKey = `${entitlementAccountKey}:${model ?? modelFamily}`;
+										const capabilityModelKey = model ?? modelFamily;
+										// Honor the account's `min-remaining` floor here too, not just
+										// in the runtime proxy. Check before compaction: its `/compact`
+										// request already spends this account's quota.
+										const quotaDeferral = getAccountQuotaDeferral(entitlementAccountKey, accountPolicyIndex(account));
+										if (quotaDeferral.defer && quotaDeferral.waitMs > 0) {
+											accountManager.markRateLimitedWithReason(
+												account,
+												quotaDeferral.waitMs,
+												modelFamily,
+												"quota",
+												model,
+											);
+											// A floor-only bench is a reserve on a healthy account,
+											// not a rate limit: keep its health score intact.
+											if (quotaDeferral.accountFloor !== true) {
+												accountManager.recordRateLimit(
+													account,
+													modelFamily,
+													model,
+												);
+											}
+											runtimeMetrics.accountRotations++;
+											runtimeMetrics.lastError = `Preemptive quota deferral for account ${account.index + 1}`;
+											accountManager.saveToDiskDebounced();
+											continue;
+										}
 										if (transformedBody && pendingFastSessionInputTrim) {
 											const activeFastSessionInputTrim =
 												pendingFastSessionInputTrim;
@@ -1631,28 +1726,6 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 												};
 											}
 										}
-										const quotaScheduleKey = `${entitlementAccountKey}:${model ?? modelFamily}`;
-										const capabilityModelKey = model ?? modelFamily;
-										const quotaDeferral =
-											preemptiveQuotaScheduler.getDeferral(quotaScheduleKey);
-										if (quotaDeferral.defer && quotaDeferral.waitMs > 0) {
-											accountManager.markRateLimitedWithReason(
-												account,
-												quotaDeferral.waitMs,
-												modelFamily,
-												"quota",
-												model,
-											);
-											accountManager.recordRateLimit(
-												account,
-												modelFamily,
-												model,
-											);
-											runtimeMetrics.accountRotations++;
-											runtimeMetrics.lastError = `Preemptive quota deferral for account ${account.index + 1}`;
-											accountManager.saveToDiskDebounced();
-											continue;
-										}
 
 										// Consume a token before making the request for proactive rate limiting
 										const tokenConsumed = accountManager.consumeToken(
@@ -1678,7 +1751,29 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 										let shortRateLimitRetryCount = 0;
 										let successAccountForResponse = account;
 										let successEntitlementAccountKey = entitlementAccountKey;
+										let isSameAccountRetry = false;
 										while (true) {
+											// A same-account retry follows a response that may have
+											// shown this account crossing its `min-remaining` floor.
+											// Rotate instead of spending the reserve. Only a crossed
+											// floor counts here: short 429 retries are deliberate.
+											if (isSameAccountRetry) {
+												const retryFloorDeferral = getAccountQuotaDeferral(entitlementAccountKey, accountPolicyIndex(account));
+												if (retryFloorDeferral.accountFloorCrossed === true) {
+													accountManager.markRateLimitedWithReason(
+														account,
+														retryFloorDeferral.waitMs,
+														modelFamily,
+														"quota",
+														model,
+													);
+													accountManager.saveToDiskDebounced();
+													runtimeMetrics.accountRotations++;
+													runtimeMetrics.lastError = `Preemptive quota deferral for account ${account.index + 1}`;
+													break;
+												}
+											}
+											isSameAccountRetry = true;
 											if (
 												!tryConsumeOutboundRequestAttempt(
 													"primary",
@@ -1851,10 +1946,10 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 												response.status,
 											);
 											if (quotaSnapshot) {
-												preemptiveQuotaScheduler.update(
-													quotaScheduleKey,
-													quotaSnapshot,
-												);
+												preemptiveQuotaScheduler.update(quotaScheduleKey, quotaSnapshot);
+												if (model !== LUNA_RESERVE_MODEL) {
+													preemptiveQuotaScheduler.updateOrdinaryQuota(ordinaryQuotaKey(entitlementAccountKey), quotaSnapshot);
+												}
 											}
 
 											if (!response.ok) {
@@ -2464,22 +2559,38 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 											runtimeMetrics.cumulativeLatencyMs += fetchLatencyMs;
 											let responseForSuccess = response;
 											if (isStreaming) {
+												// The order keeps a single alternate, so drop alternates
+												// already held by a quota deferral (or `min-remaining`
+												// floor) first: a held one must not crowd out a healthy one.
+												// The failover callback re-checks each candidate it dispatches.
+												const primaryIdentity = accountPolicyIdentity(account);
+												const buildStreamFallbackCandidates = (): ManagedAccount[] => {
+													const liveByIndex = new Map<number, ManagedAccount>();
+													const eligible = readAccountSnapshots().filter((snapshot) => {
+														const candidate = accountManager.getAccountByIndex?.(snapshot.index);
+														if (!candidate) return false;
+														// Policy indexes belong to the pool at evaluation time.
+														// Record identity survives renumbering and manager reloads.
+														const policyIndex = accountPolicyIndex(candidate);
+														if (policyIndex === undefined || blockedAccountIndexes.has(policyIndex)) return false;
+														if (accountPolicyIdentity(candidate) !== primaryIdentity) {
+															const deferral = getAccountQuotaDeferral(resolveEntitlementAccountKey(snapshot), policyIndex);
+															if (deferral.defer && deferral.waitMs > 0) return false;
+														}
+														liveByIndex.set(snapshot.index, candidate);
+														return true;
+													});
+													const primaryIndex = eligible.find(
+														(candidate) => accountPolicyIdentity(candidate) === primaryIdentity,
+													)?.index ?? -1;
+													return buildAdaptiveStreamFailoverCandidateOrder(primaryIndex, eligible)
+														.flatMap((index) => {
+															const candidate = liveByIndex.get(index);
+															return candidate ? [candidate] : [];
+														});
+												};
 												const streamFallbackCandidateOrder =
-													buildAdaptiveStreamFailoverCandidateOrder(
-														account.index,
-														accountSnapshotList.filter(
-															(candidate) => !blockedAccountIndexes.has(candidate.index),
-														) as Array<
-															Pick<
-																import("./lib/accounts.js").ManagedAccount,
-																| "index"
-																| "lastUsed"
-																| "enabled"
-																| "coolingDownUntil"
-																| "rateLimitResetTimes"
-															>
-														>,
-													);
+													buildStreamFallbackCandidates().map((candidate) => candidate.index);
 												runtimeMetrics.lastStreamFailoverCandidateCount =
 													streamFallbackCandidateOrder.length;
 												runtimeMetrics.streamFailoverCandidatesConsidered +=
@@ -2499,14 +2610,18 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 														}
 														runtimeMetrics.streamFailoverAttempts += 1;
 
-														for (const candidateIndex of streamFallbackCandidateOrder) {
-															if (abortSignal?.aborted) {
+														const failoverManager = accountManager;
+														for (const fallbackAccount of buildStreamFallbackCandidates()) {
+															if (abortSignal?.aborted || accountManager !== failoverManager) {
 																return null;
 															}
+															const policyIndex = accountPolicyIndex(fallbackAccount);
 															if (
-																	blockedAccountIndexes.has(candidateIndex) ||
-																!accountManager.isAccountAvailableForFamily(
-																	candidateIndex,
+																policyIndex === undefined ||
+																blockedAccountIndexes.has(policyIndex) ||
+																failoverManager.getAccountByIndex(fallbackAccount.index) !== fallbackAccount ||
+																!failoverManager.isAccountAvailableForFamily(
+																	fallbackAccount.index,
 																	modelFamily,
 																	model,
 																)
@@ -2514,13 +2629,7 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 																continue;
 															}
 
-															const fallbackAccount =
-																accountManager.getAccountByIndex(
-																	candidateIndex,
-																);
-															if (!fallbackAccount) continue;
-
-															let fallbackAuth = accountManager.toAuthDetails(
+															let fallbackAuth = failoverManager.toAuthDetails(
 																fallbackAccount,
 															) as OAuthAuthDetails;
 															try {
@@ -2536,7 +2645,7 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 																		fallbackAuth,
 																		client,
 																	)) as OAuthAuthDetails;
-																	await accountManager.commitRefreshedAuth(
+																	await failoverManager.commitRefreshedAuth(
 																		fallbackAccount,
 																		fallbackAuth,
 																	);
@@ -2551,6 +2660,10 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 																				: String(refreshError),
 																	},
 																);
+																continue;
+															}
+
+															if (accountManager !== failoverManager || failoverManager.getAccountByIndex(fallbackAccount.index) !== fallbackAccount) {
 																continue;
 															}
 
@@ -2600,6 +2713,18 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 																);
 																continue;
 															}
+															// Failover dispatches directly, so apply the same
+															// quota deferral (and `min-remaining` floor) as the
+															// normal selection path before spending this account.
+															const fallbackQuotaDeferral = getAccountQuotaDeferral(fallbackEntitlementAccountKey, policyIndex);
+															if (
+																fallbackQuotaDeferral.defer &&
+																fallbackQuotaDeferral.waitMs > 0
+															) {
+																runtimeMetrics.accountRotations++;
+																runtimeMetrics.lastError = `Preemptive quota deferral for account ${fallbackAccount.index + 1}`;
+																continue;
+															}
 
 															if (
 																!tryConsumeOutboundRequestAttempt(
@@ -2610,7 +2735,7 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 																return null;
 															}
 															if (
-																!accountManager.consumeToken(
+																!failoverManager.consumeToken(
 																	fallbackAccount,
 																	modelFamily,
 																	model,
@@ -2688,6 +2813,12 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 																		`${fallbackEntitlementAccountKey}:${model ?? modelFamily}`,
 																		fallbackSnapshot,
 																	);
+																	if (model !== LUNA_RESERVE_MODEL) {
+																		preemptiveQuotaScheduler.updateOrdinaryQuota(
+																			ordinaryQuotaKey(fallbackEntitlementAccountKey),
+																			fallbackSnapshot,
+																		);
+																	}
 																}
 																if (!fallbackResponse.ok) {
 																	const {
@@ -2719,21 +2850,21 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 																			`${fallbackEntitlementAccountKey}:${model ?? modelFamily}`,
 																			cooldownMs,
 																		);
-																		accountManager.markRateLimitedWithReason(
+																		failoverManager.markRateLimitedWithReason(
 																			fallbackAccount,
 																			cooldownMs,
 																			modelFamily,
 																			"quota",
 																			model,
 																		);
-																		accountManager.recordRateLimit(
+																		failoverManager.recordRateLimit(
 																			fallbackAccount,
 																			modelFamily,
 																			model,
 																		);
-																		accountManager.saveToDiskDebounced();
+																		failoverManager.saveToDiskDebounced();
 																	} else {
-																		accountManager.recordFailure(
+																		failoverManager.recordFailure(
 																			fallbackAccount,
 																			modelFamily,
 																			model,
@@ -2750,7 +2881,7 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 																successEntitlementAccountKey =
 																	fallbackEntitlementAccountKey;
 																runtimeMetrics.streamFailoverRecoveries += 1;
-																if (fallbackAccount.index !== account.index) {
+																if (accountPolicyIdentity(fallbackAccount) !== primaryIdentity) {
 																	runtimeMetrics.streamFailoverCrossAccountRecoveries += 1;
 																	runtimeMetrics.accountRotations += 1;
 																	if (!responseContinuationEnabled) {
@@ -2769,12 +2900,12 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 																);
 																return fallbackResponse;
 															} catch (streamFailoverError) {
-																accountManager.refundToken(
+																failoverManager.refundToken(
 																	fallbackAccount,
 																	modelFamily,
 																	model,
 																);
-																accountManager.recordFailure(
+																failoverManager.recordFailure(
 																	fallbackAccount,
 																	modelFamily,
 																	model,

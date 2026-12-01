@@ -4,6 +4,7 @@ import { getTokenTracker } from "../lib/rotation.js";
 import { currentRejectionSequence, getRuntimeTrackerKey, AccountManager, resetRejectionSequenceForTests } from "../lib/accounts.js";
 import { ConfirmedResetReconciler, settleReceiptBaselines } from "../lib/runtime/confirmed-reset-reconciler.js";
 import { workspaceModelScopes } from "../lib/runtime/workspace-model-scopes.js";
+import { mergeQuotaSchedulerSnapshotWindows, PreemptiveQuotaScheduler } from "../lib/preemptive-quota-scheduler.js";
 import type { ResetSnapshot } from "../lib/runtime/reset-credits.js";
 
 beforeEach(() => {
@@ -42,6 +43,108 @@ it("rechecks an old receipt after restart and clears only the ordinary family bl
 	expect(await f.run()).toBe(true);
 	expect(f.account.rateLimitResetTimes).toEqual({"codex:other-model":f.args.now() + 300_000});
 	expect(f.args.read).toHaveBeenCalledTimes(1);
+	expect(f.args.clearQuotaScheduler).toHaveBeenCalledTimes(1);
+});
+
+it("keeps a min-remaining floor bench when the receipt's fresh read still crosses the floor", async () => {
+	const f = fixture();
+	const deadlines = {...f.account.rateLimitResetTimes};
+	// e.g. a reset that restored the 5-hour window but left a weekly floor crossed.
+	const holdsQuotaFloor = vi.fn(() => true);
+	expect(await f.reconciler.reconcile({...f.args, holdsQuotaFloor})).toBe(false);
+	expect(holdsQuotaFloor).toHaveBeenCalledWith(expect.objectContaining({ordinaryUsageAllowed:true, primary:expect.objectContaining({usedPercent:0})}));
+	expect(f.account.rateLimitResetTimes).toEqual(deadlines);
+	expect(f.args.clearQuotaScheduler).not.toHaveBeenCalled();
+});
+
+it("keeps omitted weekly usage when a partial reset read is followed by a partial stream update", async () => {
+	const f = fixture();
+	const scheduler = new PreemptiveQuotaScheduler();
+	const key = JSON.stringify([f.args.scope.id, f.args.model]);
+	const now = f.args.now();
+	const floor = { secondary: 30 };
+	const previous = {
+		model: f.args.model,
+		status: 200,
+		primary: { usedPercent: 100 },
+		secondary: { usedPercent: 75, windowMinutes: 10_080, resetAtMs: now + 300_000 },
+		updatedAt: now - 1_000,
+	};
+	f.args.observations.set(key, previous);
+	scheduler.update(key, previous);
+
+	expect(await f.reconciler.reconcile({
+		...f.args,
+		holdsQuotaFloor: (fresh) => scheduler.isHeldByAccountFloor(key, floor, now, fresh),
+	})).toBe(false);
+
+	const streamUpdate = {
+		status: 200,
+		primary: { usedPercent: 5 },
+		secondary: {},
+		updatedAt: now + 1_000,
+	};
+	const merged = mergeQuotaSchedulerSnapshotWindows(f.args.observations.get(key), streamUpdate);
+	scheduler.update(key, merged);
+	expect(merged.secondary).toMatchObject({ usedPercent: 75, usageObservedAt: previous.updatedAt });
+	expect(scheduler.isHeldByAccountFloor(key, floor, streamUpdate.updatedAt)).toBe(true);
+
+	const replenished = mergeQuotaSchedulerSnapshotWindows(merged, {
+		...streamUpdate,
+		secondary: { usedPercent: 0 },
+		updatedAt: now + 2_000,
+	});
+	scheduler.update(key, replenished);
+	expect(scheduler.isHeldByAccountFloor(key, floor, replenished.updatedAt)).toBe(false);
+});
+
+it("does not overwrite a newer weekly observation with a delayed receipt read", async () => {
+	const f = fixture();
+	const scheduler = new PreemptiveQuotaScheduler();
+	const key = JSON.stringify([f.args.scope.id, f.args.model]);
+	const floor = { secondary: 30 };
+	let now = f.args.now();
+	const previous = {
+		model: f.args.model,
+		status: 200,
+		primary: { usedPercent: 5 },
+		secondary: { usedPercent: 75 },
+		updatedAt: now + 1_000,
+	};
+	const read = async () => {
+		f.args.observations.set(key, previous);
+		scheduler.update(key, previous);
+		now += 2_000;
+		return { ...f.snapshot, secondary: { usedPercent: 0 } };
+	};
+
+	expect(await f.reconciler.reconcile({
+		...f.args,
+		read,
+		now: () => now,
+		holdsQuotaFloor: (fresh) => scheduler.isHeldByAccountFloor(key, floor, now, fresh),
+	})).toBe(false);
+
+	const streamUpdate = { ...previous, updatedAt: now, secondary: {} };
+	scheduler.update(key, mergeQuotaSchedulerSnapshotWindows(f.args.observations.get(key), streamUpdate));
+	expect(scheduler.isHeldByAccountFloor(key, floor, now)).toBe(true);
+});
+
+it("rechecks a floor-held receipt so clearing the floor releases the account", async () => {
+	const f = fixture();
+	let clock = f.args.now();
+	let floorHeld = true;
+	const args = {
+		...f.args,
+		now: () => clock,
+		read: vi.fn(async () => ({...f.snapshot, updatedAt: clock})),
+		holdsQuotaFloor: () => floorHeld,
+	};
+	expect(await f.reconciler.reconcile(args)).toBe(false);
+	// The floor is cleared; the held verdict is not reused past the re-check interval.
+	floorHeld = false;
+	clock += 61_000;
+	expect(await f.reconciler.reconcile(args)).toBe(true);
 	expect(f.args.clearQuotaScheduler).toHaveBeenCalledTimes(1);
 });
 

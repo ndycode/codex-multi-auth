@@ -368,6 +368,7 @@ codex-multi-auth account weight <index> <0..10>
 codex-multi-auth account priority <index> <0..9>
 codex-multi-auth account auto-prime <index> on|off
 codex-multi-auth account emergency-only <index> on|off
+codex-multi-auth account min-remaining <index> <off|0..100> [--weekly <off|0..100>]
 codex-multi-auth account pause|unpause|drain|undrain <index>
 codex-multi-auth account note <index> <text>        # ≤500 chars
 codex-multi-auth account policy list [--json]
@@ -389,6 +390,34 @@ codex-multi-auth account policy list [--json]
   at `1`, sequential mode keeps the healthy active cursor.
 - `tag` values normalize to lowercase filesystem-safe labels and interact with
   routing-profile preferred/avoid tags.
+- `min-remaining` keeps a quota reserve on one account: the runtime benches it
+  once the observed remaining percent of the 5-hour window drops to the given
+  value, instead of the pool-wide preemptive threshold
+  (`preemptiveQuotaRemainingPercent5h`, default 5). The account still
+  participates fully in rotation above its floor, so this reserves headroom on
+  a shared account without removing it from the pool. `--weekly` floors the
+  7-day window the same way (`minRemainingPercent7d`); `off` clears a floor and
+  inherits the pool default again. Windows are matched by their reported
+  duration, so on weekly-only plans (which report the 7-day window first) only
+  `--weekly` has an effect. Floor 0 opts that window out of preemptive
+  benching, even at 100% used; the account then benches only on a real 429. Floors
+  apply wherever the preemptive quota scheduler is active — including native
+  app binds, where the pool-wide threshold defaults to off and a fresh native
+  usage permission does not lift a floor. Transcription and the separately
+  metered Luna Reserve model are not held by floors. Setting preemptive quota
+  off pool-wide (`CODEX_AUTH_PREEMPTIVE_QUOTA_ENABLED=0`) also disables floors.
+- Floors are best-effort, not a hard cap. Usage is observed from response
+  headers, so the request that crosses the floor still lands. Observed usage
+  is remembered for at most an hour; after that the proxy sends the account
+  one request to re-check, so an account held below its floor can still take
+  about one request per hour. Keep the floor above the burn of a few requests.
+- Raising a floor applies on the next request. A floor-only bench is recorded
+  for at most a minute and then re-checked against the current policy, so
+  lowering or clearing a floor takes effect within a minute. Real 429s and
+  pool-threshold benches keep their own, longer waits.
+- A floored account still has quota, so floors never unlock `emergency-only`
+  backups: if every primary account is held at its floor, requests fail rather
+  than moving to backup accounts.
 
 ### Emergency subscription backups
 

@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { withFileTransactionLock } from '../storage/file-lock.js';
 import { mapWithConcurrency } from '../concurrency.js';
 import type { QuotaCacheEntry } from '../quota-cache.js';
+import { mergeQuotaSchedulerSnapshotWindows } from '../preemptive-quota-scheduler.js';
 import { MAX_RATE_LIMIT_DELAY_MS } from '../constants.js';
 
 /** Stable equality for generation-less receipts; never infer order from this value. */
@@ -66,6 +67,16 @@ export function resetSnapshotQuota(snapshot:ResetSnapshot):QuotaCacheEntry {
  const resetAtMs=(s:number|null|undefined)=>typeof s==='number'&&Number.isFinite(s)?Math.min(s*1000,snapshot.updatedAt+MAX_RATE_LIMIT_DELAY_MS):undefined;
  const window=(w:ResetSnapshot['primary'])=>({usedPercent:w.usedPercent,resetAtMs:resetAtMs(w.resetsAt),windowMinutes:w.windowDurationMins??undefined});
  return {updatedAt:snapshot.updatedAt,status:200,model:'usage-read',ordinaryUsageAllowed:snapshot.ordinaryUsageAllowed,planType:snapshot.planType??undefined,primary:window(snapshot.primary),secondary:window(snapshot.secondary)};
+}
+export function mergeResetQuotaObservation(previous:QuotaCacheEntry|null|undefined,fresh:QuotaCacheEntry):QuotaCacheEntry {
+ const merged=mergeQuotaSchedulerSnapshotWindows(previous??undefined,fresh);
+ const checkedAt=typeof previous?.ordinaryUsageAllowed==='boolean'
+  ?previous.ordinaryUsageCheckedAt??previous.updatedAt:Number.NEGATIVE_INFINITY;
+ // Native permission and measured percentages have independent observation times.
+ if(typeof fresh.ordinaryUsageAllowed==='boolean'&&fresh.updatedAt>=checkedAt){
+  return {...merged,ordinaryUsageAllowed:fresh.ordinaryUsageAllowed,ordinaryUsageCheckedAt:fresh.updatedAt};
+ }
+ return merged;
 }
 export function isResetSubscription(snapshot:ResetSnapshot):boolean {
  return ['plus','pro','promax','prolite','team','business','self_serve_business_prolite','enterprise','edu','edu_plus','edu_pro'].includes(snapshot.planType??'');

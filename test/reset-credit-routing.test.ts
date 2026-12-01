@@ -4,6 +4,7 @@ import { AccountManager } from '../lib/accounts.js';
 import { workspaceModelScopes } from '../lib/runtime/workspace-model-scopes.js';
 import { chooseAccount } from '../lib/runtime/rotation-account-selection.js';
 import type { QuotaCacheEntry } from '../lib/quota-cache.js';
+import { PreemptiveQuotaScheduler } from '../lib/preemptive-quota-scheduler.js';
 beforeEach(()=>AccountManager.resetVolatileRuntimeState());
 function fixture(selectedWorkspace=false){
  const manager=new AccountManager(undefined,{version:3,activeIndex:0,accounts:[{recordId:'first',accountId:'workspace',refreshToken:'r',addedAt:1,lastUsed:1,...(selectedWorkspace?{workspaces:[{id:'workspace',enabled:true},{id:'selected-workspace',enabled:true}],currentWorkspaceIndex:1}:{})}]});
@@ -27,7 +28,7 @@ it('automatic recovery makes the selected workspace eligible when it differs fro
  expect(choose()?.index).toBe(f.account.index);
  expect(f.account.rateLimitResetTimes).toEqual({'codex:other-model':until});
  expect(f.account.coolingDownUntil).toBeUndefined();
- expect(f.clear).toHaveBeenCalledWith(f.account);expect(f.save).toHaveBeenCalled();
+ expect(f.clear).toHaveBeenCalledWith(f.account,f.scope);expect(f.save).toHaveBeenCalled();
 });
 
 it('automatic recovery cannot clear a stale bound workspace after selection changes',async()=>{
@@ -56,7 +57,52 @@ it('never spends or applies ordinary reset credits to Luna Reserve',async()=>{
  expect(f.service.automatic).not.toHaveBeenCalled();expect(f.service.status).not.toHaveBeenCalled();
  expect(f.account.rateLimitResetTimes).toEqual({codex:now+120000,'codex:gpt-reserve':now+30000});expect(f.clear).not.toHaveBeenCalled();
 });
-it('applies confirmed scheduled recovery even when no credit was consumed',async()=>{const f=fixture();f.account.lastRateLimitReason='quota';f.account.rateLimitResetTimes={codex:Date.now()+90000};expect(await recoverResetQuota(f.args)).toBe(true);expect(f.save).toHaveBeenCalled();expect(f.clear).toHaveBeenCalledWith(f.account);expect(f.account.rateLimitResetTimes).toEqual({});expect(f.observations.size).toBe(1);});
+it('applies confirmed scheduled recovery even when no credit was consumed',async()=>{const f=fixture();f.account.lastRateLimitReason='quota';f.account.rateLimitResetTimes={codex:Date.now()+90000};expect(await recoverResetQuota(f.args)).toBe(true);expect(f.save).toHaveBeenCalled();expect(f.clear).toHaveBeenCalledWith(f.account,f.scope);expect(f.account.rateLimitResetTimes).toEqual({});expect(f.observations.size).toBe(1);});
+it('keeps a min-remaining floor bench even when native permission is positive',async()=>{const f=fixture();f.account.lastRateLimitReason='quota';const until=Date.now()+90000;f.account.rateLimitResetTimes={codex:until};const holdsQuotaFloor=vi.fn((account:unknown)=>account===f.account);expect(await recoverResetQuota({...f.args,holdsQuotaFloor})).toBe(false);expect(f.clear).not.toHaveBeenCalled();expect(f.account.rateLimitResetTimes).toEqual({codex:until});expect(f.observations.size).toBe(1);
+ // The floor is judged on the fresh read, not on the percentages that benched the account.
+ expect(holdsQuotaFloor).toHaveBeenCalledWith(f.account,f.scope,expect.objectContaining({updatedAt:1000,ordinaryUsageAllowed:true,primary:expect.objectContaining({usedPercent:0})}));});
+it('never spends a reset credit while a candidate held at its floor still has quota',async()=>{const f=fixture();
+ // Benched by its floor at 70% used: ordinary quota remains.
+ f.account.lastRateLimitReason='quota';f.account.rateLimitResetTimes={codex:Date.now()+90000};
+ await recoverResetQuota({...f.args,quotaForScope:()=>({...f.args.quotaForScope(),primary:{usedPercent:70}}),holdsQuotaFloor:account=>account===f.account});
+ expect(f.service.automatic).not.toHaveBeenCalled();expect(f.service.status).toHaveBeenCalled();});
+it('vetoes reset credit spending when an organization scope still holds measured quota during a retry', async () => {
+ const f = fixture();
+ f.account.workspaces = [{id:'workspace',enabled:true},{id:'org-shared',enabled:true}];
+ f.account.currentWorkspaceIndex = 0;
+ f.account.rateLimitResetTimes = {codex:Date.now() + 90_000};
+ const org = workspaceModelScopes(f.account).find(scope => scope.accountId === 'org-shared')!;
+ const scheduler = new PreemptiveQuotaScheduler();
+ scheduler.update(org.id, {status:200,primary:{usedPercent:70},secondary:{},updatedAt:900});
+ scheduler.markRateLimited(org.id, 60_000, 950);
+ await recoverResetQuota({
+  ...f.args,
+  scopes: new Map([[0,[f.scope,org]]]),
+  quotaForScope: (_account,scope) => ({
+   ...f.args.quotaForScope(), primary:{usedPercent:scope === org ? 70 : 100},
+  }),
+  holdsQuotaFloor: (_account,scope) => scheduler.isHeldByAccountFloor(scope.id, {primary:40}, 1_000),
+ });
+ expect(f.service.automatic).not.toHaveBeenCalled();
+});
+
+it('lets a newer quota rejection supersede stale capacity at the floor', async () => {
+ const f = fixture();
+ const proof = {key:f.scope.id, accountId:f.scope.accountId, observedAt:999};
+ await recoverResetQuota({
+  ...f.args,
+  quotaForScope: () => ({...f.args.quotaForScope(), primary:{usedPercent:70}, ordinaryUsageAllowed:true}),
+  holdsQuotaFloor: account => account === f.account,
+  quotaRejections: new Map([[JSON.stringify([f.scope.id, f.args.model]), proof]]),
+ });
+ expect(f.service.automatic).toHaveBeenCalledExactlyOnceWith(
+  [{key:f.scope.id, accountId:f.scope.accountId}], [proof],
+ );
+});
+it('still allows a last-resort reset for a floored account that is genuinely exhausted',async()=>{const f=fixture();
+ // 100% used: past its floor, but no ordinary quota left to protect.
+ await recoverResetQuota({...f.args,holdsQuotaFloor:account=>account===f.account});
+ expect(f.service.automatic).toHaveBeenCalled();});
 it('does not erase authentication cooldowns or policy-blocked candidates',async()=>{const f=fixture();f.account.cooldownReason='auth-failure';f.account.coolingDownUntil=Date.now()+100000;await recoverResetQuota(f.args);expect(f.service.automatic).not.toHaveBeenCalled();expect(f.account.cooldownReason).toBe('auth-failure');});
 it('requires positive native permission before clearing blockers',async()=>{const f=fixture();const until=Date.now()+90000;f.service.status.mockResolvedValue({snapshots:{}});f.account.rateLimitResetTimes={codex:until};expect(await recoverResetQuota(f.args)).toBe(false);expect(f.account.rateLimitResetTimes).toEqual({codex:until});});
 
@@ -183,7 +229,7 @@ it.each([true,false])('applies a fresh native permission when older healthy head
   return {snapshots:{[f.scope.id]:{updatedAt:975,ordinaryUsageAllowed:true,availableCount:1,planType:'pro',primary:{usedPercent:0},secondary:{usedPercent:0}}}};
  });
  expect(await recoverResetQuota({...f.args,quotaForScope:()=>latest,quotaRejections})).toBe(true);
- expect(f.observations.get(JSON.stringify([f.scope.id,f.args.model]))).toMatchObject({updatedAt:975,ordinaryUsageAllowed:true});
+ expect(f.observations.get(JSON.stringify([f.scope.id,f.args.model]))).toMatchObject({updatedAt:1000,ordinaryUsageAllowed:true,ordinaryUsageCheckedAt:975,primary:{usedPercent:20}});
 });
 
 it.each(['exhaustion','failure','unknown','native-denial','native-permission','body-rejection'] as const)('does not apply an older native permission over newer %s evidence',async reason=>{
