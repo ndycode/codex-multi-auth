@@ -180,6 +180,11 @@
           "type": "number",
           "minimum": 1000
         },
+        "runtimeProxyMaxRequestBodyMiB": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 512
+        },
         "liveAccountSync": {
           "type": "boolean"
         },
