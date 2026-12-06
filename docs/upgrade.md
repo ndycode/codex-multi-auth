@@ -388,6 +388,12 @@ codex-multi-auth fix --live --model gpt-6.1-sol
 
 `codex-multi-auth config explain [--json]` shows where each live value came from. See [configuration.md](configuration.md) for stable overrides and [development/CONFIG_FLOW.md](development/CONFIG_FLOW.md) for the full resolution flow.
 
+### Configurable Local Proxy Request-Body Limit
+
+The local runtime proxy retains its default request-body limit of 64 MiB after upgrading; no migration is required. To replace a previous manual limit adjustment, set `pluginConfig.runtimeProxyMaxRequestBodyMiB` in `settings.json` to a whole number from 1 to 512 MiB. The environment variable `CODEX_AUTH_RUNTIME_PROXY_MAX_REQUEST_BODY_MIB` overrides the persisted setting. Restart the affected proxy after changing either value, and use `codex-multi-auth config explain` to inspect the effective configuration.
+
+Higher limits may increase peak memory consumption, especially under concurrency. This setting changes only the local transport limit, not upstream payload, context, quota, or access limits. See [local request-body size limit](configuration.md#local-request-body-size-limit) for configuration examples.
+
 ### Governance Commands Shipped On 2.x
 
 `usage`, `budget`, `account` (pause/drain/tag/weight/note/priority/auto-prime), `models`, `monitor`, `resets`, `bridge token`, `history`, plus the `mcodex` launcher. All local and file-backed under `~/.codex/multi-auth` — no hosted service was added.
