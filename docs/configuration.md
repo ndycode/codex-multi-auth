@@ -102,6 +102,7 @@ These are safe for most operators and cover the common day-to-day adjustments.
 | `CODEX_TUI_GLYPHS=ascii\|unicode\|auto` | TUI glyph mode (`auto` detects from `WT_SESSION`/`TERM_PROGRAM`/`TERM`) |
 | `CODEX_AUTH_FETCH_TIMEOUT_MS=<ms>` | HTTP request timeout (default `60000`, min `1000`) |
 | `CODEX_AUTH_STREAM_STALL_TIMEOUT_MS=<ms>` | Stream stall timeout (default `45000`, min `1000`) |
+| `CODEX_AUTH_RUNTIME_PROXY_MAX_REQUEST_BODY_MIB=<MiB>` | Local proxy request-body limit (default `64`, range `1`–`512`) |
 | `CODEX_AUTH_SCHEDULING_STRATEGY=hybrid\|sequential` | Account scheduling strategy (default `hybrid`); see [Sequential / drain-first scheduling](#sequential--drain-first-scheduling) |
 | `CODEX_AUTH_MIN_ROTATION_INTERVAL_MS=<ms>` | Minimum time between global account switches (default `60000`; `0` disables the last-served bias) |
 | `CODEX_AUTH_TOKEN_INVALIDATION_COOLDOWN_MS=<ms>` | Cooldown after an explicit upstream token revocation (default `300000`) |
@@ -199,6 +200,22 @@ The proxy preserves request bodies and streaming responses, replaces outbound au
 
 - **Token-invalidation detection**: when the upstream or the token-refresh endpoint returns an explicit OAuth revocation message, the proxy returns the error directly to the client instead of rotating to the next account. The affected account receives a 5-minute cooldown (`tokenInvalidationCooldownMs`, default `300000`) instead of the generic 30-second auth-failure cooldown. Configure via `CODEX_AUTH_TOKEN_INVALIDATION_COOLDOWN_MS`.
 - **Rotation-rate throttle**: the proxy biases account selection toward the last-served account for a configurable window (default 60 seconds, `minRotationIntervalMs`). Accounts that are rate-limited or cooling down are still rotated around. Configure via `CODEX_AUTH_MIN_ROTATION_INTERVAL_MS` or set to `0` to disable.
+
+### Local request-body size limit
+
+Long sessions and image-heavy requests can exceed the default local proxy limit of 64 MiB, returning HTTP 413 (`runtime_rotation_proxy_payload_too_large`). To increase the local limit, merge the following into the existing `<multi-auth root>/settings.json` (do not replace unrelated settings):
+
+```json
+{
+  "pluginConfig": {
+    "runtimeProxyMaxRequestBodyMiB": 512
+  }
+}
+```
+
+The setting accepts whole MiB from 1 to 512; one MiB is 1,048,576 bytes. The environment variable `CODEX_AUTH_RUNTIME_PROXY_MAX_REQUEST_BODY_MIB` overrides the persisted setting. Numeric environment values are clamped to this range and rounded down to whole MiB. Restart the affected proxy process after changing the setting. Use `codex-multi-auth config explain` to inspect the effective value.
+
+This limits local HTTP request bodies (including decoded compressed bodies) and WebSocket messages. Larger limits can significantly increase peak memory consumption, especially with concurrent requests; keep 64 MiB unless needed. This setting does not change the upstream provider's payload, context, quota, or access limits.
 
 ### Sequential / drain-first scheduling
 
