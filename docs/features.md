@@ -119,6 +119,7 @@ Paused and drained accounts are skipped during proxy selection — these are enf
 | Provider-agnostic local session history | `codex-multi-auth history [show <id>]` |
 | Convenience launcher | `mcodex [--monitor \| --tmux]` |
 | Show where every config value comes from | `codex-multi-auth config explain [--json]` |
+| Configure local proxy request-body size | [`runtimeProxyMaxRequestBodyMiB`](configuration.md#local-request-body-size-limit) (64 MiB by default) |
 
 The settings hub (inside the dashboard) tunes display and runtime behavior without editing files. `Q` always cancels without saving; theme changes preview before they apply and restore on cancel.
 
