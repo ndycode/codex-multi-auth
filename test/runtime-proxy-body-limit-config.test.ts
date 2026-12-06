@@ -1,4 +1,8 @@
+import { promises as fs } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { removeWithRetry } from "./helpers/remove-with-retry.js";
 import {
 	DEFAULT_PLUGIN_CONFIG,
 	getRuntimeProxyMaxRequestBodyMiB,
@@ -18,10 +22,40 @@ describe("runtime proxy request-body limit configuration", () => {
 		expect(getRuntimeProxyMaxRequestBodyMiB({})).toBe(64);
 	});
 
-	it("accepts 512 MiB in persisted settings", () => {
+	it("accepts 512 MiB in the configuration schema", () => {
 		vi.stubEnv(ENV, undefined);
 		const config = PluginConfigSchema.parse({ runtimeProxyMaxRequestBodyMiB: 512 });
 		expect(getRuntimeProxyMaxRequestBodyMiB(config)).toBe(512);
+	});
+
+	it("loads the configured limit from a real unified settings.json", async () => {
+		const tempDir = await fs.mkdtemp(join(tmpdir(), "codex-proxy-body-limit-"));
+		try {
+			vi.stubEnv("CODEX_HOME", undefined);
+			vi.stubEnv("CODEX_MULTI_AUTH_DIR", tempDir);
+			vi.stubEnv("CODEX_MULTI_AUTH_CONFIG_PATH", undefined);
+			vi.stubEnv(ENV, undefined);
+			vi.resetModules();
+			await fs.writeFile(
+				join(tempDir, "settings.json"),
+				JSON.stringify({
+					version: 1,
+					pluginConfig: { runtimeProxyMaxRequestBodyMiB: 512 },
+				}),
+				"utf8",
+			);
+			const { loadPluginConfig, getRuntimeProxyMaxRequestBodyMiB: getLimit } =
+				await import("../lib/config.js");
+			const config = loadPluginConfig();
+			expect(config.runtimeProxyMaxRequestBodyMiB).toBe(512);
+			expect(getLimit(config)).toBe(512);
+			vi.stubEnv(ENV, "256");
+			expect(getLimit(loadPluginConfig())).toBe(256);
+		} finally {
+			vi.unstubAllEnvs();
+			vi.resetModules();
+			await removeWithRetry(tempDir, { recursive: true, force: true });
+		}
 	});
 
 	it("prefers an environment override over persisted settings", () => {
