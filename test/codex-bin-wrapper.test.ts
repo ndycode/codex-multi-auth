@@ -5476,6 +5476,9 @@ describe("codex bin wrapper", () => {
 	// `routingKey` proves the rotation overrides really reached this path's argv.
 	// The shadow-home `exec` path keeps its custom provider table in the shadow
 	// `config.toml`, so only `model_provider` rides on the command line there.
+	// `app-server` owns its helper and stops it on exit; on Windows that stop is
+	// a hard termination with no `close` marker, so those cases assert the
+	// helper process is gone instead.
 	for (const launch of [
 		{ name: "the interactive TUI", args: [], nativeOpenai: false, routingKey: rotationProviderBaseUrlKey },
 		{
@@ -5489,12 +5492,14 @@ describe("codex bin wrapper", () => {
 			args: ["app-server", "--listen", "stdio://"],
 			nativeOpenai: false,
 			routingKey: rotationProviderBaseUrlKey,
+			stopsHelperOnExit: true,
 		},
 		{
 			name: "app-server in native OpenAI mode",
 			args: ["app-server", "--listen", "stdio://"],
 			nativeOpenai: true,
 			routingKey: "openai_base_url",
+			stopsHelperOnExit: true,
 		},
 		{ name: "exec", args: ["exec", "status"], nativeOpenai: false, routingKey: "model_provider" },
 		{
@@ -5531,6 +5536,7 @@ describe("codex bin wrapper", () => {
 				CODEX_MULTI_AUTH_NATIVE_OPENAI: launch.nativeOpenai ? "1" : undefined,
 				CODEX_MULTI_AUTH_APP_ROTATION_IDLE_MS: "200",
 				CODEX_MULTI_AUTH_TEST_PROXY_MARKER: markerPath,
+				CODEX_MULTI_AUTH_TEST_PROXY_MARKER_PID: launch.stopsHelperOnExit ? "1" : undefined,
 				OPENAI_API_KEY: undefined,
 			});
 
@@ -5547,6 +5553,10 @@ describe("codex bin wrapper", () => {
 			expect(readFileSync(join(originalHome, "config.toml"), "utf8")).toBe(
 				'model_provider = "openai"\ndisable_response_storage = true\n',
 			);
+			if (launch.stopsHelperOnExit === true) {
+				await expectAppHelperReaped(markerPath);
+				return;
+			}
 			const deadline = Date.now() + 5_000;
 			while (Date.now() < deadline) {
 				if (existsSync(markerPath) && readFileSync(markerPath, "utf8").includes("close\n")) break;
