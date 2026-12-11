@@ -63,16 +63,19 @@ the Codex-only `ultra` selector sent as `max`. The default model is still
 The model is live on the OpenAI API, so API-key users can use it today. The
 ChatGPT-account Codex backend does not list it yet and answers with HTTP 400
 `model_not_in_accessible_catalog`. That is classified as an unsupported model
-for the account, not a quota or auth failure. With opt-in fallback enabled the
-request steps back to `gpt-6.2-astra`. OpenAI has not published a 6.3 price,
+for the account, not a quota or auth failure. With the plugin's opt-in
+fallback enabled, or through the `codex` wrapper, the request steps back to
+`gpt-6.2-astra`. A persistent turn does not, because 6.2 Astra does not list
+persistent. OpenAI has not published a 6.3 price,
 so usage cost stays unknown and cost budgets fail closed for it.
 
 `persistent` is a new reasoning effort for GPT-6.3 Astra's long-running mode.
 The templates add a `persistent` variant. The plugin sends it as
 `reasoning.effort: "disabled"`, the same wire name upstream Codex uses, and
-never downgrades it to another effort. Persistent turns get a 300s stream
-stall timeout instead of 45s. Nothing serves persistent turns yet, so today a
-persistent request returns the upstream error, or a 403
+never downgrades it to another effort. Persistent turns get a stream stall
+timeout of at least 300s instead of 45s. The OpenAI API accepts persistent on
+`gpt-6.3-astra`. The ChatGPT Codex catalog does not list it yet, so a
+persistent ChatGPT-account request returns the upstream error, or a 403
 `reasoning_effort_not_available_in_account_catalog` from the native proxy
 when no account catalog lists it.
 

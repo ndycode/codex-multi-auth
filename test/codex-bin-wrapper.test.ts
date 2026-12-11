@@ -7820,11 +7820,14 @@ describe("codex bin wrapper", () => {
 		);
 	});
 
-	for (const [effort, expectRetry] of [
-		["persistent", false],
-		["high", true],
+	for (const [effort, expectRetry, promptArgs] of [
+		["persistent", false, []],
+		["high", true, []],
+		// The effort comes from config.toml; prompt text after `--` that looks
+		// like a config flag must not override it.
+		["high", true, ["--", "--config=model_reasoning_effort=persistent"]],
 	] as const) {
-		it(`${expectRetry ? "retries" : "does not retry"} GPT-6.3 Astra on 6.2 Astra for a ${effort} turn`, () => {
+		it(`${expectRetry ? "retries" : "does not retry"} GPT-6.3 Astra on 6.2 Astra for a ${effort} turn${promptArgs.length ? " with a config-like prompt" : ""}`, () => {
 			const fixtureRoot = createWrapperFixture();
 			const stateDir = join(fixtureRoot, "retry-state");
 			mkdirSync(stateDir, { recursive: true });
@@ -7847,11 +7850,16 @@ describe("codex bin wrapper", () => {
 			const originalHome = join(fixtureRoot, "codex-home");
 			mkdirSync(originalHome, { recursive: true });
 			writeFileSync(join(originalHome, "auth.json"), "{}\n", "utf8");
-			writeFileSync(join(originalHome, "config.toml"), "", "utf8");
+			const effortArgs = promptArgs.length ? [] : ["-c", `model_reasoning_effort="${effort}"`];
+			writeFileSync(
+				join(originalHome, "config.toml"),
+				promptArgs.length ? `model_reasoning_effort = "${effort}"\n` : "",
+				"utf8",
+			);
 
 			const result = runWrapper(
 				fixtureRoot,
-				["exec", "status", "--model", "gpt-6.3-astra", "-c", `model_reasoning_effort="${effort}"`],
+				["exec", "status", "--model", "gpt-6.3-astra", ...effortArgs, ...promptArgs],
 				{
 					CODEX_MULTI_AUTH_REAL_CODEX_BIN: fakeBin,
 					CODEX_MULTI_AUTH_TEST_STATE_DIR: stateDir,
@@ -7863,7 +7871,7 @@ describe("codex bin wrapper", () => {
 			if (expectRetry) {
 				expect(result.status).toBe(0);
 				expect(output).toContain("Retrying with gpt-6.2-astra");
-				expect(output).toContain(`--model gpt-6.2-astra -c model_reasoning_effort="${effort}"`);
+				expect(output).toContain(`--model gpt-6.2-astra${promptArgs.length ? "" : ` -c model_reasoning_effort="${effort}"`}`);
 			} else {
 				expect(result.status).toBe(1);
 				expect(readFileSync(join(stateDir, "attempt.txt"), "utf8")).toBe("1");

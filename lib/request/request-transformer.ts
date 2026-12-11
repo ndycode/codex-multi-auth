@@ -845,12 +845,12 @@ export function resolveFastSessionInputTrimPlan(
 	};
 }
 
+// Same precedence as resolveReasoningConfig: body, then provider options,
+// then the model id suffix. Config is checked later, in transformRequestBody.
 function isPersistentRequestBody(body: RequestBody): boolean {
-	return (
-		isPersistentReasoningEffort(body.reasoning?.effort) ||
-		isPersistentReasoningEffort(body.providerOptions?.openai?.reasoningEffort) ||
-		(typeof body.model === "string" && /-persistent$/i.test(body.model.trim()))
-	);
+	const effort = body.reasoning?.effort ?? body.providerOptions?.openai?.reasoningEffort;
+	if (effort !== undefined) return isPersistentReasoningEffort(effort);
+	return typeof body.model === "string" && /-persistent$/i.test(body.model.trim());
 }
 
 function getLatestUserText(input: InputItem[] | undefined): string | undefined {

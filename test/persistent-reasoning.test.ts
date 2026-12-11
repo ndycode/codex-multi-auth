@@ -1,5 +1,11 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+
+// Keep transformer cases off the network: codex mode loads the host prompt.
+vi.mock("../lib/prompts/host-codex-prompt.js", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../lib/prompts/host-codex-prompt.js")>();
+	return { ...actual, getHostCodexPrompt: async () => "Synthetic host instructions" };
+});
 import {
 	PERSISTENT_STREAM_STALL_TIMEOUT_MS,
 	isPersistentReasoningEffort,
@@ -177,6 +183,34 @@ describe("persistent reasoning effort", () => {
 				"always",
 			);
 			expect(ordinary.reasoning?.effort).toBe("low");
+		});
+
+		it("lets an ordinary body effort win over a persistent provider option", async () => {
+			const body: RequestBody = {
+				model: "gpt-6.3-astra",
+				input: [],
+				reasoning: { effort: "high" },
+				providerOptions: { openai: { reasoningEffort: "persistent" } },
+			};
+			expect(resolveFastSessionInputTrimPlan(body, true, "always", 30).shouldApply).toBe(true);
+			const result = await transformRequestBody(
+				body,
+				"instructions",
+				{ global: {}, models: {} },
+				true,
+				true,
+				"always",
+			);
+			expect(result.reasoning?.effort).toBe("low");
+			// A body effort also beats the -persistent suffix.
+			expect(
+				resolveFastSessionInputTrimPlan(
+					{ model: "gpt-6.3-astra-persistent", input: [], reasoning: { effort: "high" } },
+					true,
+					"always",
+					30,
+				).shouldApply,
+			).toBe(true);
 		});
 	});
 

@@ -882,10 +882,14 @@ function readEffectiveCodexConfigValue(rawConfig, key, profileOverride) {
  * the active profile, then the top-level config.toml value.
  */
 function resolveEffectiveReasoningEffort(args, env = process.env) {
-	const override = extractConfigOverrideValue(args, "model_reasoning_effort");
+	// Anything after `--` is prompt text, not an option.
+	const promptBoundary = args.indexOf("--");
+	const optionArgs = promptBoundary === -1 ? args : args.slice(0, promptBoundary);
+	const override = extractConfigOverrideValue(optionArgs, "model_reasoning_effort");
 	if (override) return override;
 	const profileOverride =
-		extractArgValue(args, "--profile", "-p") ?? extractConfigOverrideValue(args, "profile");
+		extractArgValue(optionArgs, "--profile", "-p") ??
+		extractConfigOverrideValue(optionArgs, "profile");
 	const configPath = join(resolveCodexHomeDir(env), "config.toml");
 	try {
 		if (!existsSync(configPath)) return null;

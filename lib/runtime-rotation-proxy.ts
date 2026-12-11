@@ -1684,9 +1684,11 @@ async function handleRequestInner(
 			(isThreadGoalRequest && req.method === "POST")
 				? await readRequestBody(req, state.maxRequestBodyBytes)
 				: Buffer.alloc(0);
+		let parsedResponsesBody: ReturnType<typeof parseRequestBody> = null;
 		if (isResponsesRequest || isDecisionsRequest) {
 			requestBody = await decodeRequestBody(requestBody, incomingHeaders.get("content-encoding"), state.maxRequestBodyBytes);
 			const parsed = parseRequestBody(requestBody);
+			parsedResponsesBody = parsed;
 			if (!parsed || typeof parsed.model !== "string" || !parsed.model.trim()) {
 				throw createRuntimeProxyHttpError("Responses requests require a JSON object with a model.", 400, "invalid_request_body");
 			}
@@ -1720,10 +1722,9 @@ async function handleRequestInner(
 			context.headers.delete("content-length");
 		}
 		// Persistent turns get Codex's own idle window on the success stream. The
-		// byte check skips a second full parse of large bodies on ordinary turns.
-		const mayBePersistent = isResponsesRequest &&
-			(context.body.includes('"disabled"') || context.body.includes('"persistent"'));
-		const requestedReasoning = mayBePersistent ? parseRequestBody(context.body)?.reasoning : undefined;
+		// body parsed above still carries the client's reasoning: the OAuth
+		// rewrite only touches model and service_tier.
+		const requestedReasoning = isResponsesRequest ? parsedResponsesBody?.reasoning : undefined;
 		const responseStreamStallTimeoutMs = resolveStreamStallTimeoutMs(
 			state.streamStallTimeoutMs,
 			isRecord(requestedReasoning) ? requestedReasoning.effort : undefined,
