@@ -286,11 +286,11 @@ function readActiveProvider(resolved: ReturnType<typeof resolveDeps>): string {
 function countOtherProviders(
 	sessions: HistorySessionSummary[],
 	activeProvider: string,
-): Record<string, number> {
-	const counts: Record<string, number> = {};
+): Map<string, number> {
+	const counts = new Map<string, number>();
 	for (const session of sessions) {
 		if (!session.provider || session.provider === activeProvider) continue;
-		counts[session.provider] = (counts[session.provider] ?? 0) + 1;
+		counts.set(session.provider, (counts.get(session.provider) ?? 0) + 1);
 	}
 	return counts;
 }
@@ -309,9 +309,9 @@ function printProviderMismatch(
 	resolved: ReturnType<typeof resolveDeps>,
 	sessionCount: number,
 	activeProvider: string,
-	otherProviders: Record<string, number>,
+	otherProviders: Map<string, number>,
 ): void {
-	const entries = Object.entries(otherProviders);
+	const entries = [...otherProviders];
 	if (entries.length === 0) return;
 	const total = entries.reduce((sum, [, count]) => sum + count, 0);
 	const breakdown = entries.map(([provider, count]) => `${provider} (${count})`).join(", ");
@@ -340,7 +340,7 @@ function runHistoryList(
 				{
 					count: sessions.length,
 					activeProvider,
-					otherProviders,
+					otherProviders: Object.fromEntries(otherProviders),
 					sessions: sessions.map(toSummary),
 				},
 				null,

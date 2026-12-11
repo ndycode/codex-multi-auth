@@ -463,6 +463,45 @@ describe("runHistoryCommand provider mismatch (#802)", () => {
 		expect(parsed.otherProviders).toEqual({ openai: 2 });
 	});
 
+	it.each([`"model_provider" = "${PROXY}"`, `'model_provider' = '${PROXY}'`])(
+		"reads a quoted model_provider key: %s",
+		(line) => {
+			const deps = withConfig(`${line}\n[model_providers.x]\nname = "x"\n`);
+
+			runHistoryCommand(["list", "--json"], deps);
+
+			const parsed = JSON.parse(String(deps.logInfo.mock.calls[0]?.[0]));
+			expect(parsed.activeProvider).toBe(PROXY);
+			expect(parsed.otherProviders).toEqual({ openai: 2 });
+		},
+	);
+
+	it("ignores model_provider keys inside tables", () => {
+		const deps = withConfig(`[profiles.work]\nmodel_provider = "${PROXY}"\n`);
+
+		runHistoryCommand(["list", "--json"], deps);
+
+		expect(JSON.parse(String(deps.logInfo.mock.calls[0]?.[0])).activeProvider).toBe("openai");
+	});
+
+	it("counts providers named like Object prototype keys", () => {
+		const CTOR = "0190abcd-1234-7821-a9c2-3ffd26a11001";
+		const PROTO = "0190abcd-1234-7821-a9c2-3ffd26a11002";
+		const deps = withConfig(null, [
+			{ id: CTOR, content: metaLine({ id: CTOR, model_provider: "constructor" }) },
+			{ id: PROTO, content: metaLine({ id: PROTO, model_provider: "__proto__" }) },
+		]);
+
+		runHistoryCommand(["list", "--json"], deps);
+		const parsed = JSON.parse(String(deps.logInfo.mock.calls[0]?.[0]));
+		expect(parsed.otherProviders.constructor).toBe(1);
+		expect(Object.getOwnPropertyDescriptor(parsed.otherProviders, "__proto__")?.value).toBe(1);
+
+		deps.logInfo.mockClear();
+		runHistoryCommand(["list"], deps);
+		expect(allOutput(deps.logInfo)).toContain("2 of 2 sessions were recorded under a provider other than the active `openai`");
+	});
+
 	it("treats a missing config.toml as the default openai provider", () => {
 		const deps = withConfig(null);
 
