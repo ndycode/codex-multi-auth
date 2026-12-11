@@ -1,6 +1,8 @@
 import { readdirSync, readFileSync, statSync, type Dirent } from "node:fs";
 import { join } from "node:path";
+import { RUNTIME_ROTATION_PROXY_PROVIDER_ID } from "../../runtime-constants.js";
 import { getCodexHomeDir } from "../../runtime-paths.js";
+import { readActiveModelProvider } from "../../runtime/config-toml.js";
 
 /**
  * `codex-multi-auth history` — provider-agnostic local session browser.
@@ -271,17 +273,84 @@ function toSummary(detail: HistorySessionDetail): HistorySessionSummary {
 	return summary;
 }
 
+/** Null when config.toml exists but cannot be read, so no provider is asserted. */
+function readActiveProvider(resolved: ReturnType<typeof resolveDeps>): string | null {
+	const configPath = join(resolved.getCodexHome(), "config.toml");
+	try {
+		return readActiveModelProvider(resolved.readFile(configPath));
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+			return readActiveModelProvider("");
+		}
+		const reason = (error as NodeJS.ErrnoException | null)?.code ?? String(error);
+		resolved.logError(
+			`Could not read ${configPath} (${reason}); skipping the provider mismatch check.`,
+		);
+		return null;
+	}
+}
+
+function countOtherProviders(
+	sessions: HistorySessionSummary[],
+	activeProvider: string | null,
+): Map<string, number> {
+	const counts = new Map<string, number>();
+	if (activeProvider === null) return counts;
+	for (const session of sessions) {
+		if (!session.provider || session.provider === activeProvider) continue;
+		counts.set(session.provider, (counts.get(session.provider) ?? 0) + 1);
+	}
+	return counts;
+}
+
+function providerMismatchRemedy(activeProvider: string, otherProviders: string[]): string {
+	if (activeProvider === RUNTIME_ROTATION_PROXY_PROVIDER_ID && otherProviders.includes("openai")) {
+		return "To keep answering in `openai` threads through the account pool, run `codex-multi-auth rotation bind-app --native` (it keeps the built-in openai provider), then restart Codex Desktop. `codex-multi-auth rotation unbind-app` returns to the previous provider without rotation.";
+	}
+	if (otherProviders.includes(RUNTIME_ROTATION_PROXY_PROVIDER_ID)) {
+		return "To answer in threads started through the runtime proxy provider, run `codex-multi-auth rotation bind-app --custom-provider`, then restart Codex Desktop.";
+	}
+	return "Switch `model_provider` in config.toml back to the thread's provider, then restart Codex Desktop.";
+}
+
+function printProviderMismatch(
+	resolved: ReturnType<typeof resolveDeps>,
+	sessionCount: number,
+	activeProvider: string | null,
+	otherProviders: Map<string, number>,
+): void {
+	const entries = [...otherProviders];
+	if (activeProvider === null || entries.length === 0) return;
+	const total = entries.reduce((sum, [, count]) => sum + count, 0);
+	const breakdown = entries.map(([provider, count]) => `${provider} (${count})`).join(", ");
+	resolved.logInfo("");
+	resolved.logInfo(
+		`${total} of ${sessionCount} sessions were recorded under a provider other than the active \`${activeProvider}\`: ${breakdown}.`,
+	);
+	resolved.logInfo(
+		"Codex Desktop can still list those threads, but it may not answer in them while another provider is active. The rollout files are unchanged.",
+	);
+	resolved.logInfo(providerMismatchRemedy(activeProvider, entries.map(([provider]) => provider)));
+}
+
 function runHistoryList(
 	args: string[],
 	resolved: ReturnType<typeof resolveDeps>,
 ): number {
 	const json = args.includes("--json") || args.includes("-j");
 	const sessions = collectSessions(resolved, DEFAULT_PREVIEW_MESSAGE_COUNT);
+	const activeProvider = readActiveProvider(resolved);
+	const otherProviders = countOtherProviders(sessions, activeProvider);
 
 	if (json) {
 		resolved.logInfo(
 			JSON.stringify(
-				{ count: sessions.length, sessions: sessions.map(toSummary) },
+				{
+					count: sessions.length,
+					activeProvider,
+					otherProviders: Object.fromEntries(otherProviders),
+					sessions: sessions.map(toSummary),
+				},
 				null,
 				2,
 			),
@@ -313,6 +382,7 @@ function runHistoryList(
 	resolved.logInfo(
 		"Resume any session with: codex resume <id>  (or `codex resume` for the picker).",
 	);
+	printProviderMismatch(resolved, sessions.length, activeProvider, otherProviders);
 	return 0;
 }
 
@@ -336,8 +406,14 @@ function runHistoryShow(
 		return 1;
 	}
 
+	const activeProvider = readActiveProvider(resolved);
+	const providerMismatch =
+		activeProvider === null ? null : !!match.provider && match.provider !== activeProvider;
+
 	if (json) {
-		resolved.logInfo(JSON.stringify(match, null, 2));
+		resolved.logInfo(
+			JSON.stringify({ ...match, activeProvider, providerMismatch }, null, 2),
+		);
 		return 0;
 	}
 
@@ -366,6 +442,12 @@ function runHistoryShow(
 	}
 	resolved.logInfo("");
 	resolved.logInfo(`Resume with: codex resume ${match.id}`);
+	if (match.provider && activeProvider !== null && providerMismatch) {
+		resolved.logInfo(
+			`This thread was recorded under \`${match.provider}\`, but \`${activeProvider}\` is active. Codex Desktop may not answer in it.`,
+		);
+		resolved.logInfo(providerMismatchRemedy(activeProvider, [match.provider]));
+	}
 	return 0;
 }
 

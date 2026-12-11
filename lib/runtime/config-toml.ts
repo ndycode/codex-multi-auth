@@ -170,6 +170,19 @@ function extractTopLevelModelProviderLine(rawConfig: string): string | null {
 	return extractTopLevelLine(rawConfig, "model_provider");
 }
 
+const ACTIVE_PROVIDER_LINE =
+	/^\s*(?:model_provider|"model_provider"|'model_provider')\s*=\s*(?:"([^"]*)"|'([^']*)')/;
+
+/** The provider Codex starts new threads under; Codex defaults to `openai`. */
+export function readActiveModelProvider(rawConfig: string): string {
+	for (const line of rawConfig.split(/\r?\n/)) {
+		if (readTomlTableName(line) !== null) break;
+		const value = line.match(ACTIVE_PROVIDER_LINE);
+		if (value) return value[1] ?? value[2] ?? "openai";
+	}
+	return "openai";
+}
+
 export function restoreTopLevelModelProvider(
 	currentConfig: string,
 	originalConfig: string,

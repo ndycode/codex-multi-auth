@@ -145,6 +145,16 @@ function reportAppBindWarnings(
 	}
 }
 
+function reportCustomProviderThreadHint(
+	result: AppBindResult,
+	logInfo: (message: string) => void,
+): void {
+	if (!result.status.state || result.status.state.nativeOpenai) return;
+	logInfo(
+		"Existing Codex Desktop threads recorded under `openai` stay tied to that provider and may not answer while this bind is active. `codex-multi-auth history` lists them; run `codex-multi-auth rotation bind-app --native`, then restart Codex Desktop, to keep them working through the account pool.",
+	);
+}
+
 async function runResetRuntime(
 	args: string[],
 	deps: RotationCommandDeps,
@@ -890,6 +900,7 @@ export async function runRotationCommand(
 		const result = rest.length ? await deps.bindCodexApp(options) : await deps.bindCodexApp();
 		logInfo(result.message);
 		logInfo(formatAppBindStatus(result.status));
+		reportCustomProviderThreadHint(result, logInfo);
 		if (result.warnings?.length) {
 			logError("Codex app bind completed with warnings:");
 			reportAppBindWarnings(result.warnings, logError);
@@ -909,6 +920,7 @@ export async function runRotationCommand(
 				const result = await deps.bindCodexApp();
 				logInfo(result.message);
 				logInfo(formatAppBindStatus(result.status));
+				reportCustomProviderThreadHint(result, logInfo);
 				if (result.warnings?.length) {
 					logError("Codex app bind completed with warnings:");
 					reportAppBindWarnings(result.warnings, logError);
