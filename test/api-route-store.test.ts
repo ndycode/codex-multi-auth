@@ -3,7 +3,7 @@ import { describe, it, expect, afterEach, vi } from "vitest";
 import { mkdtemp, readFile, stat, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadApiRoutes, saveApiRoutes } from "../lib/api-route-store.js";
+import { loadApiRoutes, saveApiRoutes, saveApiRoutesSnapshot } from "../lib/api-route-store.js";
 import { withRetry } from "../lib/fs-retry.js";
 const dirs: string[] = [];
 async function tempDir() {
@@ -303,6 +303,20 @@ it("persists operator metadata using a store version that old readers reject",as
  await saveApiRoutes([route],file);
  expect(JSON.parse(await readFile(file,"utf8")).version).toBe(3);
  expect((await loadApiRoutes(file))[0]).toMatchObject({modelReasoningLevels:{astra:["medium"]},modelAccessPrograms:{astra:{cyber:["daybreak_red"]}}});
+});
+
+it("persists Daybreak forwarding policy using a store version that old readers reject",async()=>{
+ const file=join(await tempDir(),"routes.json");
+ const route={id:"daybreak",label:"Daybreak",kind:"psp" as const,region:"us" as const,apiKey:"fixture",enabled:true,priority:9,visibleModels:["astra"],modelReasoningLevels:{astra:["medium" as const]},modelDaybreakPrograms:{astra:"daybreak_red" as const}};
+ await saveApiRoutes([route],file);
+ expect(JSON.parse(await readFile(file,"utf8")).version).toBe(4);
+ const [saved]=await loadApiRoutes(file);
+ expect(saved).toMatchObject({modelDaybreakPrograms:{astra:"daybreak_red"}});
+ const [unchanged]=await saveApiRoutesSnapshot([saved],file,[saved]);
+ expect(unchanged.capabilityEpoch).toBe(saved.capabilityEpoch);
+ const [edited]=await saveApiRoutesSnapshot([{...unchanged,modelDaybreakPrograms:{astra:"daybreak_blue"}}],file,[unchanged]);
+ expect(edited.capabilityEpoch).not.toBe(unchanged.capabilityEpoch);
+ expect((await loadApiRoutes(file))[0]).toMatchObject({modelDaybreakPrograms:{astra:"daybreak_blue"}});
 });
 
 it("gives operator metadata version precedence and renews its capability epoch",async()=>{

@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { resolveCodexExecutable } from "./codex-host.mjs";
 
 const FALLBACK_OPENAI_CODEX_STABLE = [
+	"openai/gpt-6.3-astra",
 	"openai/gpt-6.2-astra",
 	"openai/gpt-6.2-sol",
   "openai/gpt-6.1-sol",

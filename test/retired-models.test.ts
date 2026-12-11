@@ -225,7 +225,7 @@ describe("retired models", () => {
 			);
 			for (const model of models) {
 				// Legacy entries are `<model>-<effort>`; strip the effort to get the id.
-				const id = model.replace(/-(none|minimal|low|medium|high|xhigh|max|ultra)$/, "");
+				const id = model.replace(/-(none|minimal|low|medium|high|xhigh|max|ultra|persistent)$/, "");
 				expect(LIVE.has(id), `${file}: ${model} is not a live model`).toBe(true);
 			}
 		}

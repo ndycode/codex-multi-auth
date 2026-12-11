@@ -24,6 +24,7 @@ import {
 	ERROR_MESSAGES,
 	LOG_STAGES,
 	MAX_RATE_LIMIT_DELAY_MS,
+	isPersistentReasoningEffort,
 } from "../constants.js";
 import {
 	CHATGPT_CODEX_UNSUPPORTED_MODEL_CODE,
@@ -202,9 +203,13 @@ export async function transformRequestForCodex(
 	return {
 				body: transformedBody,
 				updatedInit: { ...(init ?? {}), body: JSON.stringify(transformedBody) },
+				// The plan above only saw the raw body. A persistent effort that
+				// came from config shows up in the transformed body, and a
+				// persistent turn keeps its full input.
 				deferredFastSessionInputTrim:
 					options?.deferFastSessionInputTrimming === true &&
-					transformedBody.background !== true
+					transformedBody.background !== true &&
+					!isPersistentReasoningEffort(transformedBody.reasoning?.effort)
 						? fastSessionInputTrimPlan.trim
 						: undefined,
 			};

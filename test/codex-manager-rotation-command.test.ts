@@ -639,6 +639,7 @@ describe("codex-multi-auth rotation command", () => {
 		expect(unbindCodexAppMock).toHaveBeenCalledTimes(1);
 		expect(infos.join("\n")).toContain("Codex app bind: running, port=4567");
 		expect(infos.join("\n")).toContain("Codex Desktop may hide history");
+		expect(infos.join("\n")).toContain("rotation bind-app --native`, then restart Codex Desktop");
 		expect(infos.join("\n")).toContain("model_reasoning_effort");
 		expect(infos.join("\n")).toContain("Unbound Codex app config");
 	});
@@ -1202,6 +1203,20 @@ describe("native bind CLI", () => {
 	});
 	it.each([["--catalog-account", "2"], ["--native", "--catalog-account", "1"], ["--native", "--custom-provider"], ["--native", "--catalog-account", "2abc"]].map(flags => ({ flags })))("rejects invalid bind selection $flags before mutation", async ({ flags }) => {
 		const { deps, bindCodexAppMock } = createDeps({ storage: createStorage(Date.now()) }); expect(await runRotationCommand(["bind-app", ...flags], deps)).toBe(1); expect(bindCodexAppMock).not.toHaveBeenCalled();
+	});
+	it("points custom-provider binds at native mode for existing openai Desktop threads", async () => {
+		const { deps, infos } = createDeps({ storage: createStorage(Date.now()) });
+		expect(await runRotationCommand(["bind-app", "--custom-provider"], deps)).toBe(0);
+		expect(infos.join("\n")).toContain("rotation bind-app --native`, then restart Codex Desktop");
+	});
+	it("does not print the openai thread hint for native binds", async () => {
+		const { deps, infos, bindCodexAppMock } = createDeps({ storage: createStorage(Date.now()) });
+		const result = await bindCodexAppMock();
+		if (!result.status.state) throw Error("Missing fixture state");
+		result.status.state.nativeOpenai = true;
+		bindCodexAppMock.mockResolvedValueOnce(result);
+		expect(await runRotationCommand(["bind-app", "--native"], deps)).toBe(0);
+		expect(infos.join("\n")).not.toContain("rotation bind-app --native");
 	});
 	it("supports explicit return to the custom provider", async () => {
 		const { deps, bindCodexAppMock } = createDeps({ storage: createStorage(Date.now()) }); expect(await runRotationCommand(["bind-app", "--custom-provider"], deps)).toBe(0); expect(bindCodexAppMock).toHaveBeenCalledWith({ nativeOpenai: false });

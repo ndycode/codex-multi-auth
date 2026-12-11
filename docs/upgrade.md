@@ -76,6 +76,33 @@ rate instead of being recorded without a cost. Ultrafast requests over 272K
 input stay unpriced because OpenAI does not say whether the long-context
 surcharge stacks with it.
 
+## GPT-6.3 Astra
+
+`gpt-6.3-astra` is now a first-class model id. Bare `gpt-6.3` resolves to it,
+since Astra is the only 6.3 tier. Before this, `gpt-6.3-astra` silently ran
+`gpt-6-astra`. It supports the same `low` through `max` ladder as 6.2, plus
+the Codex-only `ultra` selector sent as `max`. The default model is still
+`gpt-6.1-sol`.
+
+The model is live on the OpenAI API, so API-key users can use it today. The
+ChatGPT-account Codex backend does not list it yet and answers with HTTP 400
+`model_not_in_accessible_catalog`. That is classified as an unsupported model
+for the account, not a quota or auth failure. With the plugin's opt-in
+fallback enabled, or through the `codex` wrapper, the request steps back to
+`gpt-6.2-astra`. A persistent turn does not, because 6.2 Astra does not list
+persistent. OpenAI has not published a 6.3 price,
+so usage cost stays unknown and cost budgets fail closed for it.
+
+`persistent` is a new reasoning effort for GPT-6.3 Astra's long-running mode.
+The templates add a `persistent` variant. The plugin sends it as
+`reasoning.effort: "disabled"`, the same wire name upstream Codex uses, and
+never downgrades it to another effort. Persistent turns get a stream stall
+timeout of at least 300s instead of 45s. The OpenAI API accepts persistent on
+`gpt-6.3-astra`. The ChatGPT Codex catalog does not list it yet, so a
+persistent ChatGPT-account request returns the upstream error, or a 403
+`reasoning_effort_not_available_in_account_catalog` from the native proxy
+when no account catalog lists it.
+
 ## GPT-6.2 Astra and Sol
 
 `gpt-6.2-astra` and `gpt-6.2-sol` are now first-class model ids. Astra uses the
@@ -151,6 +178,30 @@ The account pool under `~/.codex/multi-auth` carries over.
 ---
 
 ## Changes To Know About
+
+### Optional per-model Daybreak forwarding policy
+
+API route configuration now accepts `modelDaybreakPrograms`, a map from upstream
+model IDs to `daybreak_blue` or `daybreak_red`. This is separate from advertised
+capabilities. It applies only when the request explicitly carries either
+Daybreak value in `access_programs.cyber`; omitted, standard, off, and unknown
+values remain unchanged. Routes and models without a configured mapping retain
+the caller's selection. Other access-program fields are preserved.
+
+The policy is evaluated for the credential selected for each upstream attempt.
+No mappings are enabled by default. Existing configurations need no migration.
+
+### Provider mismatch hints for Desktop threads
+
+`codex-multi-auth history` now reports sessions recorded under a provider other
+than the active `model_provider` in `config.toml` and names the bind that makes
+them answer again. After a custom-provider bind, older `openai` threads need
+`codex-multi-auth rotation bind-app --native`; threads started under the proxy
+need `rotation bind-app --custom-provider`. Restart Codex Desktop after either
+change. `rotation bind-app` and `rotation enable` print the same hint when they
+create a custom-provider bind. `history list --json` adds `activeProvider` and
+`otherProviders`; `history show --json` adds `activeProvider` and
+`providerMismatch`. Nothing is migrated and no session files change.
 
 ### Native Decisions API
 
@@ -411,6 +462,12 @@ codex-multi-auth fix --live --model gpt-6.1-sol
 4. Built-in defaults — then environment variables override individual settings.
 
 `codex-multi-auth config explain [--json]` shows where each live value came from. See [configuration.md](configuration.md) for stable overrides and [development/CONFIG_FLOW.md](development/CONFIG_FLOW.md) for the full resolution flow.
+
+### Configurable Local Proxy Request-Body Limit
+
+The local runtime proxy retains its default request-body limit of 64 MiB after upgrading; no migration is required. To replace a previous manual limit adjustment, set `pluginConfig.runtimeProxyMaxRequestBodyMiB` in `settings.json` to a whole number from 1 to 512 MiB. The environment variable `CODEX_AUTH_RUNTIME_PROXY_MAX_REQUEST_BODY_MIB` overrides the persisted setting. Restart the affected proxy after changing either value, and use `codex-multi-auth config explain` to inspect the effective configuration.
+
+Higher limits may increase peak memory consumption, especially under concurrency. This setting changes only the local transport limit, not upstream payload, context, quota, or access limits. See [local request-body size limit](configuration.md#local-request-body-size-limit) for configuration examples.
 
 ### Governance Commands Shipped On 2.x
 

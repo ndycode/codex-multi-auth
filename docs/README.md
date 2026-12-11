@@ -88,7 +88,7 @@ Current stable: [v2.27.1](releases/v2.27.1.md) (`npm i -g codex-multi-auth`). Th
 
 ### 2.x
 
-- **2.27.x** — [v2.27.1](releases/v2.27.1.md)
+- **2.27.x** — [v2.27.1](releases/v2.27.1.md) · [v2.27.0](releases/v2.27.0.md)
 - **2.26.x** — [v2.26.2](releases/v2.26.2.md) · [v2.26.1](releases/v2.26.1.md) · [v2.26.0](releases/v2.26.0.md)
 - **2.25.x** — [v2.25.0](releases/v2.25.0.md)
 - **2.24.x** — [v2.24.0](releases/v2.24.0.md)

@@ -103,7 +103,7 @@ All governance state is file-backed under `~/.codex/multi-auth`.
 
 | Command | Description |
 | --- | --- |
-| `codex-multi-auth config explain` | Print effective config values and their sources (`--json`) |
+| `codex-multi-auth config explain` | Print effective config values and their sources (`--json`), including the [local request-body limit](../configuration.md#local-request-body-size-limit) |
 | `codex-multi-auth config template` | Print a starter config: `[modern\|legacy\|minimal] [--write <path>] [--stdout]`; `init-config` is the same command |
 | `codex-multi-auth features` | Built-in feature checklist (partial; see [../features.md](../features.md) for the full product map) |
 | `codex-multi-auth uninstall` | Reverse first-run setup and residual artifacts: `--dry-run --json --clear-accounts` (run before `npm uninstall`) |
@@ -697,7 +697,12 @@ Because the bind changes the real Codex `model_provider` to
 threads indexed under the original provider — a visibility limitation, not data
 loss (rollout files, `session_index.jsonl`, and SQLite state remain under
 `~/.codex`). Run `rotation unbind-app` or `rotation disable` to browse old
-Desktop history, then re-bind. Model speed/reasoning controls stay Codex-owned:
+Desktop history, then re-bind. Desktop builds that still list those threads may
+not answer in them while the custom provider is active (#802). `rotation
+bind-app --native` keeps the built-in `openai` provider, so existing `openai`
+threads keep working through the account pool. `codex-multi-auth history`
+reports how many sessions belong to a provider other than the active one and
+names the matching fix. Model speed/reasoning controls stay Codex-owned:
 set `model_reasoning_effort` in `~/.codex/config.toml` or pass `-c` for
 wrapper-launched CLI sessions.
 
@@ -868,6 +873,11 @@ codex-multi-auth history show <session-id> [--json]
 `list` (default) prints `updated_at`, `model_provider`, id, thread name, and
 cwd, most-recent first; `show <id>` prints provider/originator metadata and the
 first few user messages. Reopen any session with `codex resume <id>`.
+When sessions belong to a provider other than the active `model_provider` in
+`config.toml`, `list` ends with a per-provider count and the bind command that
+makes them answer again, and `show` flags the mismatch for that one thread.
+`list --json` adds `activeProvider` and `otherProviders`; `show --json` adds
+`activeProvider` and `providerMismatch`.
 Read-only, no network calls, never mutates state.
 
 `mcodex resume <id>` also accepts a session created by the normal `codex`

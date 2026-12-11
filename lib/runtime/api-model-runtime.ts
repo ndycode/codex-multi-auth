@@ -1,3 +1,4 @@
+import { applyModelDaybreakProgram } from "./model-daybreak-program.js";
 import { apiBaseUrl } from "../api-region.js";
 import { ClientCancellationError } from "../request/client-cancellation.js";
 import { mapWithConcurrency } from "../concurrency.js";
@@ -18,6 +19,7 @@ import {
 	modelEntitlements,
 } from "../model-route-policy.js";
 import { isRecord } from "../utils.js";
+import { isPersistentReasoningEffort, toCatalogReasoningEffort } from "../constants.js";
 
 /** Endpoint-family exclusions, not a fixed allowlist of text model releases.
  * Model ID discovery alone does not prove Responses/tool compatibility. */
@@ -28,6 +30,15 @@ export function isNonResponsesModel(id: string): boolean {
 		) ||
 		/^(?:dall-e|babbage|davinci)(?:-|$)/i.test(id) ||
 		/(?:^|-)live(?:-|$)/i.test(id)
+	);
+}
+
+/** The request's effort under its catalog name: Codex sends `persistent` as `disabled`. */
+function requestCatalogEffort(body: Record<string, unknown>): string | undefined {
+	return toCatalogReasoningEffort(
+		isRecord(body.reasoning) && typeof body.reasoning.effort === "string"
+			? body.reasoning.effort
+			: undefined,
 	);
 }
 
@@ -101,9 +112,10 @@ function withRouteMetadata(model: RouteModel, route: ApiRouteCredential): RouteM
 					? "Operator-declared multi-agent mode using a supported API reasoning effort"
 					: `Operator-declared ${effort} reasoning effort`,
 		}));
+		// A long-running persistent turn is never a default; it has to be chosen.
 		result.default_reasoning_level = levels.includes("medium")
 			? "medium"
-			: (levels[0] ?? null);
+			: (levels.find((level) => level !== "persistent") ?? null);
 	}
 	return result;
 }
@@ -408,9 +420,7 @@ export class ApiModelRuntime {
 				serviceTier:
 					typeof body.service_tier === "string" ? body.service_tier : undefined,
 				reasoningEffort:
-					isRecord(body.reasoning) && typeof body.reasoning.effort === "string"
-						? body.reasoning.effort
-						: undefined,
+					requestCatalogEffort(body),
             };
             // Resolve against fresh evidence before waiting for unrelated cold catalogs.
             route = resolveModelRoute(alias, this.warmCatalogs(routes), settings);
@@ -449,9 +459,7 @@ export class ApiModelRuntime {
 			const credential = routes.find((r) => r.id === candidate.id);
 			if (!credential) continue;
 			const effort =
-				isRecord(body.reasoning) && typeof body.reasoning.effort === "string"
-					? body.reasoning.effort
-					: undefined;
+				requestCatalogEffort(body);
 			if (
 				!this.failures.supports(
 					this.key(credential),
@@ -492,7 +500,7 @@ export class ApiModelRuntime {
 							authorization: `Bearer ${credential.apiKey}`,
 							"content-type": "application/json",
 						},
-						body: JSON.stringify(payload),
+						body: JSON.stringify(applyModelDaybreakProgram(payload, credential, route.upstreamModel)),
 						redirect: "error",
 						signal: controller.signal,
 					},
@@ -552,6 +560,8 @@ export class ApiModelRuntime {
 						effort,
 						route.serviceTier,
 					);
+					// Another credential would refuse a persistent turn the same way.
+					if (rejection === "effort" && isPersistentReasoningEffort(effort)) return lastRejection;
 					continue;
 				}
 				if (![401, 403, 429, 500, 502, 503, 504].includes(response.status)) {
@@ -593,7 +603,7 @@ export class ApiModelRuntime {
                     pendingBackups.delete(ready.id);
                     const resolved = resolveModelRoute(alias, ready.catalogs, {
                         serviceTier: route.serviceTier,
-                        reasoningEffort: isRecord(body.reasoning) && typeof body.reasoning.effort === "string" ? body.reasoning.effort : undefined,
+                        reasoningEffort: requestCatalogEffort(body),
                     });
                     route.candidates.push(...resolved.candidates);
                 }
@@ -648,7 +658,7 @@ export class ApiModelRuntime {
 		}
 		const rejection = classifyCapabilityFailure(400, error);
 		if (!rejection) return;
-		const effort = isRecord(body.reasoning) && typeof body.reasoning.effort === "string" ? body.reasoning.effort : undefined;
+		const effort = requestCatalogEffort(body);
 		const tier = route.serviceTier ?? (typeof body.service_tier === "string" ? body.service_tier : undefined);
 		this.failures.record(this.key(credential), route.upstreamModel, rejection, effort, tier);
 	}

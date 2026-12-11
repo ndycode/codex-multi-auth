@@ -229,6 +229,7 @@ export const DEFAULT_PLUGIN_CONFIG: PluginConfig = {
 	pidOffsetEnabled: true,
 	fetchTimeoutMs: 60_000,
 	streamStallTimeoutMs: 45_000,
+	runtimeProxyMaxRequestBodyMiB: 64,
 	liveAccountSync: true,
 	liveAccountSyncDebounceMs: 250,
 	liveAccountSyncPollMs: 2_000,
@@ -1236,6 +1237,16 @@ export function getStreamStallTimeoutMs(pluginConfig: PluginConfig): number {
 	);
 }
 
+/** Resolve the local proxy request-body limit in whole MiB (1–512). */
+export function getRuntimeProxyMaxRequestBodyMiB(pluginConfig: PluginConfig): number {
+	return Math.floor(resolveNumberSetting(
+		"CODEX_AUTH_RUNTIME_PROXY_MAX_REQUEST_BODY_MIB",
+		pluginConfig.runtimeProxyMaxRequestBodyMiB,
+		64,
+		{ min: 1, max: 512 },
+	));
+}
+
 /**
  * Determine whether live account synchronization is enabled.
  *
@@ -2009,6 +2020,11 @@ const CONFIG_EXPLAIN_ENTRIES: ConfigExplainMeta[] = [
 		key: "streamStallTimeoutMs",
 		envNames: ["CODEX_AUTH_STREAM_STALL_TIMEOUT_MS"],
 		getValue: getStreamStallTimeoutMs,
+	},
+	{
+		key: "runtimeProxyMaxRequestBodyMiB",
+		envNames: ["CODEX_AUTH_RUNTIME_PROXY_MAX_REQUEST_BODY_MIB"],
+		getValue: getRuntimeProxyMaxRequestBodyMiB,
 	},
 	{
 		key: "liveAccountSync",

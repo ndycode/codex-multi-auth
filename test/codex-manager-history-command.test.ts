@@ -62,7 +62,7 @@ function createDeps(
 		readFile: (path: string) => {
 			const content = byPath.get(path);
 			if (content === undefined) {
-				throw new Error(`ENOENT: ${path}`);
+				throw Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
 			}
 			return content;
 		},
@@ -412,5 +412,159 @@ describe("runHistoryCommand routing", () => {
 		expect(allOutput(deps.logInfo)).toContain(
 			"Usage: codex-multi-auth history",
 		);
+	});
+});
+
+describe("runHistoryCommand provider mismatch (#802)", () => {
+	const PROXY = "codex-multi-auth-runtime-proxy";
+	const OPENAI_A = "019e9836-5001-7821-a9c2-3ffd26a1199b";
+	const OPENAI_B = "019e9836-5003-7821-a9c2-3ffd26a1199d";
+	const PROXY_ID = "0190abcd-1234-7821-a9c2-3ffd26a11000";
+	const CONFIG_PATH = join("/home/user/.codex", "config.toml");
+
+	function sessions(): FakeFile[] {
+		return [
+			{ id: OPENAI_A, content: metaLine({ id: OPENAI_A, model_provider: "openai" }) },
+			{ id: OPENAI_B, content: metaLine({ id: OPENAI_B, model_provider: "openai" }) },
+			{ id: PROXY_ID, content: metaLine({ id: PROXY_ID, model_provider: PROXY }) },
+		];
+	}
+
+	function withConfig(config: string | null | Error, files = sessions()) {
+		const readRollout = createDeps(files).readFile as (path: string) => string;
+		return createDeps(files, {
+			readFile: (path: string) => {
+				if (path !== CONFIG_PATH) return readRollout(path);
+				if (config === null) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+				if (config instanceof Error) throw config;
+				return config;
+			},
+		});
+	}
+
+	it("says openai threads may not answer under the proxy provider and names native mode", () => {
+		const deps = withConfig(`model_provider = "${PROXY}"\n[model_providers.${PROXY}]\nname = "x"\n`);
+
+		expect(runHistoryCommand(["list"], deps)).toBe(0);
+
+		const output = allOutput(deps.logInfo);
+		expect(output).toContain(
+			`2 of 3 sessions were recorded under a provider other than the active \`${PROXY}\`: openai (2).`,
+		);
+		expect(output).toContain("rotation bind-app --native");
+	});
+
+	it("reports the active provider and other-provider counts in JSON", () => {
+		const deps = withConfig(`model_provider = '${PROXY}'\n`);
+
+		runHistoryCommand(["list", "--json"], deps);
+
+		const parsed = JSON.parse(String(deps.logInfo.mock.calls[0]?.[0]));
+		expect(parsed.activeProvider).toBe(PROXY);
+		expect(parsed.otherProviders).toEqual({ openai: 2 });
+	});
+
+	it.each([`"model_provider" = "${PROXY}"`, `'model_provider' = '${PROXY}'`])(
+		"reads a quoted model_provider key: %s",
+		(line) => {
+			const deps = withConfig(`${line}\n[model_providers.x]\nname = "x"\n`);
+
+			runHistoryCommand(["list", "--json"], deps);
+
+			const parsed = JSON.parse(String(deps.logInfo.mock.calls[0]?.[0]));
+			expect(parsed.activeProvider).toBe(PROXY);
+			expect(parsed.otherProviders).toEqual({ openai: 2 });
+		},
+	);
+
+	it("ignores model_provider keys inside tables", () => {
+		const deps = withConfig(`[profiles.work]\nmodel_provider = "${PROXY}"\n`);
+
+		runHistoryCommand(["list", "--json"], deps);
+
+		expect(JSON.parse(String(deps.logInfo.mock.calls[0]?.[0])).activeProvider).toBe("openai");
+	});
+
+	it("counts providers named like Object prototype keys", () => {
+		const CTOR = "0190abcd-1234-7821-a9c2-3ffd26a11001";
+		const PROTO = "0190abcd-1234-7821-a9c2-3ffd26a11002";
+		const deps = withConfig(null, [
+			{ id: CTOR, content: metaLine({ id: CTOR, model_provider: "constructor" }) },
+			{ id: PROTO, content: metaLine({ id: PROTO, model_provider: "__proto__" }) },
+		]);
+
+		runHistoryCommand(["list", "--json"], deps);
+		const parsed = JSON.parse(String(deps.logInfo.mock.calls[0]?.[0]));
+		expect(parsed.otherProviders.constructor).toBe(1);
+		expect(Object.getOwnPropertyDescriptor(parsed.otherProviders, "__proto__")?.value).toBe(1);
+
+		deps.logInfo.mockClear();
+		runHistoryCommand(["list"], deps);
+		expect(allOutput(deps.logInfo)).toContain("2 of 2 sessions were recorded under a provider other than the active `openai`");
+	});
+
+	it.each(["EACCES", "EBUSY", "EPERM"])(
+		"skips the mismatch check when config.toml exists but fails with %s",
+		(code) => {
+			const deps = withConfig(Object.assign(new Error(code), { code }));
+
+			runHistoryCommand(["list", "--json"], deps);
+			const parsed = JSON.parse(String(deps.logInfo.mock.calls[0]?.[0]));
+			expect(parsed.activeProvider).toBeNull();
+			expect(parsed.otherProviders).toEqual({});
+			expect(String(deps.logError.mock.calls[0]?.[0])).toContain(
+				`(${code}); skipping the provider mismatch check`,
+			);
+
+			deps.logInfo.mockClear();
+			runHistoryCommand(["list"], deps);
+			expect(allOutput(deps.logInfo)).not.toContain("recorded under a provider other than");
+
+			deps.logInfo.mockClear();
+			runHistoryCommand(["show", OPENAI_A, "--json"], deps);
+			expect(JSON.parse(String(deps.logInfo.mock.calls[0]?.[0])).providerMismatch).toBeNull();
+		},
+	);
+
+	it("reports the active provider and mismatch in history show --json", () => {
+		const deps = withConfig(`model_provider = "${PROXY}"\n`);
+
+		runHistoryCommand(["show", OPENAI_A, "--json"], deps);
+		const mismatched = JSON.parse(String(deps.logInfo.mock.calls[0]?.[0]));
+		expect(mismatched).toMatchObject({ id: OPENAI_A, activeProvider: PROXY, providerMismatch: true });
+
+		deps.logInfo.mockClear();
+		runHistoryCommand(["show", PROXY_ID, "--json"], deps);
+		expect(JSON.parse(String(deps.logInfo.mock.calls[0]?.[0])).providerMismatch).toBe(false);
+	});
+
+	it("treats a missing config.toml as the default openai provider", () => {
+		const deps = withConfig(null);
+
+		runHistoryCommand(["list"], deps);
+
+		const output = allOutput(deps.logInfo);
+		expect(output).toContain(
+			`1 of 3 sessions were recorded under a provider other than the active \`openai\`: ${PROXY} (1).`,
+		);
+		expect(output).toContain("rotation bind-app --custom-provider");
+	});
+
+	it("prints no mismatch note when every session matches the active provider", () => {
+		const deps = withConfig('model = "gpt"\n', sessions().slice(0, 2));
+
+		runHistoryCommand(["list"], deps);
+
+		expect(allOutput(deps.logInfo)).not.toContain("recorded under a provider other than");
+	});
+
+	it("flags a single mismatched thread in history show", () => {
+		const deps = withConfig(`model_provider = "${PROXY}"\n`);
+
+		expect(runHistoryCommand(["show", OPENAI_A], deps)).toBe(0);
+
+		const output = allOutput(deps.logInfo);
+		expect(output).toContain(`This thread was recorded under \`openai\`, but \`${PROXY}\` is active.`);
+		expect(output).toContain("rotation bind-app --native");
 	});
 });
