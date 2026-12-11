@@ -7931,22 +7931,27 @@ describe("request-level capability rejections",()=>{
    expect(next.status).toBe(200);await next.text();
   });
   it("reads the effort from the parsed body, so an escaped wire name still gets the persistent stall window",async()=>{
-   const encoder=new TextEncoder();
    const manager=new AccountManager(undefined,createStorage(Date.now(),1));
-   const {fetchImpl}=createRecordingFetch(call=>call.url.includes("/models")?persistentCatalog(["high","persistent"])():
-    new Response(new ReadableStream<Uint8Array>({start(c){c.enqueue(encoder.encode("data: open\n\n"));}}),{status:200,headers:{"content-type":"text/event-stream"}}));
-   const proxy=await startProxy({accountManager:manager,fetchImpl,options:{nativeOpenai:true,streamStallTimeoutMs:50}});
-   const post=(effort:string)=>fetch(`${proxy.baseUrl}/responses`,{method:"POST",
-    headers:{authorization:`Bearer ${DEFAULT_CLIENT_API_KEY}`,"content-type":"application/json","x-api-key":"caller-key"},
-    body:`{"model":"common","stream":true,"input":"fixture","reasoning":{"effort":"${effort}"}}`});
-   const settle=async(response:Response)=>{
-    const reader=response.body!.getReader();await reader.read();
-    const outcome=await Promise.race([reader.read().then(()=>"ended" as const,()=>"ended" as const),timeoutResult(400)]);
-    await reader.cancel().catch(()=>undefined);return outcome;
+   const {fetchImpl}=createRecordingFetch(call=>call.url.includes("/models")?persistentCatalog(["high","persistent"])():textEventStream());
+   const proxy=await startProxy({accountManager:manager,fetchImpl,options:{nativeOpenai:true,streamStallTimeoutMs:4321}});
+   const post=async(effort:string)=>{
+    const response=await fetch(`${proxy.baseUrl}/responses`,{method:"POST",
+     headers:{authorization:`Bearer ${DEFAULT_CLIENT_API_KEY}`,"content-type":"application/json","x-api-key":"caller-key"},
+     body:`{"model":"common","stream":true,"input":"fixture","reasoning":{"effort":"${effort}"}}`});
+    expect(response.status).toBe(200);await response.text();
    };
-   // JSON lets "disabled" be spelled with an escape; the bytes never contain the plain word.
-   expect(await settle(await post("disabl\\u0065d"))).toBe("timeout");
-   expect(await settle(await post("high"))).toBe("ended");
+   // Record the stall window the stream reader schedules; no real waiting.
+   // Not vi.spyOn: afterEach's restoreAllMocks would fight a manual restore.
+   const realSetTimeout=globalThis.setTimeout;const delays:number[]=[];
+   globalThis.setTimeout=((callback,delay,...args)=>{if(typeof delay==="number")delays.push(delay);return realSetTimeout(callback,delay,...args);}) as typeof setTimeout;
+   try{
+    // JSON lets "disabled" be spelled with an escape; the bytes never contain the plain word.
+    await post("disabl\\u0065d");
+    expect(delays).toContain(300_000);expect(delays).not.toContain(4321);
+    delays.length=0;
+    await post("high");
+    expect(delays).toContain(4321);expect(delays).not.toContain(300_000);
+   }finally{globalThis.setTimeout=realSetTimeout;}
   });
   it("forwards an upstream persistent rejection without trying other accounts",async()=>{
    const {response,inference}=await runPersistent(["persistent"],n=>rejectNumbered(n));
