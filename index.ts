@@ -1737,13 +1737,20 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 												};
 											}
 										}
+										// Compaction awaited a network call; another request may have
+										// recorded a floor crossing for this account meanwhile.
 										const postCompactionDeferral = compactionApplied
 											? getAccountQuotaDeferral(quotaObservationAccountKey, accountPolicyIndex(account))
-											: { defer: false, waitMs: 0 };
-										if (compactionApplied && postCompactionDeferral.defer && postCompactionDeferral.waitMs > 0) {
+											: undefined;
+										if (postCompactionDeferral?.defer && postCompactionDeferral.waitMs > 0) {
 											accountManager.markRateLimitedWithReason(account, postCompactionDeferral.waitMs, modelFamily, "quota", model);
+											if (postCompactionDeferral.accountFloor !== true) {
+												accountManager.recordRateLimit(account, modelFamily, model);
+											}
+											runtimeMetrics.accountRotations++;
+											runtimeMetrics.lastError = `Preemptive quota deferral for account ${account.index + 1}`;
 											accountManager.saveToDiskDebounced();
-											break;
+											continue;
 										}
 
 										// Consume a token before making the request for proactive rate limiting
