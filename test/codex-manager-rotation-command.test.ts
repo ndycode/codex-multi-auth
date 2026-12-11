@@ -639,6 +639,7 @@ describe("codex-multi-auth rotation command", () => {
 		expect(unbindCodexAppMock).toHaveBeenCalledTimes(1);
 		expect(infos.join("\n")).toContain("Codex app bind: running, port=4567");
 		expect(infos.join("\n")).toContain("Codex Desktop may hide history");
+		expect(infos.join("\n")).toContain("rotation bind-app --native`, then restart Codex Desktop");
 		expect(infos.join("\n")).toContain("model_reasoning_effort");
 		expect(infos.join("\n")).toContain("Unbound Codex app config");
 	});
@@ -1206,7 +1207,7 @@ describe("native bind CLI", () => {
 	it("points custom-provider binds at native mode for existing openai Desktop threads", async () => {
 		const { deps, infos } = createDeps({ storage: createStorage(Date.now()) });
 		expect(await runRotationCommand(["bind-app", "--custom-provider"], deps)).toBe(0);
-		expect(infos.join("\n")).toContain("rotation bind-app --native");
+		expect(infos.join("\n")).toContain("rotation bind-app --native`, then restart Codex Desktop");
 	});
 	it("does not print the openai thread hint for native binds", async () => {
 		const { deps, infos, bindCodexAppMock } = createDeps({ storage: createStorage(Date.now()) });

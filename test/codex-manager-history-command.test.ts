@@ -62,7 +62,7 @@ function createDeps(
 		readFile: (path: string) => {
 			const content = byPath.get(path);
 			if (content === undefined) {
-				throw new Error(`ENOENT: ${path}`);
+				throw Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
 			}
 			return content;
 		},
@@ -430,12 +430,13 @@ describe("runHistoryCommand provider mismatch (#802)", () => {
 		];
 	}
 
-	function withConfig(config: string | null, files = sessions()) {
+	function withConfig(config: string | null | Error, files = sessions()) {
 		const readRollout = createDeps(files).readFile as (path: string) => string;
 		return createDeps(files, {
 			readFile: (path: string) => {
 				if (path !== CONFIG_PATH) return readRollout(path);
-				if (config === null) throw new Error("ENOENT");
+				if (config === null) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+				if (config instanceof Error) throw config;
 				return config;
 			},
 		});
@@ -501,6 +502,29 @@ describe("runHistoryCommand provider mismatch (#802)", () => {
 		runHistoryCommand(["list"], deps);
 		expect(allOutput(deps.logInfo)).toContain("2 of 2 sessions were recorded under a provider other than the active `openai`");
 	});
+
+	it.each(["EACCES", "EBUSY", "EPERM"])(
+		"skips the mismatch check when config.toml exists but fails with %s",
+		(code) => {
+			const deps = withConfig(Object.assign(new Error(code), { code }));
+
+			runHistoryCommand(["list", "--json"], deps);
+			const parsed = JSON.parse(String(deps.logInfo.mock.calls[0]?.[0]));
+			expect(parsed.activeProvider).toBeNull();
+			expect(parsed.otherProviders).toEqual({});
+			expect(String(deps.logError.mock.calls[0]?.[0])).toContain(
+				`(${code}); skipping the provider mismatch check`,
+			);
+
+			deps.logInfo.mockClear();
+			runHistoryCommand(["list"], deps);
+			expect(allOutput(deps.logInfo)).not.toContain("recorded under a provider other than");
+
+			deps.logInfo.mockClear();
+			runHistoryCommand(["show", OPENAI_A, "--json"], deps);
+			expect(JSON.parse(String(deps.logInfo.mock.calls[0]?.[0])).providerMismatch).toBeNull();
+		},
+	);
 
 	it("reports the active provider and mismatch in history show --json", () => {
 		const deps = withConfig(`model_provider = "${PROXY}"\n`);

@@ -273,21 +273,29 @@ function toSummary(detail: HistorySessionDetail): HistorySessionSummary {
 	return summary;
 }
 
-function readActiveProvider(resolved: ReturnType<typeof resolveDeps>): string {
-	let rawConfig = "";
+/** Null when config.toml exists but cannot be read, so no provider is asserted. */
+function readActiveProvider(resolved: ReturnType<typeof resolveDeps>): string | null {
+	const configPath = join(resolved.getCodexHome(), "config.toml");
 	try {
-		rawConfig = resolved.readFile(join(resolved.getCodexHome(), "config.toml"));
-	} catch {
-		// No config.toml means Codex runs on its default provider.
+		return readActiveModelProvider(resolved.readFile(configPath));
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+			return readActiveModelProvider("");
+		}
+		const reason = (error as NodeJS.ErrnoException | null)?.code ?? String(error);
+		resolved.logError(
+			`Could not read ${configPath} (${reason}); skipping the provider mismatch check.`,
+		);
+		return null;
 	}
-	return readActiveModelProvider(rawConfig);
 }
 
 function countOtherProviders(
 	sessions: HistorySessionSummary[],
-	activeProvider: string,
+	activeProvider: string | null,
 ): Map<string, number> {
 	const counts = new Map<string, number>();
+	if (activeProvider === null) return counts;
 	for (const session of sessions) {
 		if (!session.provider || session.provider === activeProvider) continue;
 		counts.set(session.provider, (counts.get(session.provider) ?? 0) + 1);
@@ -308,11 +316,11 @@ function providerMismatchRemedy(activeProvider: string, otherProviders: string[]
 function printProviderMismatch(
 	resolved: ReturnType<typeof resolveDeps>,
 	sessionCount: number,
-	activeProvider: string,
+	activeProvider: string | null,
 	otherProviders: Map<string, number>,
 ): void {
 	const entries = [...otherProviders];
-	if (entries.length === 0) return;
+	if (activeProvider === null || entries.length === 0) return;
 	const total = entries.reduce((sum, [, count]) => sum + count, 0);
 	const breakdown = entries.map(([provider, count]) => `${provider} (${count})`).join(", ");
 	resolved.logInfo("");
@@ -399,7 +407,8 @@ function runHistoryShow(
 	}
 
 	const activeProvider = readActiveProvider(resolved);
-	const providerMismatch = !!match.provider && match.provider !== activeProvider;
+	const providerMismatch =
+		activeProvider === null ? null : !!match.provider && match.provider !== activeProvider;
 
 	if (json) {
 		resolved.logInfo(
@@ -433,7 +442,7 @@ function runHistoryShow(
 	}
 	resolved.logInfo("");
 	resolved.logInfo(`Resume with: codex resume ${match.id}`);
-	if (match.provider && providerMismatch) {
+	if (match.provider && activeProvider !== null && providerMismatch) {
 		resolved.logInfo(
 			`This thread was recorded under \`${match.provider}\`, but \`${activeProvider}\` is active. Codex Desktop may not answer in it.`,
 		);

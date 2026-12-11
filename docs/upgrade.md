@@ -128,6 +128,18 @@ The account pool under `~/.codex/multi-auth` carries over.
 
 ## Changes To Know About
 
+### Provider mismatch hints for Desktop threads
+
+`codex-multi-auth history` now reports sessions recorded under a provider other
+than the active `model_provider` in `config.toml` and names the bind that makes
+them answer again. After a custom-provider bind, older `openai` threads need
+`codex-multi-auth rotation bind-app --native`; threads started under the proxy
+need `rotation bind-app --custom-provider`. Restart Codex Desktop after either
+change. `rotation bind-app` and `rotation enable` print the same hint when they
+create a custom-provider bind. `history list --json` adds `activeProvider` and
+`otherProviders`; `history show --json` adds `activeProvider` and
+`providerMismatch`. Nothing is migrated and no session files change.
+
 ### Native Decisions API
 
 The runtime proxy accepts `POST /decisions` and `POST /v1/decisions`; the
