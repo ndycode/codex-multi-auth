@@ -54,6 +54,7 @@ import {
 	getSessionAffinityMaxEntries,
 	getSessionAffinityTtlMs,
 	getStreamStallTimeoutMs,
+	getRuntimeProxyMaxRequestBodyMiB,
 	getMinRotationIntervalMs,
 	getTokenInvalidationCooldownMs,
 	getTokenRefreshSkewMs,
@@ -79,6 +80,9 @@ import {
 	OPENAI_HEADERS,
 	OPENAI_HEADER_VALUES,
 	URL_PATHS,
+	isPersistentReasoningEffort,
+	resolveStreamStallTimeoutMs,
+	toCatalogReasoningEffort,
 } from "./constants.js";
 import { getModelFamily, type ModelFamily } from "./prompts/codex.js";
 import { CURRENT_CODEX_MODEL } from "./request/helpers/model-map.js";
@@ -1352,7 +1356,7 @@ export async function startRuntimeRotationProxy(
 			? configuredMaxRetries + 1
 			: DEFAULT_MAX_RUNTIME_ACCOUNT_ATTEMPTS;
 	const maxRequestBodyBytes =
-		options.maxRequestBodyBytes ?? MAX_REQUEST_BODY_BYTES;
+		options.maxRequestBodyBytes ?? getRuntimeProxyMaxRequestBodyMiB(pluginConfig) * 1024 * 1024;
 	const quotaRemainingPercentThreshold =
 		options.quotaRemainingPercentThreshold ?? DEFAULT_QUOTA_REMAINING_THRESHOLD;
 	const preemptiveQuotaScheduler = new PreemptiveQuotaScheduler({
@@ -1680,9 +1684,11 @@ async function handleRequestInner(
 			(isThreadGoalRequest && req.method === "POST")
 				? await readRequestBody(req, state.maxRequestBodyBytes)
 				: Buffer.alloc(0);
+		let parsedResponsesBody: ReturnType<typeof parseRequestBody> = null;
 		if (isResponsesRequest || isDecisionsRequest) {
 			requestBody = await decodeRequestBody(requestBody, incomingHeaders.get("content-encoding"), state.maxRequestBodyBytes);
 			const parsed = parseRequestBody(requestBody);
+			parsedResponsesBody = parsed;
 			if (!parsed || typeof parsed.model !== "string" || !parsed.model.trim()) {
 				throw createRuntimeProxyHttpError("Responses requests require a JSON object with a model.", 400, "invalid_request_body");
 			}
@@ -1715,6 +1721,14 @@ async function handleRequestInner(
 			context.headers.delete("content-encoding");
 			context.headers.delete("content-length");
 		}
+		// Persistent turns get Codex's own idle window on the success stream. The
+		// body parsed above still carries the client's reasoning: the OAuth
+		// rewrite only touches model and service_tier.
+		const requestedReasoning = isResponsesRequest ? parsedResponsesBody?.reasoning : undefined;
+		const responseStreamStallTimeoutMs = resolveStreamStallTimeoutMs(
+			state.streamStallTimeoutMs,
+			isRecord(requestedReasoning) ? requestedReasoning.effort : undefined,
+		);
 		// Explicit API/ZDR/PSP routes never touch the OAuth pool, so they stay available.
 		// Everything else would route through a manager the store no longer backs.
 		// A 401 would tell the native client its login is bad when the store is what
@@ -1920,7 +1934,7 @@ async function handleRequestInner(
 					res,
 					state.status,
 					() => { streamErrored = true; controller.abort(); },
-					state.streamStallTimeoutMs,
+					responseStreamStallTimeoutMs,
 					scanner.push,
  state.catalogEtag ? {"x-models-etag":state.catalogEtag} : undefined,
 					() => {scanner.result();return responseOutcome.finish();},
@@ -2248,7 +2262,7 @@ async function handleRequestInner(
 			const modelCatalog = requestModelCatalog;
 			if (!(state.nativeOpenai && isResponsesRequest && context.model === LUNA_RESERVE_MODEL && modelCatalog)) return;
 			const body = parseRequestBody(context.body);
-			const effort = isRecord(body?.reasoning) && typeof body.reasoning.effort === "string" ? body.reasoning.effort : undefined;
+			const effort = toCatalogReasoningEffort(isRecord(body?.reasoning) && typeof body.reasoning.effort === "string" ? body.reasoning.effort : undefined);
 			const tier = typeof body?.service_tier === "string" ? body.service_tier : undefined;
 			if (!state.capabilityFailures) state.capabilityFailures = new RuntimeCapabilityFailures(state.now);
 			const failures = state.capabilityFailures;
@@ -2500,7 +2514,8 @@ async function handleRequestInner(
 			const requestedModel = context.model;
 			if (!requestedModel) throw new Error("Missing requested model");
 			const requestedBody = parseRequestBody(requestBody);
-			const effort = isRecord(requestedBody?.reasoning) && typeof requestedBody.reasoning.effort === "string" ? requestedBody.reasoning.effort : undefined;
+			// Catalogs advertise `persistent`; Codex sends it as `disabled`.
+			const effort = toCatalogReasoningEffort(isRecord(requestedBody?.reasoning) && typeof requestedBody.reasoning.effort === "string" ? requestedBody.reasoning.effort : undefined);
 			const requestedTier = typeof requestedBody?.service_tier === "string" ? requestedBody.service_tier : undefined;
 			const failures = state.capabilityFailures ??= new RuntimeCapabilityFailures(state.now);
 			await modelCatalog.prepareRouting(
@@ -2528,6 +2543,18 @@ async function handleRequestInner(
 
    }
 			if (!supported) {
+				// Say which part is missing. A model that is listed but without the
+				// requested effort (today: `persistent`) otherwise reads as a missing model.
+				// Only when the model itself is usable (listed, not blocked by a learned
+				// model rejection) and the catalog is what leaves the effort out.
+				const effortMissing = effort !== undefined && eligible.some(account => workspaceModelScopes(account).some(scope =>
+					scope.routable &&
+					failures.supports(scope.id, requestedModel, undefined, requestedTier) &&
+					modelCatalog.supportsForRouting(scope.id, requestedModel, undefined, requestedTier) &&
+					!modelCatalog.supportsForRouting(scope.id, requestedModel, effort, requestedTier)));
+				if (effortMissing) {
+					writeJson(res, 403, { error: { code: "reasoning_effort_not_available_in_account_catalog", param: "reasoning.effort", message: `Reasoning effort '${effort}' is not advertised for ${requestedModel} by any eligible account. Pick another effort or wait until the account catalog lists it.` } }); return;
+				}
 				writeJson(res, 403, { error: { code: "model_not_available_in_account_catalog", message: "Selected model is not advertised by an eligible account. Refresh account access or account routing settings." } }); return;
 			}
 		}
@@ -3603,12 +3630,23 @@ async function handleRequestInner(
     const failure=state.nativeOpenai ? classifyCapabilityFailure(upstream.status,data) : null;
     upstream=new Response(errorBody,{status:upstream.status,headers:upstream.headers});
     if(failure){
+     // A capability 400/403/404 says nothing about account health. Hand back
+     // a half-open circuit probe so the next request on this account can run.
+     releaseUnusedProbe?.();
      lastCapabilityRejection={status:upstream.status,body:errorBody,headers:responseHeadersForClient(upstream.headers),account:refreshed.account};
      const body=parseRequestBody(context.body);
-     const effort=isRecord(body?.reasoning)&&typeof body.reasoning.effort==="string"?body.reasoning.effort:undefined;
+     const effort=toCatalogReasoningEffort(isRecord(body?.reasoning)&&typeof body.reasoning.effort==="string"?body.reasoning.effort:undefined);
      const tier=typeof body?.service_tier==="string"?body.service_tier:undefined;
      (state.capabilityFailures??=new RuntimeCapabilityFailures(state.now)).record(requestScope?.id ?? catalogAccountKey(refreshed.account),context.model,failure,effort,tier);
      rejectedWorkspaces.add(accountId);capabilityRejectionIsLatest=true;
+     // A rejected persistent turn is not worth another account: no catalog
+     // serves it yet, so rotating would only repeat the same 400 on every
+     // workspace. Hand the upstream error straight back.
+     if(failure==="effort"&&isPersistentReasoningEffort(effort)){
+      refundConsumedPoolToken(refreshed.account);
+      await forwardCapabilityRejection(lastCapabilityRejection);
+      return;
+     }
      if(pendingScopes && pendingScopes.length>1){
       pendingScopes.shift();attemptedIndexes.delete(refreshed.account.index);refundConsumedPoolToken(refreshed.account);state.status.retries++;continue;
      }
@@ -4187,7 +4225,7 @@ async function handleRequestInner(
 					state.sessionAffinityStore?.forgetSession(context.sessionKey);
 					streamState.accountManager.saveToDiskDebounced();
 				},
-				state.streamStallTimeoutMs,
+				responseStreamStallTimeoutMs,
 				usageScanner.push,
 				{...(budgetAdvisory.level === "soft" ? buildContextBudgetHeaders(budgetAdvisory) : {}),...(state.catalogEtag ? {"x-models-etag":state.catalogEtag} : {})},
 				() => {usageScanner.result();return responseOutcome.finish();},
@@ -4212,7 +4250,7 @@ async function handleRequestInner(
 				const rejection = classifyCapabilityFailure(400, responseOutcome.rejection);
 				if (rejection && context.model) {
 					const body = parseRequestBody(context.body);
-					const effort = isRecord(body?.reasoning) && typeof body.reasoning.effort === "string" ? body.reasoning.effort : undefined;
+					const effort = toCatalogReasoningEffort(isRecord(body?.reasoning) && typeof body.reasoning.effort === "string" ? body.reasoning.effort : undefined);
 					const tier = typeof body?.service_tier === "string" ? body.service_tier : undefined;
 					const scope = workspaceModelScopes(refreshed.account).find(item => item.accountId === accountId);
 					(state.capabilityFailures ??= new RuntimeCapabilityFailures(state.now)).record(scope?.id ?? catalogAccountKey(refreshed.account), context.model, rejection, effort, tier);

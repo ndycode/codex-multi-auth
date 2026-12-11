@@ -102,6 +102,7 @@ These are safe for most operators and cover the common day-to-day adjustments.
 | `CODEX_TUI_GLYPHS=ascii\|unicode\|auto` | TUI glyph mode (`auto` detects from `WT_SESSION`/`TERM_PROGRAM`/`TERM`) |
 | `CODEX_AUTH_FETCH_TIMEOUT_MS=<ms>` | HTTP request timeout (default `60000`, min `1000`) |
 | `CODEX_AUTH_STREAM_STALL_TIMEOUT_MS=<ms>` | Stream stall timeout (default `45000`, min `1000`) |
+| `CODEX_AUTH_RUNTIME_PROXY_MAX_REQUEST_BODY_MIB=<MiB>` | Local proxy request-body limit (default `64`, range `1`–`512`) |
 | `CODEX_AUTH_SCHEDULING_STRATEGY=hybrid\|sequential` | Account scheduling strategy (default `hybrid`); see [Sequential / drain-first scheduling](#sequential--drain-first-scheduling) |
 | `CODEX_AUTH_MIN_ROTATION_INTERVAL_MS=<ms>` | Minimum time between global account switches (default `60000`; `0` disables the last-served bias) |
 | `CODEX_AUTH_TOKEN_INVALIDATION_COOLDOWN_MS=<ms>` | Cooldown after an explicit upstream token revocation (default `300000`) |
@@ -200,6 +201,22 @@ The proxy preserves request bodies and streaming responses, replaces outbound au
 - **Token-invalidation detection**: when the upstream or the token-refresh endpoint returns an explicit OAuth revocation message, the proxy returns the error directly to the client instead of rotating to the next account. The affected account receives a 5-minute cooldown (`tokenInvalidationCooldownMs`, default `300000`) instead of the generic 30-second auth-failure cooldown. Configure via `CODEX_AUTH_TOKEN_INVALIDATION_COOLDOWN_MS`.
 - **Rotation-rate throttle**: the proxy biases account selection toward the last-served account for a configurable window (default 60 seconds, `minRotationIntervalMs`). Accounts that are rate-limited or cooling down are still rotated around. Configure via `CODEX_AUTH_MIN_ROTATION_INTERVAL_MS` or set to `0` to disable.
 
+### Local request-body size limit
+
+Long sessions and image-heavy requests can exceed the default local proxy limit of 64 MiB, returning HTTP 413 (`runtime_rotation_proxy_payload_too_large`). To increase the local limit, merge the following into the existing `<multi-auth root>/settings.json` (do not replace unrelated settings):
+
+```json
+{
+  "pluginConfig": {
+    "runtimeProxyMaxRequestBodyMiB": 512
+  }
+}
+```
+
+The setting accepts whole MiB from 1 to 512; one MiB is 1,048,576 bytes. The environment variable `CODEX_AUTH_RUNTIME_PROXY_MAX_REQUEST_BODY_MIB` overrides the persisted setting. Numeric environment values are clamped to this range and rounded down to whole MiB. Restart the affected proxy process after changing the setting. Use `codex-multi-auth config explain` to inspect the effective value.
+
+This limits local HTTP request bodies (including decoded compressed bodies) and WebSocket messages. Larger limits can significantly increase peak memory consumption, especially with concurrent requests; keep 64 MiB unless needed. This setting does not change the upstream provider's payload, context, quota, or access limits.
+
 ### Sequential / drain-first scheduling
 
 `schedulingStrategy` controls how the proxy picks an account for each request:
@@ -260,7 +277,9 @@ Keep these enabled for most environments:
 The shipped config templates expose first-class current OpenAI model aliases:
 
 - both templates lead with GPT-6.2 Astra (`gpt-6.2-astra`, 272K Codex context) and GPT-6.2 Sol (`gpt-6.2-sol`, 500K Codex context), followed by GPT-6.1 Sol (`gpt-6.1-sol`, the upstream catalog's default and priority-1 model), GPT-6.1 Terra (`gpt-6.1-terra`, 500K Codex context) and GPT-6 Astra (`gpt-6-astra`). Both 6.2 models support up to 1M through an explicit context-window override. Bare `gpt-6.2` resolves to `gpt-6.2-sol`; bare `gpt-6.1` resolves to `gpt-6.1-sol`; any 6.1 id with a `terra` token resolves to `gpt-6.1-terra`; bare `gpt-6` and `astra` resolve to the flagship Astra. GPT-6.2 accepts `low` through `max` plus Codex's client-side `ultra` tier (sent as `max`); the existing 6.1/6.0 ladder accepts `low` through `ultra` (Luna stops at `max`) and rejects `none`/`minimal`, which are coerced up to `low`
+- both templates also list GPT-6.3 Astra (`gpt-6.3-astra`) right after the 6.2 models. It is live on the OpenAI API but not yet in the ChatGPT-account Codex catalog, so ChatGPT OAuth requests for it return the unsupported-model error until OpenAI enables it there. Astra is the only 6.3 tier, so bare `gpt-6.3`, dated snapshots and other 6.3 tier names resolve to it. An id with a `codex` token, such as `gpt-6.3-codex`, follows the Codex family rules instead, like any other GPT-6 id. OpenAI has not published separate 6.3 context values, so it reuses 6.2 Astra's 272K picker context. Its effort ladder is 6.2's (`low` through `max` plus `ultra`) plus `persistent`, the long-running mode. It has no pricing card yet, so its cost is reported as unknown
+- `persistent` is a selectable effort (`reasoningEffort: "persistent"`, the `persistent` variant, or a `-persistent` model id). Like upstream Codex, the plugin sends it as `reasoning.effort: "disabled"` on the wire. It is never stepped down to another effort, even on a model that does not list it, so an upstream rejection reaches you as-is. A persistent turn skips fast-session tuning, only falls back to a model that also lists `persistent` (none does yet, so in practice it never falls back), does not rotate accounts or API credentials on an effort rejection, and gets a stream stall timeout of at least 300s (Codex's own idle window) instead of the usual 45s. A longer configured timeout still applies. The OpenAI API accepts it on `gpt-6.3-astra` and rejects it on `gpt-6.2-astra`. The ChatGPT Codex catalog does not list it on any model yet
 - both templates also list GPT-6 Sol (`gpt-6-sol`, the everyday workhorse) and GPT-6 Luna (`gpt-6-luna`, the small, cheap tier), added to the upstream Codex catalog on 2026-09-22. Sol takes `low` through `ultra`; Luna stops at `max`, the same split as the 5.6 tiers. There is no GPT-6 Terra: an id such as `gpt-6-terra` resolves to Sol, which is where upstream Codex migrates `gpt-5.6-terra` users. Bare `sol` and `luna` are not aliases for the GPT-6 tiers
 - any GPT-6 id the alias table does not name resolves to Astra rather than falling back to the previous generation, unless it carries a `sol` or `luna` tier token, which picks that tier (`gpt-6-sol-2026-09-22` stays on Sol), or a `6.N` minor token. GPT-6.2 is an explicit minor family: `gpt-6.2-astra` and `gpt-6.2-sol` stay on their named models, while bare `gpt-6.2` follows the Sol alias. This covers dated snapshots such as `gpt-6.2-astra-2026-11-17` and `gpt-6-astra-2026-09-03`, plus tiers added after this release. An id carrying `aeon` resolves to the matching Astra flagship — the leaked `gpt-6-astra-aeon` slug was never a durable catalog model and is retired onto `gpt-6-astra`
-- unsupported-model fallback is opt-in. When enabled, GPT-6.2 Astra retries GPT-6.2 Sol, then GPT-6.1 Sol; GPT-6.2 Sol retries GPT-6.1 Sol. The request-attempt budget still bounds the walk, so a request can stop before the older shared floor when every newer model is unavailable
+- in the plugin, unsupported-model fallback is opt-in. The `codex` wrapper retries an unsupported model on the next one by default, but only moves a persistent turn to a model that also lists `persistent`. When enabled, GPT-6.3 Astra retries GPT-6.2 Astra, GPT-6.2 Astra retries GPT-6.2 Sol, then GPT-6.1 Sol; GPT-6.2 Sol retries GPT-6.1 Sol. The request-attempt budget still bounds the walk, so a request can stop before the older shared floor when every newer model is unavailable
 - `gpt-5.5` and `gpt-5.5-pro` (including dated snapshot ids) resolve to `gpt-6-sol` and `gpt-6-astra` respectively — upstream's migration targets ahead of the 2026-10-14 OAuth retirement — rather than being sent to the backend verbatim

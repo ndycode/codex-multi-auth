@@ -1752,6 +1752,40 @@ describe('createEntitlementErrorResponse', () => {
 				expect(result?.deferredFastSessionInputTrim).toBeUndefined();
 			});
 
+			it('suppresses deferred fast-session trimming when config selects persistent', async () => {
+				const { transformRequestForCodex } = await import('../lib/request/fetch-helpers.js');
+				const input = [
+					{ id: 'msg_1', type: 'message', role: 'user', content: 'hello' },
+					{ id: 'msg_2', type: 'message', role: 'assistant', content: 'hi' },
+				];
+				const options = {
+					fastSession: true,
+					fastSessionStrategy: 'always' as const,
+					fastSessionMaxInputItems: 1,
+					deferFastSessionInputTrimming: true,
+				};
+				const persistent = await transformRequestForCodex(
+					{ body: JSON.stringify({ model: 'gpt-6.3-astra', input }) },
+					'https://example.com',
+					{ global: {}, models: { 'gpt-6.3-astra': { options: { reasoningEffort: 'persistent' } } } },
+					true,
+					undefined,
+					options,
+				);
+				expect(persistent?.body.reasoning?.effort).toBe('disabled');
+				expect(persistent?.deferredFastSessionInputTrim).toBeUndefined();
+
+				const ordinary = await transformRequestForCodex(
+					{ body: JSON.stringify({ model: 'gpt-6.3-astra', input }) },
+					'https://example.com',
+					{ global: {}, models: { 'gpt-6.3-astra': { options: { reasoningEffort: 'high' } } } },
+					true,
+					undefined,
+					options,
+				);
+				expect(ordinary?.deferredFastSessionInputTrim).toBeDefined();
+			});
+
 			it('rethrows store=false background guardrail errors at the fetch layer', async () => {
 				const { transformRequestForCodex } = await import('../lib/request/fetch-helpers.js');
 

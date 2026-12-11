@@ -16,7 +16,7 @@ const modelId = z
 const programId = z.string().min(1).max(80).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/);
 const accessPrograms = z.record(programId, z.array(programId).max(32))
 	.refine(value => Object.keys(value).length <= 16);
-const reasoningLevel = z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
+const reasoningLevel = z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
 const inputModalities = z.array(z.enum(["text", "image"]))
 	.min(1)
 	.max(2)
@@ -53,7 +53,7 @@ const routeSchema = z.object({
 	modelDaybreakPrograms: z.record(modelId, z.enum(["daybreak_blue", "daybreak_red"]))
 		.refine(value => Object.keys(value).length <= 1000).optional(),
 	/** Operator-declared model capability metadata when API discovery omits it. */
-	modelReasoningLevels: z.record(modelId, z.array(reasoningLevel).max(8))
+	modelReasoningLevels: z.record(modelId, z.array(reasoningLevel).max(9))
 		.refine(value => Object.keys(value).length <= 1000).optional(),
 	modelInputModalities: z.record(modelId, inputModalities)
 		.refine(value => Object.keys(value).length <= 1000).optional(),

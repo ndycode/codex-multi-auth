@@ -125,6 +125,7 @@ export const REASONING_EFFORTS = [
 	"xhigh",
 	"max",
 	"ultra",
+	"persistent",
 ] as const;
 
 /**
@@ -135,8 +136,61 @@ export const REASONING_EFFORTS = [
  */
 export type ModelReasoningEffort = (typeof REASONING_EFFORTS)[number];
 
+/**
+ * `persistent` is GPT-6.3 Astra's long-running mode. Like `ultra` it is a
+ * local name: upstream Codex keeps "persistent" in settings and sends
+ * `reasoning.effort: "disabled"` on the wire (`resolve_reasoning_effort` in
+ * codex-rs/protocol/src/openai_models/reasoning_effort.rs). Unlike `ultra` it
+ * is never stepped down to another effort.
+ */
+export const PERSISTENT_REASONING_EFFORT = "persistent";
+export const PERSISTENT_WIRE_REASONING_EFFORT = "disabled";
+
 /** Effort levels the Responses API actually accepts. */
-export type WireReasoningEffort = Exclude<ModelReasoningEffort, "ultra">;
+export type WireReasoningEffort =
+	| Exclude<ModelReasoningEffort, "ultra" | "persistent">
+	| typeof PERSISTENT_WIRE_REASONING_EFFORT;
+
+/**
+ * True for an effort value that means a persistent turn, in either its local
+ * spelling or its wire spelling. Case and surrounding space are ignored.
+ */
+export function isPersistentReasoningEffort(effort: unknown): boolean {
+	if (typeof effort !== "string") return false;
+	const normalized = effort.trim().toLowerCase();
+	return (
+		normalized === PERSISTENT_REASONING_EFFORT ||
+		normalized === PERSISTENT_WIRE_REASONING_EFFORT
+	);
+}
+
+/**
+ * Idle window for a persistent turn's response stream. It matches Codex's own
+ * `DEFAULT_STREAM_IDLE_TIMEOUT_MS` (codex-rs/model-provider-info). The usual
+ * 45s stall timeout is tuned for ordinary turns; a long-running turn can go
+ * quiet for longer, and cutting it off would also cool the account down as a
+ * network failure.
+ */
+export const PERSISTENT_STREAM_STALL_TIMEOUT_MS = 300_000;
+
+/** Stream stall timeout for a request, widened for persistent turns only. */
+export function resolveStreamStallTimeoutMs(baseMs: number, effort: unknown): number {
+	return isPersistentReasoningEffort(effort)
+		? Math.max(baseMs, PERSISTENT_STREAM_STALL_TIMEOUT_MS)
+		: baseMs;
+}
+
+/**
+ * Map a wire effort back to the name model catalogs advertise. Catalogs list
+ * `persistent`, while a Codex request body carries `disabled`, so routing has
+ * to compare the catalog name or it would treat every persistent turn as
+ * unsupported.
+ */
+export function toCatalogReasoningEffort(effort: string): string;
+export function toCatalogReasoningEffort(effort: string | undefined): string | undefined;
+export function toCatalogReasoningEffort(effort: string | undefined): string | undefined {
+	return effort === PERSISTENT_WIRE_REASONING_EFFORT ? PERSISTENT_REASONING_EFFORT : effort;
+}
 
 /**
  * Model ids whose final segment is an effort word but is part of the NAME.

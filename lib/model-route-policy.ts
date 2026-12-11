@@ -195,7 +195,7 @@ export function modelEntitlements(model: RouteModel) {
 								string,
 								"verified" | "unsupported" | "unverified" | "downgraded",
 							] =>
-								/^(responses|fast|ultrafast|effort:(none|minimal|low|medium|high|xhigh|max|ultra)|program:cyber:(standard|daybreak_blue|daybreak_red))$/.test(
+								/^(responses|fast|ultrafast|effort:(none|minimal|low|medium|high|xhigh|max|ultra|persistent)|program:cyber:(standard|daybreak_blue|daybreak_red))$/.test(
 									entry[0],
 								) &&
 								[

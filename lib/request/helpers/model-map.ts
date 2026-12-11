@@ -279,6 +279,19 @@ const GPT_62_EFFORTS = [
 	"ultra",
 ] as const satisfies readonly ModelReasoningEffort[];
 
+/** GPT-6.3 Astra. Live on the OpenAI API, but not yet in the ChatGPT-account
+ * Codex catalog, so ChatGPT OAuth requests get the unsupported-model error
+ * until OpenAI enables it there. Astra is the only 6.3 tier, so bare `gpt-6.3`
+ * resolves to it. It keeps the 6.2 ladder and adds `persistent`, the
+ * long-running mode upstream Codex added for it (sent as `disabled` on the
+ * wire, see PERSISTENT_WIRE_REASONING_EFFORT). */
+const GPT_63_ASTRA_MODEL = "gpt-6.3-astra";
+const GPT_63_FLAGSHIP_ALIAS = "gpt-6.3";
+const GPT_63_EFFORTS = [
+	...GPT_62_EFFORTS,
+	"persistent",
+] as const satisfies readonly ModelReasoningEffort[];
+
 /**
  * Cyber-specialty models from the upstream Codex catalog
  * (openai/codex `codex-rs/models-manager/models.json`).
@@ -369,6 +382,13 @@ const GENERAL_GPT5_GENERIC_VARIANTS: Record<GeneralGpt5Variant, string> = {
  * present in the latest upstream release.
  */
 export const MODEL_PROFILES: Record<string, ModelProfile> = {
+	[GPT_63_ASTRA_MODEL]: {
+		normalizedModel: GPT_63_ASTRA_MODEL,
+		promptFamily: "gpt-5.2",
+		defaultReasoningEffort: "medium",
+		supportedReasoningEfforts: GPT_63_EFFORTS,
+		capabilities: TOOL_CAPABILITIES.full,
+	},
 	[GPT_62_ASTRA_MODEL]: {
 		normalizedModel: GPT_62_ASTRA_MODEL,
 		promptFamily: "gpt-5.2",
@@ -526,6 +546,8 @@ function addGpt56Aliases(): void {
 }
 
 function addGpt6Aliases(): void {
+	addEffortAliases(GPT_63_ASTRA_MODEL, GPT_63_ASTRA_MODEL, GPT_63_EFFORTS);
+	addEffortAliases(GPT_63_FLAGSHIP_ALIAS, GPT_63_ASTRA_MODEL, GPT_63_EFFORTS);
 	addEffortAliases(GPT_62_ASTRA_MODEL, GPT_62_ASTRA_MODEL, GPT_62_EFFORTS);
 	addEffortAliases(GPT_62_SOL_MODEL, GPT_62_SOL_MODEL, GPT_62_EFFORTS);
 	// Match the existing bare-minor convention (`gpt-6.1` -> Sol).
@@ -763,6 +785,9 @@ function resolveGpt6CatalogModel(modelId: string): string | undefined {
 	const isGpt62 =
 		(isGpt6 && gptIndex !== -1 && tokens[gptIndex + 2] === "2") ||
 		(gpt6Index !== -1 && tokens[gpt6Index + 1] === "2");
+	const isGpt63 =
+		(isGpt6 && gptIndex !== -1 && tokens[gptIndex + 2] === "3") ||
+		(gpt6Index !== -1 && tokens[gpt6Index + 1] === "3");
 	// A bare `astra` token counts too. OpenAI's own launch material and every
 	// picker label say "Astra" without the `gpt-6` prefix, so `Astra Pro` and
 	// `astra-fast` reach this resolver with no version tokens at all; without
@@ -784,6 +809,9 @@ function resolveGpt6CatalogModel(modelId: string): string | undefined {
 	// `aeon` was the leaked long-horizon Astra variant; retired, its ids run on
 	// the flagship. `astra` keeps its own canonical id because Astra is a
 	// behaviourally different model, not a rename of the Sol workhorse.
+	// Astra is the only 6.3 tier, so every 6.3 id runs on it. Without this
+	// branch `gpt-6.3-astra` fell to the 6.0 flagship below.
+	if (isGpt63) return GPT_63_ASTRA_MODEL;
 	if (tokens.includes("aeon")) return isGpt62 ? GPT_62_ASTRA_MODEL : GPT_6_ASTRA_MODEL;
 	if (isAstra) return isGpt62 ? GPT_62_ASTRA_MODEL : GPT_6_ASTRA_MODEL;
 	if (isGpt62) return tokens.includes("astra") ? GPT_62_ASTRA_MODEL : GPT_62_SOL_MODEL;
@@ -1015,7 +1043,10 @@ export function resolveProbeReasoningEffort(
 		}
 	}
 	const fallback = profile.defaultReasoningEffort;
-	return fallback === "ultra" ? "max" : fallback;
+	if (fallback === "ultra") return "max";
+	// A probe must stay cheap; never start a long-running turn for one.
+	if (fallback === "persistent") return "medium";
+	return fallback;
 }
 
 /**
