@@ -116,6 +116,8 @@ import {
 	LOG_STAGES,
 	PLUGIN_NAME,
 	PROVIDER_ID,
+	isPersistentReasoningEffort,
+	resolveStreamStallTimeoutMs,
 } from "./lib/constants.js";
 import { handleContextOverflow } from "./lib/context-overflow.js";
 import { ContextBudgetGuard } from "./lib/context-budget-guard.js";
@@ -1957,8 +1959,15 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 													break;
 												}
 
-												const fallbackModel =
-													resolveUnsupportedCodexFallbackModel({
+												// A persistent turn never falls back to another model:
+												// the fallback would either reject the effort or need it
+												// stepped down, and a silent downgrade is never wanted.
+												const persistentTurn = isPersistentReasoningEffort(
+													transformedBody?.reasoning?.effort,
+												);
+												const fallbackModel = persistentTurn
+													? undefined
+													: resolveUnsupportedCodexFallbackModel({
 														requestedModel: model,
 														errorBody,
 														attemptedModels: attemptedUnsupportedFallbackModels,
@@ -2445,9 +2454,17 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 													}
 													break;
 												}
+												// A 400 on a persistent turn is the backend refusing the
+												// effort, not a sign this account is unhealthy for the model.
+												const persistentEffortRejected =
+													errorResponse.status === 400 &&
+													isPersistentReasoningEffort(
+														transformedBody?.reasoning?.effort,
+													);
 												if (
 													!rateLimit &&
 													!unsupportedModelInfo.isUnsupported &&
+													!persistentEffortRejected &&
 													errorResponse.status !== 403
 												) {
 													capabilityPolicyStore.recordFailure(
@@ -2809,7 +2826,11 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 													{
 														maxFailovers: streamFailoverMax,
 														softTimeoutMs: streamFailoverSoftTimeoutMs,
-														hardTimeoutMs: streamFailoverHardTimeoutMs,
+														// Persistent turns get Codex's own idle window.
+														hardTimeoutMs: resolveStreamStallTimeoutMs(
+															streamFailoverHardTimeoutMs,
+															transformedBody?.reasoning?.effort,
+														),
 														requestInstanceId:
 															requestCorrelationId ?? undefined,
 													},
@@ -2852,7 +2873,10 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 															});
 														}
 													},
-													streamStallTimeoutMs,
+													streamStallTimeoutMs: resolveStreamStallTimeoutMs(
+														streamStallTimeoutMs,
+														transformedBody?.reasoning?.effort,
+													),
 												},
 											);
 

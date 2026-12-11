@@ -374,6 +374,9 @@ export const UNPRICED_ROUTABLE_MODELS = [
 	// exposes usage percentage, not a public per-token dollar rate; cost budgets
 	// therefore remain fail-closed instead of borrowing Luna API pricing.
 	"gpt-reserve",
+	// GPT-6.3 Astra has no published rate in the reference docs this was
+	// written against. Borrowing 6.2 Astra's card would be a guess.
+	"gpt-6.3-astra",
 	// The Daybreak cyber models are sold under a separate controlled-access
 	// agreement with no public per-token rate.
 	"gpt-daybreak-blue-latest",

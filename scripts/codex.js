@@ -836,6 +836,73 @@ function resolveStatusModel(args, env = process.env) {
 	);
 }
 
+function stripTomlScalar(rawValue) {
+	const value = rawValue.replace(/\s+#.*$/, "").trim();
+	const quoted = value.match(/^["'](.*)["']$/);
+	return (quoted ? quoted[1] : value).trim() || null;
+}
+
+/**
+ * Read `key` from config.toml the way Codex applies it: the active profile's
+ * `[profiles.<name>]` table first, then the top level. Values inside any other
+ * table (an inactive profile, `[model_providers.x]`, ...) do not count.
+ */
+function readEffectiveCodexConfigValue(rawConfig, key, profileOverride) {
+	const topLevel = new Map();
+	const profiles = new Map();
+	let table = null;
+	for (const line of rawConfig.split(/\r?\n/)) {
+		const header = line.match(/^\s*\[([^\]]+)\]\s*(?:#.*)?$/);
+		if (header) {
+			table = (header[1] ?? "").trim();
+			continue;
+		}
+		const assignment = line.match(/^\s*([A-Za-z0-9_.-]+)\s*=\s*(.+)$/);
+		if (!assignment) continue;
+		const name = assignment[1] ?? "";
+		const value = stripTomlScalar(assignment[2] ?? "");
+		if (table === null) {
+			if (!topLevel.has(name)) topLevel.set(name, value);
+			continue;
+		}
+		const profileTable = table.match(/^profiles\.(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))$/);
+		if (!profileTable) continue;
+		const profileName = profileTable[1] ?? profileTable[2] ?? profileTable[3] ?? "";
+		const values = profiles.get(profileName) ?? new Map();
+		if (!values.has(name)) values.set(name, value);
+		profiles.set(profileName, values);
+	}
+	const activeProfile = profileOverride ?? topLevel.get("profile") ?? null;
+	const profileValue = activeProfile ? profiles.get(activeProfile)?.get(key) : undefined;
+	return profileValue ?? topLevel.get(key) ?? null;
+}
+
+/**
+ * The reasoning effort a forwarded run actually uses: a `-c` override, then
+ * the active profile, then the top-level config.toml value.
+ */
+function resolveEffectiveReasoningEffort(args, env = process.env) {
+	// Anything after `--` is prompt text, not an option.
+	const promptBoundary = args.indexOf("--");
+	const optionArgs = promptBoundary === -1 ? args : args.slice(0, promptBoundary);
+	const override = extractConfigOverrideValue(optionArgs, "model_reasoning_effort");
+	if (override) return override;
+	const profileOverride =
+		extractArgValue(optionArgs, "--profile", "-p") ??
+		extractConfigOverrideValue(optionArgs, "profile");
+	const configPath = join(resolveCodexHomeDir(env), "config.toml");
+	try {
+		if (!existsSync(configPath)) return null;
+		return readEffectiveCodexConfigValue(
+			readFileSync(configPath, "utf8"),
+			"model_reasoning_effort",
+			profileOverride,
+		);
+	} catch {
+		return null;
+	}
+}
+
 function resolveStatusReasoningEffort(args, env = process.env) {
 	return (
 		extractConfigOverrideValue(args, "model_reasoning_effort") ??
@@ -1484,6 +1551,7 @@ const RETIRED_MODEL_REPLACEMENTS = {
 // test/codex-model-resolution.test.ts; `gpt-6-luna` closes the general walks
 // because it ships on the most plans of any catalog model.
 const WRAPPER_UNSUPPORTED_MODEL_FALLBACK_CHAIN = {
+	"gpt-6.3-astra": ["gpt-6.2-astra"],
 	"gpt-6.2-astra": ["gpt-6.2-sol"],
 	"gpt-6.2-sol": ["gpt-6.1-sol"],
 	"gpt-6.1-sol": ["gpt-6-sol"],
@@ -1552,10 +1620,29 @@ function extractUnsupportedModelFromOutput(output) {
 	return undefined;
 }
 
+function isPersistentReasoningEffortValue(effort) {
+	if (typeof effort !== "string") return false;
+	const normalized = effort.trim().replace(/^["']|["']$/g, "").trim().toLowerCase();
+	return normalized === "persistent" || normalized === "disabled";
+}
+
+function modelSupportsPersistentEffort(model) {
+	const supported = SUPPORTED_REASONING_EFFORTS_BY_MODEL[normalizeRequestedModel(model)];
+	return Array.isArray(supported) && supported.includes("persistent");
+}
+
+/**
+ * `reasoningEffort` is the effort the failed run used. A persistent turn only
+ * moves to a fallback that also lists `persistent`: the retry keeps the
+ * user's effort args, so any other target would fail on the effort instead,
+ * and stepping the effort down would be a silent downgrade. With no such
+ * target the original unsupported-model error stands.
+ */
 function resolveUnsupportedModelRetryTarget(
 	requestedModel,
 	output,
 	attemptedModels = [],
+	{ reasoningEffort } = {},
 ) {
 	if (
 		typeof output !== "string" ||
@@ -1592,10 +1679,11 @@ function resolveUnsupportedModelRetryTarget(
 			: undefined) ??
 		[];
 
+	const persistentTurn = isPersistentReasoningEffortValue(reasoningEffort);
 	for (const fallbackModel of fallbackChain) {
-		if (fallbackModel !== blockedModel && !attempted.has(fallbackModel)) {
-			return fallbackModel;
-		}
+		if (fallbackModel === blockedModel || attempted.has(fallbackModel)) continue;
+		if (persistentTurn && !modelSupportsPersistentEffort(fallbackModel)) continue;
+		return fallbackModel;
 	}
 
 	return undefined;
@@ -2171,12 +2259,24 @@ async function forwardToRealCodex(codexBin, rawArgs, baseEnv = process.env) {
 			return result.exitCode;
 		}
 
+		const reasoningEffort = resolveEffectiveReasoningEffort(currentArgs, baseEnv);
 		const fallbackModel = resolveUnsupportedModelRetryTarget(
 			requestedModel,
 			result.output,
 			[...attemptedModels],
+			{ reasoningEffort },
 		);
 		if (!fallbackModel) {
+			if (
+				isPersistentReasoningEffortValue(reasoningEffort) &&
+				resolveUnsupportedModelRetryTarget(requestedModel, result.output, [
+					...attemptedModels,
+				])
+			) {
+				console.error(
+					`codex-multi-auth: model ${requestedModel ?? "requested model"} is unsupported on this ChatGPT Codex surface. Not retrying on another model because none of the fallbacks supports the persistent reasoning effort.`,
+				);
+			}
 			return result.exitCode;
 		}
 
@@ -2227,6 +2327,7 @@ function hasCliAuthCredentialsStoreOverride(args) {
 // and its GPT-5 normalization helpers.
 // This wrapper runs before the TypeScript build, so it cannot import that source.
 const SUPPORTED_REASONING_EFFORTS_BY_MODEL = {
+	"gpt-6.3-astra": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
 	"gpt-6.2-astra": ["low", "medium", "high", "xhigh", "max", "ultra"],
 	"gpt-6.2-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
 	"gpt-6-astra": ["low", "medium", "high", "xhigh", "max", "ultra"],
@@ -2254,6 +2355,9 @@ const REASONING_FALLBACKS = {
 	ultra: ["ultra", "max", "xhigh", "high", "medium", "low", "minimal", "none"],
 };
 
+// `persistent` (GPT-6.3 Astra's long-running mode) is deliberately absent:
+// an effort outside this set passes through untouched, and Codex itself maps
+// it to its wire name. Coercing it would silently downgrade a persistent turn.
 const KNOWN_REASONING_EFFORTS = new Set(Object.keys(REASONING_FALLBACKS));
 
 // Effort suffixes generated as model aliases (e.g. `gpt-5.5-high`). This is the
@@ -2310,6 +2414,11 @@ const GPT_62_ASTRA_MODEL = "gpt-6.2-astra";
 const GPT_62_SOL_MODEL = "gpt-6.2-sol";
 const GPT_62_FLAGSHIP_ALIAS = "gpt-6.2";
 const GPT_62_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
+// GPT-6.3 Astra, the only 6.3 tier. API only for now: the ChatGPT-account
+// Codex catalog does not list it yet. Mirrors lib/request/helpers/model-map.ts.
+const GPT_63_ASTRA_MODEL = "gpt-6.3-astra";
+const GPT_63_FLAGSHIP_ALIAS = "gpt-6.3";
+const GPT_63_EFFORTS = [...GPT_62_EFFORTS, "persistent"];
 // Daybreak cyber models from the upstream Codex catalog. `red` is the
 // cyber-permissive variant, `blue` the defensive one.
 const DAYBREAK_BLUE_MODEL = "gpt-daybreak-blue-latest";
@@ -2501,6 +2610,8 @@ function seedRequestedModelAliases() {
 		GPT_6_ASTRA_MODEL,
 		GPT_6_ASTRA_EFFORTS,
 	);
+	addRequestedModelEffortAliases(GPT_63_ASTRA_MODEL, GPT_63_ASTRA_MODEL, GPT_63_EFFORTS);
+	addRequestedModelEffortAliases(GPT_63_FLAGSHIP_ALIAS, GPT_63_ASTRA_MODEL, GPT_63_EFFORTS);
 	addRequestedModelEffortAliases(GPT_62_ASTRA_MODEL, GPT_62_ASTRA_MODEL, GPT_62_EFFORTS);
 	addRequestedModelEffortAliases(GPT_62_SOL_MODEL, GPT_62_SOL_MODEL, GPT_62_EFFORTS);
 	addRequestedModelEffortAliases(GPT_62_FLAGSHIP_ALIAS, GPT_62_SOL_MODEL, GPT_62_EFFORTS);
@@ -2652,6 +2763,9 @@ function resolveGpt6RequestedModel(stripped) {
 	const isGpt62 =
 		(isGpt6 && gptIndex !== -1 && tokens[gptIndex + 2] === "2") ||
 		(gpt6Index !== -1 && tokens[gpt6Index + 1] === "2");
+	const isGpt63 =
+		(isGpt6 && gptIndex !== -1 && tokens[gptIndex + 2] === "3") ||
+		(gpt6Index !== -1 && tokens[gpt6Index + 1] === "3");
 	// A bare `astra` token counts too: picker labels and OpenAI's own material
 	// say "Astra" with no `gpt-6` prefix, so `Astra Pro` arrives with no version
 	// tokens and would otherwise miss every branch and land on the default.
@@ -2665,6 +2779,8 @@ function resolveGpt6RequestedModel(stripped) {
 	if ((!isGpt6 && !isAstra) || tokens.includes("codex")) {
 		return "";
 	}
+	// Astra is the only 6.3 tier, so every 6.3 id runs on it.
+	if (isGpt63) return GPT_63_ASTRA_MODEL;
 	if (tokens.includes("aeon")) return isGpt62 ? GPT_62_ASTRA_MODEL : GPT_6_ASTRA_MODEL;
 	if (isAstra) return isGpt62 ? GPT_62_ASTRA_MODEL : GPT_6_ASTRA_MODEL;
 	if (isGpt62) return tokens.includes("astra") ? GPT_62_ASTRA_MODEL : GPT_62_SOL_MODEL;
@@ -7358,6 +7474,7 @@ export {
 	resolveModelFamilyForStatus,
 	canonicalizeRequestedModelName,
 	resolveUnsupportedModelRetryTarget,
+	readEffectiveCodexConfigValue,
 	WRAPPER_UNSUPPORTED_MODEL_FALLBACK_CHAIN,
 	RETIRED_MODEL_REPLACEMENTS,
 };

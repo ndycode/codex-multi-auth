@@ -129,7 +129,7 @@ async function chooseModels(
 		}
 	}
 }
-const reasoningLevels = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
+const reasoningLevels = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"] as const;
 async function configureModelMetadata(
 	route: ApiRouteCredential,
 	d: MenuDeps,
