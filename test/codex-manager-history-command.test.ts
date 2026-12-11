@@ -414,3 +414,82 @@ describe("runHistoryCommand routing", () => {
 		);
 	});
 });
+
+describe("runHistoryCommand provider mismatch (#802)", () => {
+	const PROXY = "codex-multi-auth-runtime-proxy";
+	const OPENAI_A = "019e9836-5001-7821-a9c2-3ffd26a1199b";
+	const OPENAI_B = "019e9836-5003-7821-a9c2-3ffd26a1199d";
+	const PROXY_ID = "0190abcd-1234-7821-a9c2-3ffd26a11000";
+	const CONFIG_PATH = join("/home/user/.codex", "config.toml");
+
+	function sessions(): FakeFile[] {
+		return [
+			{ id: OPENAI_A, content: metaLine({ id: OPENAI_A, model_provider: "openai" }) },
+			{ id: OPENAI_B, content: metaLine({ id: OPENAI_B, model_provider: "openai" }) },
+			{ id: PROXY_ID, content: metaLine({ id: PROXY_ID, model_provider: PROXY }) },
+		];
+	}
+
+	function withConfig(config: string | null, files = sessions()) {
+		const readRollout = createDeps(files).readFile as (path: string) => string;
+		return createDeps(files, {
+			readFile: (path: string) => {
+				if (path !== CONFIG_PATH) return readRollout(path);
+				if (config === null) throw new Error("ENOENT");
+				return config;
+			},
+		});
+	}
+
+	it("says openai threads may not answer under the proxy provider and names native mode", () => {
+		const deps = withConfig(`model_provider = "${PROXY}"\n[model_providers.${PROXY}]\nname = "x"\n`);
+
+		expect(runHistoryCommand(["list"], deps)).toBe(0);
+
+		const output = allOutput(deps.logInfo);
+		expect(output).toContain(
+			`2 of 3 sessions were recorded under a provider other than the active \`${PROXY}\`: openai (2).`,
+		);
+		expect(output).toContain("rotation bind-app --native");
+	});
+
+	it("reports the active provider and other-provider counts in JSON", () => {
+		const deps = withConfig(`model_provider = '${PROXY}'\n`);
+
+		runHistoryCommand(["list", "--json"], deps);
+
+		const parsed = JSON.parse(String(deps.logInfo.mock.calls[0]?.[0]));
+		expect(parsed.activeProvider).toBe(PROXY);
+		expect(parsed.otherProviders).toEqual({ openai: 2 });
+	});
+
+	it("treats a missing config.toml as the default openai provider", () => {
+		const deps = withConfig(null);
+
+		runHistoryCommand(["list"], deps);
+
+		const output = allOutput(deps.logInfo);
+		expect(output).toContain(
+			`1 of 3 sessions were recorded under a provider other than the active \`openai\`: ${PROXY} (1).`,
+		);
+		expect(output).toContain("rotation bind-app --custom-provider");
+	});
+
+	it("prints no mismatch note when every session matches the active provider", () => {
+		const deps = withConfig('model = "gpt"\n', sessions().slice(0, 2));
+
+		runHistoryCommand(["list"], deps);
+
+		expect(allOutput(deps.logInfo)).not.toContain("recorded under a provider other than");
+	});
+
+	it("flags a single mismatched thread in history show", () => {
+		const deps = withConfig(`model_provider = "${PROXY}"\n`);
+
+		expect(runHistoryCommand(["show", OPENAI_A], deps)).toBe(0);
+
+		const output = allOutput(deps.logInfo);
+		expect(output).toContain(`This thread was recorded under \`openai\`, but \`${PROXY}\` is active.`);
+		expect(output).toContain("rotation bind-app --native");
+	});
+});

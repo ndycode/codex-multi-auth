@@ -668,7 +668,12 @@ Because the bind changes the real Codex `model_provider` to
 threads indexed under the original provider — a visibility limitation, not data
 loss (rollout files, `session_index.jsonl`, and SQLite state remain under
 `~/.codex`). Run `rotation unbind-app` or `rotation disable` to browse old
-Desktop history, then re-bind. Model speed/reasoning controls stay Codex-owned:
+Desktop history, then re-bind. Desktop builds that still list those threads may
+not answer in them while the custom provider is active (#802). `rotation
+bind-app --native` keeps the built-in `openai` provider, so existing `openai`
+threads keep working through the account pool. `codex-multi-auth history`
+reports how many sessions belong to a provider other than the active one and
+names the matching fix. Model speed/reasoning controls stay Codex-owned:
 set `model_reasoning_effort` in `~/.codex/config.toml` or pass `-c` for
 wrapper-launched CLI sessions.
 
@@ -839,6 +844,10 @@ codex-multi-auth history show <session-id> [--json]
 `list` (default) prints `updated_at`, `model_provider`, id, thread name, and
 cwd, most-recent first; `show <id>` prints provider/originator metadata and the
 first few user messages. Reopen any session with `codex resume <id>`.
+When sessions belong to a provider other than the active `model_provider` in
+`config.toml`, `list` ends with a per-provider count and the bind command that
+makes them answer again, and `show` flags the mismatch for that one thread.
+`--json` adds `activeProvider` and `otherProviders`.
 Read-only, no network calls, never mutates state.
 
 `mcodex resume <id>` also accepts a session created by the normal `codex`

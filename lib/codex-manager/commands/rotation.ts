@@ -890,6 +890,11 @@ export async function runRotationCommand(
 		const result = rest.length ? await deps.bindCodexApp(options) : await deps.bindCodexApp();
 		logInfo(result.message);
 		logInfo(formatAppBindStatus(result.status));
+		if (result.status.state && !result.status.state.nativeOpenai) {
+			logInfo(
+				"Existing Codex Desktop threads recorded under `openai` stay tied to that provider and may not answer while this bind is active. `codex-multi-auth history` lists them; `codex-multi-auth rotation bind-app --native` keeps them working through the account pool.",
+			);
+		}
 		if (result.warnings?.length) {
 			logError("Codex app bind completed with warnings:");
 			reportAppBindWarnings(result.warnings, logError);
