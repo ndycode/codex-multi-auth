@@ -49,6 +49,9 @@ const routeSchema = z.object({
 	accessPrograms: accessPrograms.optional(),
 	modelAccessPrograms: z.record(modelId, accessPrograms)
 		.refine(value => Object.keys(value).length <= 1000).optional(),
+	/** Outbound program when the caller affirmatively enables Daybreak; not a default. */
+	modelDaybreakPrograms: z.record(modelId, z.enum(["daybreak_blue", "daybreak_red"]))
+		.refine(value => Object.keys(value).length <= 1000).optional(),
 	/** Operator-declared model capability metadata when API discovery omits it. */
 	modelReasoningLevels: z.record(modelId, z.array(reasoningLevel).max(8))
 		.refine(value => Object.keys(value).length <= 1000).optional(),
@@ -171,7 +174,7 @@ async function saveApiRoutesLocked(
 			const policy = (value: ApiRouteCredential) => JSON.stringify([
 				value.kind, value.apiKey, apiBaseUrl(value), value.enabled, value.probeCapabilities,
 				value.accessPrograms, value.modelAccessPrograms, value.modelReasoningLevels,
-				value.modelInputModalities, value.modelProfiles,
+				value.modelInputModalities, value.modelProfiles, value.modelDaybreakPrograms,
 				// Visibility is a selection set; menu ordering is not a policy edit.
 				...(discoveryExpansion ? [] : [[...new Set(value.visibleModels)].sort()]),
 			]);

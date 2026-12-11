@@ -1,3 +1,4 @@
+import { applyModelDaybreakProgram } from "./model-daybreak-program.js";
 import { apiBaseUrl } from "../api-region.js";
 import { ClientCancellationError } from "../request/client-cancellation.js";
 import { mapWithConcurrency } from "../concurrency.js";
@@ -492,7 +493,7 @@ export class ApiModelRuntime {
 							authorization: `Bearer ${credential.apiKey}`,
 							"content-type": "application/json",
 						},
-						body: JSON.stringify(payload),
+						body: JSON.stringify(applyModelDaybreakProgram(payload, credential, route.upstreamModel)),
 						redirect: "error",
 						signal: controller.signal,
 					},
