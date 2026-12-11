@@ -43,8 +43,10 @@ it('re-evaluates the policy for each credential attempt',async()=>{
   {...base,id:'mapped',apiKey:'mapped',priority:0,modelDaybreakPrograms:{'fixture-model-a':'daybreak_red'}},
   {...base,id:'unmapped',apiKey:'unmapped',priority:1},
  ];
- const response=await runtime.request('psp/fixture-model-a',{access_programs:{cyber:'daybreak_blue'}},routes);
+ const body={access_programs:{cyber:'daybreak_blue'}};
+ const response=await runtime.request('psp/fixture-model-a',body,routes);
  expect(response.status).toBe(200);
+ expect(body).toEqual({access_programs:{cyber:'daybreak_blue'}});
  expect(sent).toEqual([{auth:'Bearer mapped',cyber:'daybreak_red'},{auth:'Bearer unmapped',cyber:'daybreak_blue'}]);
  runtime.completeRequest(response,true);
 });
