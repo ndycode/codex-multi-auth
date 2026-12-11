@@ -3,7 +3,10 @@ import { TOOL_REMAP_MESSAGE } from "../prompts/codex.js";
 import { CODEX_HOST_BRIDGE } from "../prompts/codex-host-bridge.js";
 import { getHostCodexPrompt } from "../prompts/host-codex-prompt.js";
 import {
+	PERSISTENT_REASONING_EFFORT,
+	PERSISTENT_WIRE_REASONING_EFFORT,
 	REASONING_EFFORTS,
+	isPersistentReasoningEffort,
 	type ModelReasoningEffort,
 	type WireReasoningEffort,
 } from "../constants.js";
@@ -160,7 +163,14 @@ export function getModelConfig(
 	}
 
 	// Model-specific options override global options
-	return { ...globalOptions, ...baseOptions, ...variantOptions };
+	const merged = { ...globalOptions, ...baseOptions, ...variantOptions };
+	// Other effort suffixes only pick a configured variant. A `-persistent` id
+	// with no variant configured would otherwise run at the default effort,
+	// a silent downgrade of a long-running turn, so the suffix itself counts.
+	if (requestedVariant === PERSISTENT_REASONING_EFFORT && !variantOptions.reasoningEffort) {
+		merged.reasoningEffort = PERSISTENT_REASONING_EFFORT;
+	}
+	return merged;
 }
 
 /**
@@ -187,8 +197,14 @@ function resolveReasoningConfig(
 	body: RequestBody,
 ): ReasoningConfig {
 	const providerOpenAI = body.providerOptions?.openai;
-	const existingEffort =
+	// A body that already carries the wire name `disabled` is a persistent
+	// turn; read it back as `persistent` so it is not coerced to the default.
+	const rawExistingEffort =
 		body.reasoning?.effort ?? providerOpenAI?.reasoningEffort;
+	const existingEffort: ModelReasoningEffort | undefined =
+		rawExistingEffort === PERSISTENT_WIRE_REASONING_EFFORT
+			? PERSISTENT_REASONING_EFFORT
+			: rawExistingEffort;
 	const existingSummary =
 		body.reasoning?.summary ?? providerOpenAI?.reasoningSummary;
 
@@ -466,6 +482,22 @@ export function getReasoningConfig(
 	const profile = getModelProfile(modelName);
 	const defaultEffort = profile.defaultReasoningEffort;
 	const requestedEffort = userConfig.reasoningEffort ?? defaultEffort;
+	const summary = sanitizeReasoningSummary(userConfig.reasoningSummary);
+
+	// A persistent turn is never stepped down to another effort: a silent
+	// downgrade would run a long-horizon task as an ordinary turn. It goes out
+	// under its wire name even when this model does not list it, so an upstream
+	// rejection reaches the caller instead of being hidden here.
+	if (isPersistentReasoningEffort(requestedEffort)) {
+		if (!profile.supportedReasoningEfforts.includes(PERSISTENT_REASONING_EFFORT)) {
+			logWarn("Sending persistent reasoning to a model that does not list it", {
+				model: profile.normalizedModel,
+				requestedEffort: PERSISTENT_REASONING_EFFORT,
+			});
+		}
+		return { effort: PERSISTENT_WIRE_REASONING_EFFORT, summary };
+	}
+
 	const coercedEffort = coerceReasoningEffort(
 		profile.normalizedModel,
 		requestedEffort,
@@ -477,9 +509,11 @@ export function getReasoningConfig(
 	// `reasoning_effort_for_request` before the request leaves the client, so the
 	// API never sees it. Mirror that here rather than sending a value it rejects.
 	const effort: WireReasoningEffort =
-		coercedEffort === "ultra" ? "max" : coercedEffort;
-
-	const summary = sanitizeReasoningSummary(userConfig.reasoningSummary);
+		coercedEffort === "ultra"
+			? "max"
+			: coercedEffort === PERSISTENT_REASONING_EFFORT
+				? PERSISTENT_WIRE_REASONING_EFFORT
+				: coercedEffort;
 
 	return {
 		effort,
@@ -501,6 +535,8 @@ const REASONING_FALLBACKS: Record<
 	// request against a pre-5.6 model lands on that model's strongest tier.
 	max: ["max", "xhigh", "high", "medium", "low", "minimal", "none"],
 	ultra: ["ultra", "max", "xhigh", "high", "medium", "low", "minimal", "none"],
+	// Never consulted: getReasoningConfig returns before coercion for persistent.
+	persistent: ["persistent"],
 } as const;
 
 function coerceReasoningEffort(
@@ -774,8 +810,11 @@ export function resolveFastSessionInputTrimPlan(
 	fastSessionStrategy: FastSessionStrategy,
 	fastSessionMaxInputItems: number,
 ): FastSessionInputTrimPlan {
+	// Fast-session tuning clamps effort to the minimum and trims input. A
+	// persistent turn asked for the opposite, so it is left alone.
 	const shouldApplyFastSessionTuning =
 		fastSession &&
+		!isPersistentRequestBody(body) &&
 		(fastSessionStrategy === "always" ||
 			!isComplexFastSessionRequest(body, fastSessionMaxInputItems));
 	const latestUserText = getLatestUserText(body.input);
@@ -793,6 +832,14 @@ export function resolveFastSessionInputTrimPlan(
 				}
 			: undefined,
 	};
+}
+
+function isPersistentRequestBody(body: RequestBody): boolean {
+	return (
+		isPersistentReasoningEffort(body.reasoning?.effort) ||
+		isPersistentReasoningEffort(body.providerOptions?.openai?.reasoningEffort) ||
+		(typeof body.model === "string" && /-persistent$/i.test(body.model.trim()))
+	);
 }
 
 function getLatestUserText(input: InputItem[] | undefined): string | undefined {
@@ -1026,7 +1073,9 @@ export async function transformRequestBody(
 		resolvedFastSessionMaxInputItems,
 	);
 	const shouldApplyFastSessionTuning =
-		!backgroundModeRequested && fastSessionInputTrimPlan.shouldApply;
+		!backgroundModeRequested &&
+		!isPersistentReasoningEffort(modelConfig.reasoningEffort) &&
+		fastSessionInputTrimPlan.shouldApply;
 	const isTrivialTurn = fastSessionInputTrimPlan.isTrivialTurn;
 	const shouldDisableToolsForTrivialTurn =
 		shouldApplyFastSessionTuning &&

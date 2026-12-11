@@ -7878,6 +7878,36 @@ describe("request-level capability rejections",()=>{
   expect((await response.json()).error).toMatchObject({code:"invalid_value",param:"reasoning.effort",message:"Unsupported effort fixture 3"});
   expect(inference).toHaveLength(3);
  });
+ describe("persistent reasoning",()=>{
+  const persistentCatalog=(levels:string[])=>()=>Response.json({models:[{slug:"common",supported_reasoning_levels:levels.map(effort=>({effort})),
+   model_messages:{persistent_turn_budget:{instructions:"fixture",deadline_template:"by {{ deadline }}",budget_seconds:3600,refresh_interval_seconds:300}}}]});
+  const runPersistent=async(levels:string[],respond:(n:number)=>Response)=>{
+   const manager=new AccountManager(undefined,createStorage(Date.now(),3));let n=0;
+   const {calls,fetchImpl}=createRecordingFetch(call=>call.url.includes("/models")?persistentCatalog(levels)():respond(++n));
+   const proxy=await startProxy({accountManager:manager,fetchImpl,options:{nativeOpenai:true}});
+   // Codex sends a persistent turn under its wire name, `disabled`.
+   const response=await postResponses(proxy,{model:"common",reasoning:{effort:"disabled"},input:"fixture"});
+   return {response,inference:calls.filter(c=>c.url.endsWith("/responses"))};
+  };
+  it("routes the wire name to accounts whose catalog lists persistent and forwards it unchanged",async()=>{
+   const {response,inference}=await runPersistent(["high","persistent"],()=>textEventStream());
+   expect(response.status).toBe(200);await response.text();
+   expect(inference).toHaveLength(1);
+   expect(JSON.parse(inference[0]!.bodyText).reasoning.effort).toBe("disabled");
+  });
+  it("names the missing effort instead of the model when no catalog lists persistent",async()=>{
+   const {response,inference}=await runPersistent(["high","ultra"],()=>textEventStream());
+   expect(response.status).toBe(403);
+   expect((await response.json()).error).toMatchObject({code:"reasoning_effort_not_available_in_account_catalog",param:"reasoning.effort"});
+   expect(inference).toHaveLength(0);
+  });
+  it("forwards an upstream persistent rejection without trying other accounts",async()=>{
+   const {response,inference}=await runPersistent(["persistent"],n=>rejectNumbered(n));
+   expect(response.status).toBe(400);
+   expect((await response.json()).error).toMatchObject({code:"invalid_value",param:"reasoning.effort",message:"Unsupported effort fixture 1"});
+   expect(inference).toHaveLength(1);
+  });
+ });
  it("forwards a capability 400 unchanged on a non-native proxy without rotating",async()=>{
   const manager=new AccountManager(undefined,createStorage(Date.now(),3));
   const {calls,fetchImpl}=createRecordingFetch(()=>reject());

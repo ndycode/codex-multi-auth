@@ -1484,6 +1484,7 @@ const RETIRED_MODEL_REPLACEMENTS = {
 // test/codex-model-resolution.test.ts; `gpt-6-luna` closes the general walks
 // because it ships on the most plans of any catalog model.
 const WRAPPER_UNSUPPORTED_MODEL_FALLBACK_CHAIN = {
+	"gpt-6.3-astra": ["gpt-6.2-astra"],
 	"gpt-6.2-astra": ["gpt-6.2-sol"],
 	"gpt-6.2-sol": ["gpt-6.1-sol"],
 	"gpt-6.1-sol": ["gpt-6-sol"],
@@ -2227,6 +2228,7 @@ function hasCliAuthCredentialsStoreOverride(args) {
 // and its GPT-5 normalization helpers.
 // This wrapper runs before the TypeScript build, so it cannot import that source.
 const SUPPORTED_REASONING_EFFORTS_BY_MODEL = {
+	"gpt-6.3-astra": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
 	"gpt-6.2-astra": ["low", "medium", "high", "xhigh", "max", "ultra"],
 	"gpt-6.2-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
 	"gpt-6-astra": ["low", "medium", "high", "xhigh", "max", "ultra"],
@@ -2254,6 +2256,9 @@ const REASONING_FALLBACKS = {
 	ultra: ["ultra", "max", "xhigh", "high", "medium", "low", "minimal", "none"],
 };
 
+// `persistent` (GPT-6.3 Astra's long-running mode) is deliberately absent:
+// an effort outside this set passes through untouched, and Codex itself maps
+// it to its wire name. Coercing it would silently downgrade a persistent turn.
 const KNOWN_REASONING_EFFORTS = new Set(Object.keys(REASONING_FALLBACKS));
 
 // Effort suffixes generated as model aliases (e.g. `gpt-5.5-high`). This is the
@@ -2310,6 +2315,11 @@ const GPT_62_ASTRA_MODEL = "gpt-6.2-astra";
 const GPT_62_SOL_MODEL = "gpt-6.2-sol";
 const GPT_62_FLAGSHIP_ALIAS = "gpt-6.2";
 const GPT_62_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
+// GPT-6.3 Astra, the only 6.3 tier. API only for now: the ChatGPT-account
+// Codex catalog does not list it yet. Mirrors lib/request/helpers/model-map.ts.
+const GPT_63_ASTRA_MODEL = "gpt-6.3-astra";
+const GPT_63_FLAGSHIP_ALIAS = "gpt-6.3";
+const GPT_63_EFFORTS = [...GPT_62_EFFORTS, "persistent"];
 // Daybreak cyber models from the upstream Codex catalog. `red` is the
 // cyber-permissive variant, `blue` the defensive one.
 const DAYBREAK_BLUE_MODEL = "gpt-daybreak-blue-latest";
@@ -2501,6 +2511,8 @@ function seedRequestedModelAliases() {
 		GPT_6_ASTRA_MODEL,
 		GPT_6_ASTRA_EFFORTS,
 	);
+	addRequestedModelEffortAliases(GPT_63_ASTRA_MODEL, GPT_63_ASTRA_MODEL, GPT_63_EFFORTS);
+	addRequestedModelEffortAliases(GPT_63_FLAGSHIP_ALIAS, GPT_63_ASTRA_MODEL, GPT_63_EFFORTS);
 	addRequestedModelEffortAliases(GPT_62_ASTRA_MODEL, GPT_62_ASTRA_MODEL, GPT_62_EFFORTS);
 	addRequestedModelEffortAliases(GPT_62_SOL_MODEL, GPT_62_SOL_MODEL, GPT_62_EFFORTS);
 	addRequestedModelEffortAliases(GPT_62_FLAGSHIP_ALIAS, GPT_62_SOL_MODEL, GPT_62_EFFORTS);
@@ -2652,6 +2664,9 @@ function resolveGpt6RequestedModel(stripped) {
 	const isGpt62 =
 		(isGpt6 && gptIndex !== -1 && tokens[gptIndex + 2] === "2") ||
 		(gpt6Index !== -1 && tokens[gpt6Index + 1] === "2");
+	const isGpt63 =
+		(isGpt6 && gptIndex !== -1 && tokens[gptIndex + 2] === "3") ||
+		(gpt6Index !== -1 && tokens[gpt6Index + 1] === "3");
 	// A bare `astra` token counts too: picker labels and OpenAI's own material
 	// say "Astra" with no `gpt-6` prefix, so `Astra Pro` arrives with no version
 	// tokens and would otherwise miss every branch and land on the default.
@@ -2665,6 +2680,8 @@ function resolveGpt6RequestedModel(stripped) {
 	if ((!isGpt6 && !isAstra) || tokens.includes("codex")) {
 		return "";
 	}
+	// Astra is the only 6.3 tier, so every 6.3 id runs on it.
+	if (isGpt63) return GPT_63_ASTRA_MODEL;
 	if (tokens.includes("aeon")) return isGpt62 ? GPT_62_ASTRA_MODEL : GPT_6_ASTRA_MODEL;
 	if (isAstra) return isGpt62 ? GPT_62_ASTRA_MODEL : GPT_6_ASTRA_MODEL;
 	if (isGpt62) return tokens.includes("astra") ? GPT_62_ASTRA_MODEL : GPT_62_SOL_MODEL;

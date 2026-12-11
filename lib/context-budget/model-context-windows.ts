@@ -57,6 +57,9 @@ export const UNESTIMATED_ROUTABLE_MODELS = [
 	// until a measured Codex ceiling is available.
 	"gpt-6.2-astra",
 	"gpt-6.2-sol",
+	// GPT-6.3 Astra has no published Codex ceiling yet (it is not in the
+	// ChatGPT-account Codex catalog), so it follows 6.2 Astra.
+	"gpt-6.3-astra",
 	// Sol, Luna and 6.1 Sol carry the same 272K Codex / 872K max split in the
 	// upstream catalog as Astra, so the same reasoning keeps them unestimated.
 	"gpt-6-sol",

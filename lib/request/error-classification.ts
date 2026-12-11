@@ -49,6 +49,9 @@ export const DEFAULT_UNSUPPORTED_CODEX_FALLBACK_CHAIN: Record<string, string[]> 
 	// intentionally adds the new-generation hop ahead of that shared floor;
 	// callers with the default single-account budget may stop before the floor
 	// while still receiving same-family fallbacks first.
+	// 6.3 Astra is live on the API but not yet in the ChatGPT-account Codex
+	// catalog, so it steps back to the previous Astra first.
+	"gpt-6.3-astra": ["gpt-6.2-astra"],
 	"gpt-6.2-astra": ["gpt-6.2-sol"],
 	"gpt-6.2-sol": ["gpt-6.1-sol"],
 	"gpt-6.1-sol": ["gpt-6-sol"],
