@@ -87,3 +87,40 @@ it("does not replace a declared literal ultra effort before the API request", as
 		await removeWithRetry(root, { recursive: true, force: true });
 	}
 });
+it("accepts a declared persistent effort but never makes it the default", async () => {
+	const root = await fs.mkdtemp(join(tmpdir(), "api-persistent-"));
+	try {
+		const file = join(root, "routes.json");
+		await fs.writeFile(
+			file,
+			JSON.stringify({
+				version: 3,
+				routes: [{ ...route(), modelReasoningLevels: { fixture: ["persistent", "high"] } }],
+			}),
+		);
+		const routes = await loadApiRoutes(file);
+		const requests: unknown[] = [];
+		const runtime = new ApiModelRuntime(async (url, init) => {
+			if (String(url).endsWith("/models"))
+				return Response.json({ data: [{ id: "fixture" }] });
+			requests.push(JSON.parse(String(init?.body)));
+			return Response.json({ output: [] });
+		});
+		const [catalog] = await runtime.catalogs(routes);
+		expect(catalog?.models[0]).toMatchObject({
+			default_reasoning_level: "high",
+			supported_reasoning_levels: expect.arrayContaining([
+				expect.objectContaining({ effort: "persistent" }),
+			]),
+		});
+		// Codex sends a persistent turn as `disabled`; it reaches the API unchanged.
+		expect(
+			await runtime.request("api/fixture", { reasoning: { effort: "disabled" } }, routes),
+		).toMatchObject({ status: 200 });
+		expect(requests).toEqual([
+			expect.objectContaining({ reasoning: { effort: "disabled" } }),
+		]);
+	} finally {
+		await removeWithRetry(root, { recursive: true, force: true });
+	}
+});

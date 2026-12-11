@@ -47,11 +47,13 @@ function isRetriableFsError(error: unknown): boolean {
 		return false;
 	}
 	const { code } = error as { code?: unknown };
-	return code === "EBUSY" || code === "EPERM";
+	// ENOTEMPTY: on Windows a wrapper child can still be writing into the
+	// fixture (session index repair, shadow-home sweep) while rmSync walks it.
+	return code === "EBUSY" || code === "EPERM" || code === "ENOTEMPTY";
 }
 
 async function removeDirectoryWithRetry(dir: string): Promise<void> {
-	const backoffMs = [20, 60, 120];
+	const backoffMs = [20, 60, 120, 250, 500];
 	let lastError: unknown;
 	for (let attempt = 0; attempt <= backoffMs.length; attempt += 1) {
 		try {
@@ -7817,6 +7819,59 @@ describe("codex bin wrapper", () => {
 			'FORWARDED:exec status --model gpt-5.5-pro -c model_reasoning_effort="low" -c cli_auth_credentials_store="file"',
 		);
 	});
+
+	for (const [effort, expectRetry] of [
+		["persistent", false],
+		["high", true],
+	] as const) {
+		it(`${expectRetry ? "retries" : "does not retry"} GPT-6.3 Astra on 6.2 Astra for a ${effort} turn`, () => {
+			const fixtureRoot = createWrapperFixture();
+			const stateDir = join(fixtureRoot, "retry-state");
+			mkdirSync(stateDir, { recursive: true });
+			const fakeBin = createCustomFakeCodexBin(fixtureRoot, [
+				"const fs = require('node:fs');",
+				"const path = require('node:path');",
+				"const counterPath = path.join(process.env.CODEX_MULTI_AUTH_TEST_STATE_DIR, 'attempt.txt');",
+				"const attempt = fs.existsSync(counterPath) ? Number(fs.readFileSync(counterPath, 'utf8')) : 0;",
+				"fs.writeFileSync(counterPath, String(attempt + 1), 'utf8');",
+				"const args = process.argv.slice(2);",
+				"const modelIndex = args.indexOf('--model');",
+				"const requestedModel = modelIndex >= 0 ? args[modelIndex + 1] : 'unknown-model';",
+				"if (attempt === 0) {",
+				`  console.error("ERROR: {\\\"type\\\":\\\"error\\\",\\\"status\\\":400,\\\"error\\\":{\\\"type\\\":\\\"invalid_request_error\\\",\\\"message\\\":\\\"The '" + requestedModel + "' model is not supported when using Codex with a ChatGPT account.\\\"}}");`,
+				"  process.exit(1);",
+				"}",
+				"console.log(`FORWARDED:${args.join(' ')}`);",
+				"process.exit(0);",
+			]);
+			const originalHome = join(fixtureRoot, "codex-home");
+			mkdirSync(originalHome, { recursive: true });
+			writeFileSync(join(originalHome, "auth.json"), "{}\n", "utf8");
+			writeFileSync(join(originalHome, "config.toml"), "", "utf8");
+
+			const result = runWrapper(
+				fixtureRoot,
+				["exec", "status", "--model", "gpt-6.3-astra", "-c", `model_reasoning_effort="${effort}"`],
+				{
+					CODEX_MULTI_AUTH_REAL_CODEX_BIN: fakeBin,
+					CODEX_MULTI_AUTH_TEST_STATE_DIR: stateDir,
+					CODEX_HOME: originalHome,
+				},
+			);
+
+			const output = combinedOutput(result);
+			if (expectRetry) {
+				expect(result.status).toBe(0);
+				expect(output).toContain("Retrying with gpt-6.2-astra");
+				expect(output).toContain(`--model gpt-6.2-astra -c model_reasoning_effort="${effort}"`);
+			} else {
+				expect(result.status).toBe(1);
+				expect(readFileSync(join(stateDir, "attempt.txt"), "utf8")).toBe("1");
+				expect(output).not.toContain("Retrying with");
+				expect(output).toContain("none of the fallbacks supports the persistent reasoning effort");
+			}
+		});
+	}
 
 	it("retries GPT-5.6 Sol with gpt-6-luna after unsupported-model failures", () => {
 		const fixtureRoot = createWrapperFixture();

@@ -1072,9 +1072,16 @@ export async function transformRequestBody(
 		resolvedFastSessionStrategy,
 		resolvedFastSessionMaxInputItems,
 	);
+	// Same precedence resolveReasoningConfig uses: body, then provider
+	// options, then config. Only a persistent turn that actually goes out as
+	// one skips tuning; an explicit ordinary effort in the body still wins.
+	const requestedEffort =
+		body.reasoning?.effort ??
+		body.providerOptions?.openai?.reasoningEffort ??
+		modelConfig.reasoningEffort;
 	const shouldApplyFastSessionTuning =
 		!backgroundModeRequested &&
-		!isPersistentReasoningEffort(modelConfig.reasoningEffort) &&
+		!isPersistentReasoningEffort(requestedEffort) &&
 		fastSessionInputTrimPlan.shouldApply;
 	const isTrivialTurn = fastSessionInputTrimPlan.isTrivialTurn;
 	const shouldDisableToolsForTrivialTurn =

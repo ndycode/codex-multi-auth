@@ -1719,8 +1719,11 @@ async function handleRequestInner(
 			context.headers.delete("content-encoding");
 			context.headers.delete("content-length");
 		}
-		// Persistent turns get Codex's own idle window on the success stream.
-		const requestedReasoning = isResponsesRequest ? parseRequestBody(context.body)?.reasoning : undefined;
+		// Persistent turns get Codex's own idle window on the success stream. The
+		// byte check skips a second full parse of large bodies on ordinary turns.
+		const mayBePersistent = isResponsesRequest &&
+			(context.body.includes('"disabled"') || context.body.includes('"persistent"'));
+		const requestedReasoning = mayBePersistent ? parseRequestBody(context.body)?.reasoning : undefined;
 		const responseStreamStallTimeoutMs = resolveStreamStallTimeoutMs(
 			state.streamStallTimeoutMs,
 			isRecord(requestedReasoning) ? requestedReasoning.effort : undefined,

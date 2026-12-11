@@ -31,6 +31,13 @@ process.env.CODEX_MULTI_AUTH_WRAPPER_IMPORT_ONLY = "1";
 const wrapper = (await import("../scripts/codex.js")) as {
 	normalizeRequestedModel: (model: string) => string;
 	coerceReasoningEffortForModel: (model: string, effort: string) => string;
+	resolveUnsupportedModelRetryTarget: (
+		requestedModel: string | undefined,
+		output: string,
+		attemptedModels?: string[],
+		options?: { reasoningEffort?: string | null },
+	) => string | undefined;
+	WRAPPER_UNSUPPORTED_MODEL_FALLBACK_CHAIN: Record<string, string[]>;
 };
 delete process.env.CODEX_MULTI_AUTH_WRAPPER_IMPORT_ONLY;
 
@@ -234,6 +241,49 @@ describe("persistent reasoning effort", () => {
 			expect(wrapper.normalizeRequestedModel("gpt-6.3-astra-persistent")).toBe(
 				"gpt-6.3-astra",
 			);
+		});
+
+		const unsupported =
+			"The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account.";
+
+		it("still retries an ordinary turn on 6.2 Astra", () => {
+			expect(
+				wrapper.resolveUnsupportedModelRetryTarget("gpt-6.3-astra", unsupported, [], {
+					reasoningEffort: "high",
+				}),
+			).toBe("gpt-6.2-astra");
+			expect(
+				wrapper.resolveUnsupportedModelRetryTarget("gpt-6.3-astra", unsupported),
+			).toBe("gpt-6.2-astra");
+		});
+
+		it("does not retry a persistent turn on a model that cannot run it", () => {
+			for (const effort of ["persistent", '"persistent"', "disabled"]) {
+				expect(
+					wrapper.resolveUnsupportedModelRetryTarget("gpt-6.3-astra", unsupported, [], {
+						reasoningEffort: effort,
+					}),
+					effort,
+				).toBeUndefined();
+			}
+		});
+
+		it("keeps a persistent turn on a fallback that supports it", () => {
+			const chain = wrapper.WRAPPER_UNSUPPORTED_MODEL_FALLBACK_CHAIN;
+			const original = chain["gpt-6.2-astra"];
+			chain["gpt-6.2-astra"] = ["gpt-6.2-sol", "gpt-6.3-astra"];
+			try {
+				expect(
+					wrapper.resolveUnsupportedModelRetryTarget(
+						"gpt-6.2-astra",
+						"The 'gpt-6.2-astra' model is not supported when using Codex with a ChatGPT account.",
+						[],
+						{ reasoningEffort: "persistent" },
+					),
+				).toBe("gpt-6.3-astra");
+			} finally {
+				chain["gpt-6.2-astra"] = original ?? [];
+			}
 		});
 	});
 });

@@ -1553,10 +1553,29 @@ function extractUnsupportedModelFromOutput(output) {
 	return undefined;
 }
 
+function isPersistentReasoningEffortValue(effort) {
+	if (typeof effort !== "string") return false;
+	const normalized = effort.trim().replace(/^["']|["']$/g, "").trim().toLowerCase();
+	return normalized === "persistent" || normalized === "disabled";
+}
+
+function modelSupportsPersistentEffort(model) {
+	const supported = SUPPORTED_REASONING_EFFORTS_BY_MODEL[normalizeRequestedModel(model)];
+	return Array.isArray(supported) && supported.includes("persistent");
+}
+
+/**
+ * `reasoningEffort` is the effort the failed run used. A persistent turn only
+ * moves to a fallback that also lists `persistent`: the retry keeps the
+ * user's effort args, so any other target would fail on the effort instead,
+ * and stepping the effort down would be a silent downgrade. With no such
+ * target the original unsupported-model error stands.
+ */
 function resolveUnsupportedModelRetryTarget(
 	requestedModel,
 	output,
 	attemptedModels = [],
+	{ reasoningEffort } = {},
 ) {
 	if (
 		typeof output !== "string" ||
@@ -1593,10 +1612,11 @@ function resolveUnsupportedModelRetryTarget(
 			: undefined) ??
 		[];
 
+	const persistentTurn = isPersistentReasoningEffortValue(reasoningEffort);
 	for (const fallbackModel of fallbackChain) {
-		if (fallbackModel !== blockedModel && !attempted.has(fallbackModel)) {
-			return fallbackModel;
-		}
+		if (fallbackModel === blockedModel || attempted.has(fallbackModel)) continue;
+		if (persistentTurn && !modelSupportsPersistentEffort(fallbackModel)) continue;
+		return fallbackModel;
 	}
 
 	return undefined;
@@ -2172,12 +2192,24 @@ async function forwardToRealCodex(codexBin, rawArgs, baseEnv = process.env) {
 			return result.exitCode;
 		}
 
+		const reasoningEffort = resolveStatusReasoningEffort(currentArgs, baseEnv);
 		const fallbackModel = resolveUnsupportedModelRetryTarget(
 			requestedModel,
 			result.output,
 			[...attemptedModels],
+			{ reasoningEffort },
 		);
 		if (!fallbackModel) {
+			if (
+				isPersistentReasoningEffortValue(reasoningEffort) &&
+				resolveUnsupportedModelRetryTarget(requestedModel, result.output, [
+					...attemptedModels,
+				])
+			) {
+				console.error(
+					`codex-multi-auth: model ${requestedModel ?? "requested model"} is unsupported on this ChatGPT Codex surface. Not retrying on another model because none of the fallbacks supports the persistent reasoning effort.`,
+				);
+			}
 			return result.exitCode;
 		}
 
