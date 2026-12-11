@@ -146,6 +146,7 @@ Used only for host plugin mode through the host runtime config file.
 | `pidOffsetEnabled` | boolean | `true` | `CODEX_AUTH_PID_OFFSET_ENABLED` |
 | `fetchTimeoutMs` | number | `60000` | `CODEX_AUTH_FETCH_TIMEOUT_MS` (min `1000`) |
 | `streamStallTimeoutMs` | number | `45000` | `CODEX_AUTH_STREAM_STALL_TIMEOUT_MS` (min `1000`) |
+| `runtimeProxyMaxRequestBodyMiB` | integer (MiB) | `64` | `CODEX_AUTH_RUNTIME_PROXY_MAX_REQUEST_BODY_MIB` (min `1`, max `512`, rounded down) |
 | `networkErrorCooldownMs` | number | `6000` | `CODEX_AUTH_NETWORK_ERROR_COOLDOWN_MS` (min `0`) |
 | `serverErrorCooldownMs` | number | `4000` | `CODEX_AUTH_SERVER_ERROR_COOLDOWN_MS` (min `0`) |
 | `tokenInvalidationCooldownMs` | number | `300000` | `CODEX_AUTH_TOKEN_INVALIDATION_COOLDOWN_MS` (min `0`) |

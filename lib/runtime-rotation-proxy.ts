@@ -54,6 +54,7 @@ import {
 	getSessionAffinityMaxEntries,
 	getSessionAffinityTtlMs,
 	getStreamStallTimeoutMs,
+	getRuntimeProxyMaxRequestBodyMiB,
 	getMinRotationIntervalMs,
 	getTokenInvalidationCooldownMs,
 	getTokenRefreshSkewMs,
@@ -1352,7 +1353,7 @@ export async function startRuntimeRotationProxy(
 			? configuredMaxRetries + 1
 			: DEFAULT_MAX_RUNTIME_ACCOUNT_ATTEMPTS;
 	const maxRequestBodyBytes =
-		options.maxRequestBodyBytes ?? MAX_REQUEST_BODY_BYTES;
+		options.maxRequestBodyBytes ?? getRuntimeProxyMaxRequestBodyMiB(pluginConfig) * 1024 * 1024;
 	const quotaRemainingPercentThreshold =
 		options.quotaRemainingPercentThreshold ?? DEFAULT_QUOTA_REMAINING_THRESHOLD;
 	const preemptiveQuotaScheduler = new PreemptiveQuotaScheduler({

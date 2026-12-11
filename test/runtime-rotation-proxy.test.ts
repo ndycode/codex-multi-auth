@@ -3870,6 +3870,33 @@ describe("runtime rotation proxy", () => {
 		expect(calls).toHaveLength(0);
 	});
 
+	it.each([1, 2])("enforces the configured %i MiB HTTP body limit", async (limitMiB) => {
+		const previous = process.env.CODEX_AUTH_RUNTIME_PROXY_MAX_REQUEST_BODY_MIB;
+		vi.stubEnv("CODEX_AUTH_RUNTIME_PROXY_MAX_REQUEST_BODY_MIB", String(limitMiB));
+		try {
+			const accountManager = new AccountManager(undefined, createStorage(Date.now()));
+			const { calls, fetchImpl } = createRecordingFetch(() =>
+				textEventStream("data: forwarded\n\n"),
+			);
+			const proxy = await startProxy({ accountManager, fetchImpl });
+			const body = JSON.stringify({ model: "gpt-5-codex", input: "x".repeat(1024 * 1024) });
+			const response = await postRawResponses(proxy, body);
+			if (limitMiB === 1) {
+				expect(response.status).toBe(HTTP_STATUS.PAYLOAD_TOO_LARGE);
+				expect(await response.json()).toMatchObject({
+					error: { code: "runtime_rotation_proxy_payload_too_large" },
+				});
+				expect(calls).toHaveLength(0);
+			} else {
+				expect(response.status).toBe(HTTP_STATUS.OK);
+				await response.text();
+				expect(calls).toHaveLength(1);
+			}
+		} finally {
+			vi.stubEnv("CODEX_AUTH_RUNTIME_PROXY_MAX_REQUEST_BODY_MIB", previous);
+		}
+	});
+
 	it("persists the actually served account as the realtime active selection", async () => {
 		const previousSync = process.env.CODEX_MULTI_AUTH_SYNC_CODEX_CLI;
 		process.env.CODEX_MULTI_AUTH_SYNC_CODEX_CLI = "0";

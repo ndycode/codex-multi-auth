@@ -103,7 +103,7 @@ All governance state is file-backed under `~/.codex/multi-auth`.
 
 | Command | Description |
 | --- | --- |
-| `codex-multi-auth config explain` | Print effective config values and their sources (`--json`) |
+| `codex-multi-auth config explain` | Print effective config values and their sources (`--json`), including the [local request-body limit](../configuration.md#local-request-body-size-limit) |
 | `codex-multi-auth config template` | Print a starter config: `[modern\|legacy\|minimal] [--write <path>] [--stdout]`; `init-config` is the same command |
 | `codex-multi-auth features` | Built-in feature checklist (partial; see [../features.md](../features.md) for the full product map) |
 | `codex-multi-auth uninstall` | Reverse first-run setup and residual artifacts: `--dry-run --json --clear-accounts` (run before `npm uninstall`) |
