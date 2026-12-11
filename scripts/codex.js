@@ -836,6 +836,69 @@ function resolveStatusModel(args, env = process.env) {
 	);
 }
 
+function stripTomlScalar(rawValue) {
+	const value = rawValue.replace(/\s+#.*$/, "").trim();
+	const quoted = value.match(/^["'](.*)["']$/);
+	return (quoted ? quoted[1] : value).trim() || null;
+}
+
+/**
+ * Read `key` from config.toml the way Codex applies it: the active profile's
+ * `[profiles.<name>]` table first, then the top level. Values inside any other
+ * table (an inactive profile, `[model_providers.x]`, ...) do not count.
+ */
+function readEffectiveCodexConfigValue(rawConfig, key, profileOverride) {
+	const topLevel = new Map();
+	const profiles = new Map();
+	let table = null;
+	for (const line of rawConfig.split(/\r?\n/)) {
+		const header = line.match(/^\s*\[([^\]]+)\]\s*(?:#.*)?$/);
+		if (header) {
+			table = (header[1] ?? "").trim();
+			continue;
+		}
+		const assignment = line.match(/^\s*([A-Za-z0-9_.-]+)\s*=\s*(.+)$/);
+		if (!assignment) continue;
+		const name = assignment[1] ?? "";
+		const value = stripTomlScalar(assignment[2] ?? "");
+		if (table === null) {
+			if (!topLevel.has(name)) topLevel.set(name, value);
+			continue;
+		}
+		const profileTable = table.match(/^profiles\.(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))$/);
+		if (!profileTable) continue;
+		const profileName = profileTable[1] ?? profileTable[2] ?? profileTable[3] ?? "";
+		const values = profiles.get(profileName) ?? new Map();
+		if (!values.has(name)) values.set(name, value);
+		profiles.set(profileName, values);
+	}
+	const activeProfile = profileOverride ?? topLevel.get("profile") ?? null;
+	const profileValue = activeProfile ? profiles.get(activeProfile)?.get(key) : undefined;
+	return profileValue ?? topLevel.get(key) ?? null;
+}
+
+/**
+ * The reasoning effort a forwarded run actually uses: a `-c` override, then
+ * the active profile, then the top-level config.toml value.
+ */
+function resolveEffectiveReasoningEffort(args, env = process.env) {
+	const override = extractConfigOverrideValue(args, "model_reasoning_effort");
+	if (override) return override;
+	const profileOverride =
+		extractArgValue(args, "--profile", "-p") ?? extractConfigOverrideValue(args, "profile");
+	const configPath = join(resolveCodexHomeDir(env), "config.toml");
+	try {
+		if (!existsSync(configPath)) return null;
+		return readEffectiveCodexConfigValue(
+			readFileSync(configPath, "utf8"),
+			"model_reasoning_effort",
+			profileOverride,
+		);
+	} catch {
+		return null;
+	}
+}
+
 function resolveStatusReasoningEffort(args, env = process.env) {
 	return (
 		extractConfigOverrideValue(args, "model_reasoning_effort") ??
@@ -2192,7 +2255,7 @@ async function forwardToRealCodex(codexBin, rawArgs, baseEnv = process.env) {
 			return result.exitCode;
 		}
 
-		const reasoningEffort = resolveStatusReasoningEffort(currentArgs, baseEnv);
+		const reasoningEffort = resolveEffectiveReasoningEffort(currentArgs, baseEnv);
 		const fallbackModel = resolveUnsupportedModelRetryTarget(
 			requestedModel,
 			result.output,
@@ -7407,6 +7470,7 @@ export {
 	resolveModelFamilyForStatus,
 	canonicalizeRequestedModelName,
 	resolveUnsupportedModelRetryTarget,
+	readEffectiveCodexConfigValue,
 	WRAPPER_UNSUPPORTED_MODEL_FALLBACK_CHAIN,
 	RETIRED_MODEL_REPLACEMENTS,
 };

@@ -38,6 +38,11 @@ const wrapper = (await import("../scripts/codex.js")) as {
 		options?: { reasoningEffort?: string | null },
 	) => string | undefined;
 	WRAPPER_UNSUPPORTED_MODEL_FALLBACK_CHAIN: Record<string, string[]>;
+	readEffectiveCodexConfigValue: (
+		rawConfig: string,
+		key: string,
+		profileOverride?: string | null,
+	) => string | null;
 };
 delete process.env.CODEX_MULTI_AUTH_WRAPPER_IMPORT_ONLY;
 
@@ -100,6 +105,29 @@ describe("persistent reasoning effort", () => {
 			expect(getModelConfig("gpt-6.3-astra-persistent").reasoningEffort).toBe(
 				"persistent",
 			);
+		});
+
+		it("keeps the suffix effort when an exact entry sets other options only", () => {
+			const config = {
+				global: { reasoningEffort: "medium" as const },
+				models: { "gpt-6.3-astra-persistent": { options: { textVerbosity: "low" as const } } },
+			};
+			expect(getModelConfig("gpt-6.3-astra-persistent", config)).toMatchObject({
+				reasoningEffort: "persistent",
+				textVerbosity: "low",
+			});
+			// An explicit effort on that entry still wins.
+			expect(
+				getModelConfig("gpt-6.3-astra-persistent", {
+					global: {},
+					models: { "gpt-6.3-astra-persistent": { options: { reasoningEffort: "high" } } },
+				}).reasoningEffort,
+			).toBe("high");
+			// A global effort does not override the suffix on the variant path either.
+			expect(
+				getModelConfig("gpt-6.3-astra-persistent", { global: { reasoningEffort: "low" }, models: {} })
+					.reasoningEffort,
+			).toBe("persistent");
 		});
 
 		it("keeps a body that already carries the wire name", async () => {
@@ -266,6 +294,33 @@ describe("persistent reasoning effort", () => {
 					effort,
 				).toBeUndefined();
 			}
+		});
+
+		it("reads the effort Codex actually applies from config.toml", () => {
+			const config = [
+				'model = "gpt-6.3-astra"',
+				"",
+				"[profiles.long]",
+				'model_reasoning_effort = "persistent"',
+				"",
+				'[profiles."quick"]',
+				"model_reasoning_effort = 'low' # fast",
+			].join("\n");
+			const read = wrapper.readEffectiveCodexConfigValue;
+			// An inactive profile does not count.
+			expect(read(config, "model_reasoning_effort")).toBeNull();
+			expect(read(config, "model_reasoning_effort", "long")).toBe("persistent");
+			expect(read(config, "model_reasoning_effort", "quick")).toBe("low");
+			expect(read(`profile = "long"
+${config}`, "model_reasoning_effort")).toBe("persistent");
+			expect(read(`model_reasoning_effort = "high"
+${config}`, "model_reasoning_effort")).toBe(
+				"high",
+			);
+			expect(
+				read(`model_reasoning_effort = "high"
+${config}`, "model_reasoning_effort", "long"),
+			).toBe("persistent");
 		});
 
 		it("keeps a persistent turn on a fallback that supports it", () => {

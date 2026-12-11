@@ -7901,6 +7901,35 @@ describe("request-level capability rejections",()=>{
    expect((await response.json()).error).toMatchObject({code:"reasoning_effort_not_available_in_account_catalog",param:"reasoning.effort"});
    expect(inference).toHaveLength(0);
   });
+  it("reports a learned model rejection as a missing model, not a missing effort",async()=>{
+   const manager=new AccountManager(undefined,createStorage(Date.now(),1));
+   const {calls,fetchImpl}=createRecordingFetch(call=>call.url.includes("/models")?
+    Response.json({models:[{slug:"common",supported_reasoning_levels:[{effort:"high"}]}]}):
+    Response.json({error:{code:"model_not_found",message:"fixture"}},{status:404}));
+   const proxy=await startProxy({accountManager:manager,fetchImpl,options:{nativeOpenai:true}});
+   const first=await postResponses(proxy,{model:"common",reasoning:{effort:"high"},input:"fixture"});
+   expect(first.status).toBe(404);await first.text();
+   const second=await postResponses(proxy,{model:"common",reasoning:{effort:"high"},input:"fixture"});
+   expect(second.status).toBe(403);
+   expect((await second.json()).error.code).toBe("model_not_available_in_account_catalog");
+   expect(calls.filter(c=>c.url.endsWith("/responses"))).toHaveLength(1);
+  });
+  it("hands back a half-open probe after a persistent effort rejection",async()=>{
+   let now=Date.now();vi.spyOn(Date,"now").mockImplementation(()=>now);
+   const manager=new AccountManager(undefined,createStorage(now,1));
+   for(let i=0;i<3;i++)manager.recordFailure(manager.getAccountByIndex(0)!,"codex");
+   now+=31_000;
+   let n=0;
+   const {fetchImpl}=createRecordingFetch(call=>call.url.includes("/models")?persistentCatalog(["high","persistent"])():
+    ++n===1?rejectNumbered(1):textEventStream());
+   const proxy=await startProxy({accountManager:manager,fetchImpl,options:{nativeOpenai:true}});
+   const rejected=await postResponses(proxy,{model:"common",reasoning:{effort:"disabled"},input:"fixture"});
+   expect(rejected.status).toBe(400);await rejected.text();
+   const breaker=getCircuitBreaker(manager.getAccountsSnapshot()[0]!.circuitKeyId!);
+   expect(breaker.getState()).toBe("half-open");
+   const next=await postResponses(proxy,{model:"common",reasoning:{effort:"high"},input:"fixture"});
+   expect(next.status).toBe(200);await next.text();
+  });
   it("forwards an upstream persistent rejection without trying other accounts",async()=>{
    const {response,inference}=await runPersistent(["persistent"],n=>rejectNumbered(n));
    expect(response.status).toBe(400);

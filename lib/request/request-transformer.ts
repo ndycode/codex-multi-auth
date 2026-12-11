@@ -136,10 +136,25 @@ export function getModelConfig(
 	const baseModelName = removeVariantSuffix(strippedModelName);
 	const requestedVariant = getVariantFromModelName(strippedModelName);
 
+	// Other effort suffixes only pick configured options. A `-persistent` id
+	// whose own options name no effort would otherwise run at the global or
+	// default effort, a silent downgrade of a long-running turn, so the suffix
+	// itself counts unless an entry for this id sets an effort explicitly.
+	const withSuffixEffort = (
+		merged: ConfigOptions,
+		explicit: ConfigOptions,
+	): ConfigOptions =>
+		requestedVariant === PERSISTENT_REASONING_EFFORT && !explicit.reasoningEffort
+			? { ...merged, reasoningEffort: PERSISTENT_REASONING_EFFORT }
+			: merged;
+
 	// 1) Honor exact per-model keys first (including variant-specific keys)
 	const directMatch = findModelEntry([modelName, strippedModelName]);
 	if (directMatch?.entry?.options) {
-		return { ...globalOptions, ...directMatch.entry.options };
+		return withSuffixEffort(
+			{ ...globalOptions, ...directMatch.entry.options },
+			directMatch.entry.options,
+		);
 	}
 
 	// 2) Resolve to base model config (supports provider-prefixed names + aliases)
@@ -163,14 +178,10 @@ export function getModelConfig(
 	}
 
 	// Model-specific options override global options
-	const merged = { ...globalOptions, ...baseOptions, ...variantOptions };
-	// Other effort suffixes only pick a configured variant. A `-persistent` id
-	// with no variant configured would otherwise run at the default effort,
-	// a silent downgrade of a long-running turn, so the suffix itself counts.
-	if (requestedVariant === PERSISTENT_REASONING_EFFORT && !variantOptions.reasoningEffort) {
-		merged.reasoningEffort = PERSISTENT_REASONING_EFFORT;
-	}
-	return merged;
+	return withSuffixEffort(
+		{ ...globalOptions, ...baseOptions, ...variantOptions },
+		variantOptions,
+	);
 }
 
 /**

@@ -2544,9 +2544,14 @@ async function handleRequestInner(
 			if (!supported) {
 				// Say which part is missing. A model that is listed but without the
 				// requested effort (today: `persistent`) otherwise reads as a missing model.
-				const modelListed = effort !== undefined && eligible.some(account => workspaceModelScopes(account).some(scope =>
-					scope.routable && modelCatalog.supportsForRouting(scope.id, requestedModel, undefined, requestedTier)));
-				if (modelListed) {
+				// Only when the model itself is usable (listed, not blocked by a learned
+				// model rejection) and the catalog is what leaves the effort out.
+				const effortMissing = effort !== undefined && eligible.some(account => workspaceModelScopes(account).some(scope =>
+					scope.routable &&
+					failures.supports(scope.id, requestedModel, undefined, requestedTier) &&
+					modelCatalog.supportsForRouting(scope.id, requestedModel, undefined, requestedTier) &&
+					!modelCatalog.supportsForRouting(scope.id, requestedModel, effort, requestedTier)));
+				if (effortMissing) {
 					writeJson(res, 403, { error: { code: "reasoning_effort_not_available_in_account_catalog", param: "reasoning.effort", message: `Reasoning effort '${effort}' is not advertised for ${requestedModel} by any eligible account. Pick another effort or wait until the account catalog lists it.` } }); return;
 				}
 				writeJson(res, 403, { error: { code: "model_not_available_in_account_catalog", message: "Selected model is not advertised by an eligible account. Refresh account access or account routing settings." } }); return;
@@ -3624,6 +3629,9 @@ async function handleRequestInner(
     const failure=state.nativeOpenai ? classifyCapabilityFailure(upstream.status,data) : null;
     upstream=new Response(errorBody,{status:upstream.status,headers:upstream.headers});
     if(failure){
+     // A capability 400/403/404 says nothing about account health. Hand back
+     // a half-open circuit probe so the next request on this account can run.
+     releaseUnusedProbe?.();
      lastCapabilityRejection={status:upstream.status,body:errorBody,headers:responseHeadersForClient(upstream.headers),account:refreshed.account};
      const body=parseRequestBody(context.body);
      const effort=toCatalogReasoningEffort(isRecord(body?.reasoning)&&typeof body.reasoning.effort==="string"?body.reasoning.effort:undefined);
