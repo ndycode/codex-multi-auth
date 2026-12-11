@@ -1665,12 +1665,14 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 												promptCacheKey: effectivePromptCacheKey,
 											},
 										);
-										const quotaScheduleKey = `${entitlementAccountKey}:${model ?? modelFamily}`;
+										const quotaObservationAccountKey = account.recordId && !account.email?.trim()
+											? `record:${account.recordId}` : entitlementAccountKey;
+										const quotaScheduleKey = `${quotaObservationAccountKey}:${model ?? modelFamily}`;
 										const capabilityModelKey = model ?? modelFamily;
 										// Honor the account's `min-remaining` floor here too, not just
 										// in the runtime proxy. Check before compaction: its `/compact`
 										// request already spends this account's quota.
-										const quotaDeferral = getAccountQuotaDeferral(entitlementAccountKey, accountPolicyIndex(account));
+										const quotaDeferral = getAccountQuotaDeferral(quotaObservationAccountKey, accountPolicyIndex(account));
 										if (quotaDeferral.defer && quotaDeferral.waitMs > 0) {
 											accountManager.markRateLimitedWithReason(
 												account,
@@ -1948,7 +1950,7 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 											if (quotaSnapshot) {
 												preemptiveQuotaScheduler.update(quotaScheduleKey, quotaSnapshot);
 												if (model !== LUNA_RESERVE_MODEL) {
-													preemptiveQuotaScheduler.updateOrdinaryQuota(ordinaryQuotaKey(entitlementAccountKey), quotaSnapshot);
+															preemptiveQuotaScheduler.updateOrdinaryQuota(ordinaryQuotaKey(quotaObservationAccountKey), quotaSnapshot);
 												}
 											}
 
@@ -2716,7 +2718,9 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 															// Failover dispatches directly, so apply the same
 															// quota deferral (and `min-remaining` floor) as the
 															// normal selection path before spending this account.
-															const fallbackQuotaDeferral = getAccountQuotaDeferral(fallbackEntitlementAccountKey, policyIndex);
+										const fallbackQuotaObservationAccountKey = fallbackAccount.recordId && !fallbackAccount.email?.trim()
+											? `record:${fallbackAccount.recordId}` : fallbackEntitlementAccountKey;
+										const fallbackQuotaDeferral = getAccountQuotaDeferral(fallbackQuotaObservationAccountKey, policyIndex);
 															if (
 																fallbackQuotaDeferral.defer &&
 																fallbackQuotaDeferral.waitMs > 0
@@ -2810,12 +2814,12 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 																	);
 																if (fallbackSnapshot) {
 																	preemptiveQuotaScheduler.update(
-																		`${fallbackEntitlementAccountKey}:${model ?? modelFamily}`,
+																`${fallbackQuotaObservationAccountKey}:${model ?? modelFamily}`,
 																		fallbackSnapshot,
 																	);
 																	if (model !== LUNA_RESERVE_MODEL) {
 																		preemptiveQuotaScheduler.updateOrdinaryQuota(
-																			ordinaryQuotaKey(fallbackEntitlementAccountKey),
+															ordinaryQuotaKey(fallbackQuotaObservationAccountKey),
 																			fallbackSnapshot,
 																		);
 																	}
@@ -2847,7 +2851,7 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 																			retryAfterMs,
 																		);
 																		preemptiveQuotaScheduler.markRateLimited(
-																			`${fallbackEntitlementAccountKey}:${model ?? modelFamily}`,
+															`${fallbackQuotaObservationAccountKey}:${model ?? modelFamily}`,
 																			cooldownMs,
 																		);
 																		failoverManager.markRateLimitedWithReason(

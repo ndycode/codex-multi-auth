@@ -187,6 +187,24 @@ it.each(["stream frame","response headers"] as const)("holds a min-remaining flo
  expect(calls.filter(call=>call.url.endsWith("/responses"))).toHaveLength(1);
 });
 
+it("applies a per-account floor from cached quota before the first response observation", async () => {
+ const now = Date.now();
+ const manager = new AccountManager(undefined, createStorage(now, 1));
+ const evaluate = runtimePolicy.evaluateRuntimePolicy;
+ vi.spyOn(runtimePolicy, "evaluateRuntimePolicy").mockImplementation(async input => ({
+  ...(await evaluate(input)), quotaFloorByAccount: { 0: { primary: 30 } },
+ }));
+ const cached = {updatedAt:now,status:200,model:"chat-fixture",primary:{usedPercent:75,resetAtMs:now+3600000},secondary:{}};
+ const {calls,fetchImpl} = createRecordingFetch(call => call.url.includes("/models")
+  ? Response.json({models:[{slug:"chat-fixture"}]})
+  : textEventStream());
+ const proxy = await startProxy({accountManager:manager,fetchImpl,options:{nativeOpenai:true,forcedAccountIndex:0,now:()=>now,quotaRemainingPercentThreshold:undefined,readSubscriptionQuota:async()=>({byAccountId:{acc_1:cached},byEmail:{}})}});
+ const response = await postResponsesWithHttp(proxy,{model:"chat-fixture",input:"synthetic"});
+ expect(response.status).toBe(503);
+ expect(calls.filter(call => call.url.endsWith("/responses"))).toHaveLength(0);
+ await proxy.close();
+});
+
 it.each(["deadline", "scheduler"] as const)("rechecks provider %s admission after refresh selects a blocked workspace", async blocker => {
  const now=Date.now(),disk=createStorage(now,1);
  disk.accounts[0]!.recordId="refresh-blocked-fixture";

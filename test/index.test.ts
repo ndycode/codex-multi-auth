@@ -7491,7 +7491,7 @@ describe("OpenAIOAuthPlugin runtime toast forwarding", () => {
 		const getDeferral = PreemptiveQuotaScheduler.prototype.getDeferral;
 		const deferralSpy = vi.spyOn(PreemptiveQuotaScheduler.prototype, "getDeferral").mockImplementation(
 			function (this: InstanceType<typeof PreemptiveQuotaScheduler>, key, now, floor) {
-				if (key.startsWith(`account:${heldAccountId}:`) && floor?.primary === 40) {
+				if ((key.startsWith(`account:${heldAccountId}:`) || key.startsWith(`record:record-${heldAccountId}:`)) && floor?.primary === 40) {
 					return { defer: true, waitMs: 60_000, accountFloorCrossed: true };
 				}
 				return getDeferral.call(this, key, now, floor);

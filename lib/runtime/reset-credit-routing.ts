@@ -49,6 +49,13 @@ export async function recoverResetQuota(options:{
    Number.isFinite(proof.observedAt)&&proof.observedAt<=now&&now-proof.observedAt<=60000&&
    proof.observedAt>checkedAt?proof:undefined;
  };
+ const floorHeldCapacity = candidates.some(({account,scope}) => {
+  const quota=options.quotaForScope(account,scope);
+  return options.holdsQuotaFloor?.(account,scope)===true &&
+   quota!==undefined&&quota!==null&&
+   !rejectionForScope(account,scope)&&
+   !subscriptionQuotaPreference(quota,options.now()).exhausted;
+ });
  // Any usable capacity (including the reserve), unknown quota, or non-quota
  // failure prevents an automatic credit from being spent.
  if(candidates.some(({account,scope})=>{
@@ -56,7 +63,8 @@ export async function recoverResetQuota(options:{
   const skip=options.manager.getAccountRuntimeSkipReason(account.index,family,options.model);
   if(skip&&!['rate-limited','cooling-down:rate-limit'].includes(skip))return true;
   const quota=subscriptionQuotaPreference(options.quotaForScope(account,scope),options.now());
-  return !quota.exhausted&&!rejectionForScope(account,scope)&&!['rate-limited','cooling-down:rate-limit'].includes(skip??'');
+  return !quota.exhausted&&!rejectionForScope(account,scope)&&!['rate-limited','cooling-down:rate-limit'].includes(skip??'') &&
+   !(floorHeldCapacity && options.holdsQuotaFloor?.(account,scope)===true);
  }))return false;
  candidates.sort((a,b)=>Number(b.account.index===options.preferredIndex)-Number(a.account.index===options.preferredIndex)||(options.priorityByAccount?.[a.account.index]??1)-(options.priorityByAccount?.[b.account.index]??1));
  const targets=candidates.filter(({scope})=>!scope.accountId.startsWith("org-")).map(({scope})=>({key:scope.id,accountId:scope.accountId}));
@@ -72,9 +80,6 @@ export async function recoverResetQuota(options:{
  // is not a redemption target, so the service cannot see it) vetoes spending
  // a credit. A floored account that is genuinely exhausted does not.
  // Confirmed scheduled recovery below still runs.
- const floorHeldCapacity=candidates.some(({account,scope})=>options.holdsQuotaFloor?.(account,scope)===true&&
-  !rejectionForScope(account,scope)&&
-  !subscriptionQuotaPreference(options.quotaForScope(account,scope),options.now()).exhausted);
  if(!floorHeldCapacity)await options.service.automatic(targets,evidence);
  const state=await options.service.status();let recovered=false;
  for(const {account,scope} of candidates){

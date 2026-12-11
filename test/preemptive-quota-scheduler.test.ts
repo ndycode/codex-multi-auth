@@ -742,6 +742,35 @@ describe("preemptive quota scheduler", () => {
 		})).toBe(false);
 	});
 
+	it("keeps the reset paired with usage when a delayed frame fills a partial newer frame", () => {
+		const scheduler = new PreemptiveQuotaScheduler();
+		const floor = { primary: 30 };
+		scheduler.updateFromObservation("acc:model", {
+			status: 200,
+			primary: { usedPercent: 75, resetAtMs: 2_000 },
+			secondary: {},
+			updatedAt: 1_000,
+		});
+		scheduler.updateFromObservation("acc:model", {
+			status: 200,
+			primary: { resetAtMs: 2_000 },
+			secondary: {},
+			updatedAt: 4_000,
+		});
+		scheduler.updateFromObservation("acc:model", {
+			status: 200,
+			primary: { usedPercent: 75, resetAtMs: 100_000 },
+			secondary: {},
+			updatedAt: 3_000,
+		});
+		expect(scheduler.getSnapshot("acc:model")?.primary.resetAtMs).toBe(100_000);
+
+		expect(scheduler.getDeferral("acc:model", 5_000, floor)).toMatchObject({
+			defer: true,
+			reason: "quota-near-exhaustion",
+		});
+	});
+
 	it.each([undefined, 0])("keeps weekly evidence through a rate-limit marker until recovery reports weekly usage (%s)", (weeklyUsage) => {
 		const scheduler = new PreemptiveQuotaScheduler();
 		const floor = { secondary: 30 };

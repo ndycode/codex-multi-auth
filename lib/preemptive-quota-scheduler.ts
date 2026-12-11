@@ -264,13 +264,15 @@ export function mergeQuotaSchedulerSnapshotWindows<T extends QuotaSchedulerSnaps
 		const olderWindow = previousFrameIsNewer ? currentWindow : previousWindow;
 		const carryReset = olderWindow?.resetAtMs !== undefined &&
 			(usageAt === undefined || olderWindow.resetAtMs > usageAt);
+		const newerResetFollowsUsage = newerWindow?.resetAtMs !== undefined &&
+			(usageAt === undefined || newerWindow.resetAtMs > usageAt);
 		const usable = usageAt !== undefined &&
 			latest.updatedAt - usageAt < RATE_LIMIT_CACHE_TTL_MS &&
 			(usageWindow?.resetAtMs === undefined || latest.updatedAt < usageWindow.resetAtMs);
 		return {
 			usedPercent: usable ? usageWindow?.usedPercent : undefined,
 			windowMinutes: newerWindow?.windowMinutes ?? olderWindow?.windowMinutes,
-			resetAtMs: newerWindow?.resetAtMs ?? (carryReset ? olderWindow?.resetAtMs : undefined),
+			resetAtMs: newerResetFollowsUsage ? newerWindow?.resetAtMs : (carryReset ? olderWindow?.resetAtMs : undefined),
 			...(usable && usageAt !== latest.updatedAt ? { usageObservedAt: usageAt } : {}),
 		};
 	};
@@ -364,6 +366,10 @@ export class PreemptiveQuotaScheduler {
 		if (successful || measuredRejection) {
 			this.updateFromObservation(key, { status: 200, primary, secondary, updatedAt });
 		}
+	}
+
+	getSnapshot(key: string): QuotaSchedulerSnapshot | undefined {
+		return this.snapshots.get(key);
 	}
 
 	/**

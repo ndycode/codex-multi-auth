@@ -6,8 +6,8 @@ import { chooseAccount } from '../lib/runtime/rotation-account-selection.js';
 import type { QuotaCacheEntry } from '../lib/quota-cache.js';
 import { PreemptiveQuotaScheduler } from '../lib/preemptive-quota-scheduler.js';
 beforeEach(()=>AccountManager.resetVolatileRuntimeState());
-function fixture(selectedWorkspace=false){
- const manager=new AccountManager(undefined,{version:3,activeIndex:0,accounts:[{recordId:'first',accountId:'workspace',refreshToken:'r',addedAt:1,lastUsed:1,...(selectedWorkspace?{workspaces:[{id:'workspace',enabled:true},{id:'selected-workspace',enabled:true}],currentWorkspaceIndex:1}:{})}]});
+function fixture(selectedWorkspace=false, extraAccounts: Record<string, unknown>[] = []){
+ const manager=new AccountManager(undefined,{version:3,activeIndex:0,accounts:[{recordId:'first',accountId:'workspace',refreshToken:'r',addedAt:1,lastUsed:1,...(selectedWorkspace?{workspaces:[{id:'workspace',enabled:true},{id:'selected-workspace',enabled:true}],currentWorkspaceIndex:1}:{}),}, ...extraAccounts]});
  // Recovery schedules a debounced save; never let it write the shared test store after the test.
  const save=vi.spyOn(manager,'saveToDiskDebounced').mockImplementation(()=>{});
  const account=manager.getAccountByIndex(0)!;const scope=workspaceModelScopes(account).find(candidate=>candidate.routable)!;
@@ -67,22 +67,25 @@ it('never spends a reset credit while a candidate held at its floor still has qu
  await recoverResetQuota({...f.args,quotaForScope:()=>({...f.args.quotaForScope(),primary:{usedPercent:70}}),holdsQuotaFloor:account=>account===f.account});
  expect(f.service.automatic).not.toHaveBeenCalled();expect(f.service.status).toHaveBeenCalled();});
 it('vetoes reset credit spending when an organization scope still holds measured quota during a retry', async () => {
- const f = fixture();
- f.account.workspaces = [{id:'workspace',enabled:true},{id:'org-shared',enabled:true}];
- f.account.currentWorkspaceIndex = 0;
+ const orgAccess = 'header.' + Buffer.from(JSON.stringify({'https://api.openai.com/auth':{chatgpt_account_id:'native-org'}})).toString('base64url') + '.sig';
+ const f = fixture(false, [{recordId:'second',accountId:'org-shared',access:orgAccess,codexCliMirror:{forAccountId:'org-shared',accountId:'native-org'},refreshToken:'r2',addedAt:2,lastUsed:1,workspaces:[{id:'org-shared',enabled:true}],currentWorkspaceIndex:0}]);
  f.account.rateLimitResetTimes = {codex:Date.now() + 90_000};
- const org = workspaceModelScopes(f.account).find(scope => scope.accountId === 'org-shared')!;
+ const second = f.manager.getAccountByIndex(1)!;
+ const org = workspaceModelScopes(second).find(scope => scope.selected)!;
  const scheduler = new PreemptiveQuotaScheduler();
  scheduler.update(org.id, {status:200,primary:{usedPercent:70},secondary:{},updatedAt:900});
  scheduler.markRateLimited(org.id, 60_000, 950);
+ const holdsQuotaFloor = vi.fn((_account,scope) => scheduler.isHeldByAccountFloor(scope.id, {primary:40}, 1_000));
  await recoverResetQuota({
   ...f.args,
-  scopes: new Map([[0,[f.scope,org]]]),
+  scopes: new Map([[0,[f.scope]],[1,[org]]]),
   quotaForScope: (_account,scope) => ({
    ...f.args.quotaForScope(), primary:{usedPercent:scope === org ? 70 : 100},
   }),
-  holdsQuotaFloor: (_account,scope) => scheduler.isHeldByAccountFloor(scope.id, {primary:40}, 1_000),
+  holdsQuotaFloor,
  });
+ expect(org.routable).toBe(true);
+ expect(holdsQuotaFloor).toHaveBeenCalledWith(second, org);
  expect(f.service.automatic).not.toHaveBeenCalled();
 });
 

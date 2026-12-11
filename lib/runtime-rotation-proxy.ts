@@ -2193,16 +2193,22 @@ async function handleRequestInner(
   const deferralChronology = (account: ManagedAccount, scopeId: string | undefined) =>
    scopeId !== undefined && account.rateLimitObservations?.[getRateLimitObservationKey(context.family, scopeId)]
     ? { receipts: {} } : { receiptReadFailed: isResponsesRequest && resetCreditState === null };
-  const quotaForScope = (account: ManagedAccount, scope: ReturnType<typeof workspaceModelScopes>[number]) => {
+  const quotaForScope = (account: ManagedAccount, scope: ReturnType<typeof workspaceModelScopes>[number], includeOrdinary = false) => {
    // Scoped observations belong to this credential and workspace; legacy entries only describe the binding.
    const cached = findQuotaCacheEntryForAccount(subscriptionQuotaCache,account,accountManager.getAccountsSnapshot(),undefined,scope.accountId);
-   const observed = state.subscriptionQuotaObservations?.get(JSON.stringify([scope.id,context.model]));
+			const observed = state.subscriptionQuotaObservations?.get(JSON.stringify([scope.id,context.model]));
    const reset=resetCreditState?.snapshots[scope.id];
    const latest = observed && observed.updatedAt >= (cached?.updatedAt ?? 0) ? observed : cached;
-   if(reset && reset.updatedAt > (latest?.updatedAt??0) && reset.updatedAt <= state.now() && state.now()-reset.updatedAt<=60000) {
-    return mergeResetQuotaObservation(latest,resetSnapshotQuota(reset));
+   const ordinaryObserved = includeOrdinary && !latest
+    ? state.preemptiveQuotaScheduler.getSnapshot(buildOrdinaryQuotaKey(account, scope.accountId))
+    : undefined;
+   const effectiveLatest: QuotaCacheEntry | null | undefined = ordinaryObserved
+    ? { ...ordinaryObserved, model: context.model ?? "", status: 200 }
+    : latest;
+   if(reset && reset.updatedAt > (effectiveLatest?.updatedAt??0) && reset.updatedAt <= state.now() && state.now()-reset.updatedAt<=60000) {
+    return mergeResetQuotaObservation(effectiveLatest,resetSnapshotQuota(reset));
    }
-   return latest;
+   return effectiveLatest;
   };
   // A stored `switch` pin is a hard constraint in native mode too (#702), not a
   // preference: it fails with codex_pinned_account_unavailable rather than
@@ -2622,7 +2628,7 @@ async function handleRequestInner(
    try {
     const observations = state.subscriptionQuotaObservations ??= new Map();
     const recovered=await recoverResetQuota({model:context.model,family:context.family,native:true,pinned:false,manager:accountManager,
-     scopes:primaryWorkspaceCandidates(),quotaForScope,priorityByAccount:policyDecision?.priorityByAccount,preferredIndex:storageMeta.pinnedAccountIndex,service:createResetCreditService(accountManager),
+     scopes:primaryWorkspaceCandidates(),quotaForScope:(account,scope)=>quotaForScope(account,scope,true),priorityByAccount:policyDecision?.priorityByAccount,preferredIndex:storageMeta.pinnedAccountIndex,service:createResetCreditService(accountManager),
      observations,quotaRejections:state.subscriptionQuotaRejections,now:state.now,
      clearQuotaScheduler:(account,scope)=>state.preemptiveQuotaScheduler.clear(buildQuotaScheduleKey(account,context.family,context.model,scope.accountId)),
      // A min-remaining bench is not exhaustion: native permission stays true
@@ -3174,15 +3180,24 @@ async function handleRequestInner(
 				break;
 			}
 			attemptedIndexes.add(selected.index);
+			const selectedScope = workspaceCandidates.get(selected.index)?.[0];
 			const selectionQuotaScheduleKey = buildQuotaScheduleKey(
 				selected,
 				context.family,
 				context.model,
+				selectedScope?.accountId,
 			);
-			const selectedScope = workspaceCandidates.get(selected.index)?.[0];
             const selectedScopeId = selectedScope?.id ?? workspaceModelScopes(selected).find(scope=>scope.routable)?.id;
             const selectedWorkspaceId = selectedQuotaWorkspace(selected);
-            const nativePermission = selectedScope && hasFreshOrdinaryUsagePermission(quotaForScope(selected,selectedScope),state.now());
+			const selectedQuota = selectedScope ? quotaForScope(selected, selectedScope) : undefined;
+			if (selectedQuota && selectedScope && quotaFloorOverrideFor(selected) !== undefined &&
+				!hasFreshOrdinaryUsagePermission(selectedQuota, state.now())) {
+				state.preemptiveQuotaScheduler.updateOrdinaryQuota(
+					buildOrdinaryQuotaKey(selected, selectedScope.accountId),
+					selectedQuota,
+				);
+			}
+			const nativePermission = selectedScope && hasFreshOrdinaryUsagePermission(selectedQuota,state.now());
 			const preemptiveDeferral = getQuotaDeferral(selected, selectionQuotaScheduleKey, selectedScope?.accountId);
 			if (
 				!isTranscribeRequest &&
