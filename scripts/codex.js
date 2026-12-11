@@ -4376,10 +4376,15 @@ function createRuntimeRotationProxyCanonicalCodexHome(
 	// for native OpenAI rollouts and keep `model_provider=openai` for resume
 	// catalog compatibility. Custom provider IDs still use the normal provider
 	// table because they are not reserved by Codex.
+	//
+	// Every key here must stay on Codex's frozen list of legacy `-c` keys:
+	// since 0.175.0 (openai/codex#65357) Codex refuses to start on any other
+	// key. `disable_response_storage` is not on that list — Codex removed the
+	// setting in openai/codex#3212 and ignored it from then on — so it is not
+	// passed here.
 	const configAssignments = providerId === "openai"
 		? [
 				`openai_base_url=${configTomlModule.tomlStringLiteral(proxyBaseUrl)}`,
-				"disable_response_storage=false",
 			]
 		: (() => {
 				const providerTable = `model_providers.${providerId}`;
@@ -4390,7 +4395,6 @@ function createRuntimeRotationProxyCanonicalCodexHome(
 					`${providerTable}.requires_openai_auth=false`,
 					`${providerTable}.http_headers.x-openai-actor-authorization=${configTomlModule.tomlStringLiteral("codex-multi-auth-local")}`,
 					`${providerTable}.wire_api=${configTomlModule.tomlStringLiteral("responses")}`,
-					"disable_response_storage=false",
 				];
 			})();
 	// Voice sideband sockets otherwise go straight to the OpenAI realtime API
@@ -5949,6 +5953,8 @@ async function createRuntimeRotationProxyContextIfEnabled(
 		}
 	};
 
+	// Only keys on Codex's legacy `-c` list (openai/codex#65357); anything else
+	// belongs in the shadow `config.toml` written above.
 	const providerArgs = [
 		"-c",
 		`model_provider=${configTomlModule.tomlStringLiteral(providerId)}`,
@@ -5956,8 +5962,6 @@ async function createRuntimeRotationProxyContextIfEnabled(
 			? [
 					"-c",
 					`openai_base_url=${configTomlModule.tomlStringLiteral(proxyServer.baseUrl)}`,
-					"-c",
-					"disable_response_storage=false",
 				]
 			: []),
 	];

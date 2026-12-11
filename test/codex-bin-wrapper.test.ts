@@ -2871,7 +2871,8 @@ describe("codex bin wrapper", () => {
 		expect(output).toContain(
 			`model_providers.${RUNTIME_ROTATION_PROXY_PROVIDER_ID}.wire_api="responses"`,
 		);
-		expect(output).toContain("disable_response_storage=false");
+		// Codex 0.175.0 rejects this non-legacy `-c` key (openai/codex#65357).
+		expect(output).not.toContain("disable_response_storage");
 		// Voice sideband sockets go back through the proxy, not to the OpenAI
 		// realtime API with the local token (#750).
 		expect(output).toMatch(/experimental_realtime_ws_base_url="http:\/\/127\.0\.0\.1:\d+"/);
@@ -4991,7 +4992,7 @@ describe("codex bin wrapper", () => {
 			'console.log(`TUI_HAS_ENV_KEY_OVERRIDE:${args.includes(\'model_providers.codex-multi-auth-runtime-proxy.env_key="OPENAI_API_KEY"\')}`);',
 			'console.log(`TUI_HAS_AUTH_OVERRIDE:${args.includes("model_providers.codex-multi-auth-runtime-proxy.requires_openai_auth=false")}`);',
 			'console.log(`TUI_HAS_WIRE_OVERRIDE:${args.includes(\'model_providers.codex-multi-auth-runtime-proxy.wire_api="responses"\')}`);',
-			'console.log(`TUI_HAS_STORAGE_OVERRIDE:${args.includes("disable_response_storage=false")}`);',
+			'console.log(`TUI_HAS_STORAGE_OVERRIDE:${args.some((arg) => arg.includes("disable_response_storage"))}`);',
 			'console.log(`TUI_KEY_IN_ARGS:${args.includes(process.env.OPENAI_API_KEY ?? "__missing__")}`);',
 			'const shimExe = path.join(process.env.CODEX_CLI_PATH ?? "", process.platform === "win32" ? "codex.exe" : "codex");',
 			'const shimResult = spawnSync(shimExe, ["app-server", "--canonical-shim"], { encoding: "utf8", env: process.env });',
@@ -5029,7 +5030,7 @@ describe("codex bin wrapper", () => {
 		expect(output).toContain("TUI_HAS_ENV_KEY_OVERRIDE:true");
 		expect(output).toContain("TUI_HAS_AUTH_OVERRIDE:true");
 		expect(output).toContain("TUI_HAS_WIRE_OVERRIDE:true");
-		expect(output).toContain("TUI_HAS_STORAGE_OVERRIDE:true");
+		expect(output).toContain("TUI_HAS_STORAGE_OVERRIDE:false");
 		expect(output).toContain("TUI_KEY_IN_ARGS:false");
 		expect(output, output).toContain("TUI_SHIM_STATUS:0");
 		expect(output).toContain(
@@ -5047,7 +5048,7 @@ describe("codex bin wrapper", () => {
 		expect(output).toContain(
 			'model_providers.codex-multi-auth-runtime-proxy.wire_api="responses"',
 		);
-		expect(output).toContain("disable_response_storage=false");
+		expect(output).not.toContain("disable_response_storage");
 		expect(output).toContain(
 			'model_provider="codex-multi-auth-runtime-proxy"',
 		);
@@ -5417,6 +5418,154 @@ describe("codex bin wrapper", () => {
 		});
 	}
 
+	// Codex 0.175.0 deprecated `-c`/`--config` and refuses to start when it names
+	// a key outside a frozen list of legacy keys (openai/codex#65357):
+	//   Error: unknown configuration field `disable_response_storage` for
+	//   -c/--config. Use a dedicated flag or set the key in config.toml.
+	// Every override the wrapper injects must stay on that list; anything else
+	// belongs in a shadow `config.toml`. Before adding a key here, confirm it is
+	// listed in Codex's `codex-rs/utils/cli/src/legacy_fields.rs`.
+	const CODEX_LEGACY_TOP_LEVEL_CONFIG_KEYS = new Set([
+		"cli_auth_credentials_store",
+		"experimental_realtime_ws_base_url",
+		"model_provider",
+		"model_providers",
+		"openai_base_url",
+	]);
+	const CODEX_LEGACY_MODEL_PROVIDER_FIELDS = new Set([
+		"base_url",
+		"env_key",
+		"http_headers",
+		"name",
+		"requires_openai_auth",
+		"wire_api",
+	]);
+	const CODEX_REJECTED_CONFIG_KEYS = ["disable_response_storage"];
+
+	function collectConfigOverrideKeys(argv: string[]): string[] {
+		const keys: string[] = [];
+		for (let index = 0; index < argv.length; index += 1) {
+			const arg = argv[index] ?? "";
+			let assignment: string | undefined;
+			if (arg === "-c" || arg === "--config") {
+				assignment = argv[index + 1];
+				index += 1;
+			} else if (arg.startsWith("--config=")) {
+				assignment = arg.slice("--config=".length);
+			}
+			if (assignment === undefined) continue;
+			const equalsIndex = assignment.indexOf("=");
+			keys.push(equalsIndex === -1 ? assignment : assignment.slice(0, equalsIndex));
+		}
+		return keys;
+	}
+
+	function expectOnlyLegacyConfigOverrideKeys(keys: string[]): void {
+		for (const key of keys) {
+			const [topLevel, providerId, field] = key.split(".");
+			expect(CODEX_REJECTED_CONFIG_KEYS, key).not.toContain(topLevel);
+			expect(CODEX_LEGACY_TOP_LEVEL_CONFIG_KEYS.has(topLevel ?? ""), key).toBe(true);
+			if (topLevel === "model_providers") {
+				expect(providerId, key).toBeTruthy();
+				expect(CODEX_LEGACY_MODEL_PROVIDER_FIELDS.has(field ?? ""), key).toBe(true);
+			}
+		}
+	}
+
+	const rotationProviderBaseUrlKey = `model_providers.${RUNTIME_ROTATION_PROXY_PROVIDER_ID}.base_url`;
+	// `routingKey` proves the rotation overrides really reached this path's argv.
+	// The shadow-home `exec` path keeps its custom provider table in the shadow
+	// `config.toml`, so only `model_provider` rides on the command line there.
+	// `app-server` owns its helper and stops it on exit; on Windows that stop is
+	// a hard termination with no `close` marker, so those cases assert the
+	// helper process is gone instead.
+	for (const launch of [
+		{ name: "the interactive TUI", args: [], nativeOpenai: false, routingKey: rotationProviderBaseUrlKey },
+		{
+			name: "the interactive TUI in native OpenAI mode",
+			args: [],
+			nativeOpenai: true,
+			routingKey: "openai_base_url",
+		},
+		{
+			name: "app-server",
+			args: ["app-server", "--listen", "stdio://"],
+			nativeOpenai: false,
+			routingKey: rotationProviderBaseUrlKey,
+			stopsHelperOnExit: true,
+		},
+		{
+			name: "app-server in native OpenAI mode",
+			args: ["app-server", "--listen", "stdio://"],
+			nativeOpenai: true,
+			routingKey: "openai_base_url",
+			stopsHelperOnExit: true,
+		},
+		{ name: "exec", args: ["exec", "status"], nativeOpenai: false, routingKey: "model_provider" },
+		{
+			name: "exec in native OpenAI mode",
+			args: ["exec", "status"],
+			nativeOpenai: true,
+			routingKey: "openai_base_url",
+		},
+	]) {
+		it(`passes only legacy Codex config keys through -c for ${launch.name} (openai/codex#65357)`, async () => {
+			const fixtureRoot = createWrapperFixture();
+			createRuntimeRotationProxyFixtureModule(fixtureRoot);
+			const fakeBin = createCustomFakeCodexBin(fixtureRoot, [
+				"#!/usr/bin/env node",
+				"console.log(`ARGV_JSON:${JSON.stringify(process.argv.slice(2))}`);",
+				"process.exit(0);",
+			]);
+			const originalHome = join(fixtureRoot, "codex-home");
+			const markerPath = join(fixtureRoot, "proxy-marker.txt");
+			mkdirSync(originalHome, { recursive: true });
+			// A user config that still opts out of response storage must not leak
+			// the retired key onto the command line.
+			writeFileSync(
+				join(originalHome, "config.toml"),
+				'model_provider = "openai"\ndisable_response_storage = true\n',
+				"utf8",
+			);
+
+			const result = runWrapper(fixtureRoot, launch.args, {
+				CODEX_MULTI_AUTH_REAL_CODEX_BIN: fakeBin,
+				CODEX_HOME: originalHome,
+				ORIGINAL_CODEX_HOME: originalHome,
+				CODEX_MULTI_AUTH_RUNTIME_ROTATION_PROXY: "1",
+				CODEX_MULTI_AUTH_NATIVE_OPENAI: launch.nativeOpenai ? "1" : undefined,
+				CODEX_MULTI_AUTH_APP_ROTATION_IDLE_MS: "200",
+				CODEX_MULTI_AUTH_TEST_PROXY_MARKER: markerPath,
+				CODEX_MULTI_AUTH_TEST_PROXY_MARKER_PID: launch.stopsHelperOnExit ? "1" : undefined,
+				OPENAI_API_KEY: undefined,
+			});
+
+			const output = combinedOutput(result);
+			if (result.status !== 0) throw new Error(output);
+			const argvLine = output.split(/\r?\n/).find((line) => line.startsWith("ARGV_JSON:"));
+			expect(argvLine, output).toBeTruthy();
+			const forwarded = JSON.parse((argvLine ?? "").slice("ARGV_JSON:".length)) as string[];
+			const keys = collectConfigOverrideKeys(forwarded);
+			expect(keys).toContain("model_provider");
+			expect(keys).toContain(launch.routingKey);
+			expectOnlyLegacyConfigOverrideKeys(keys);
+			// The canonical config is never rewritten to drop the retired key.
+			expect(readFileSync(join(originalHome, "config.toml"), "utf8")).toBe(
+				'model_provider = "openai"\ndisable_response_storage = true\n',
+			);
+			if (launch.stopsHelperOnExit === true) {
+				await expectAppHelperReaped(markerPath);
+				return;
+			}
+			const deadline = Date.now() + 5_000;
+			while (Date.now() < deadline) {
+				if (existsSync(markerPath) && readFileSync(markerPath, "utf8").includes("close\n")) break;
+				await sleep(20);
+			}
+			expect(readFileSync(markerPath, "utf8")).toContain("close\n");
+		});
+	}
+
 	it("keeps a native openai rollout visible while routing its resumed requests through rotation", async () => {
 		const fixtureRoot = createWrapperFixture();
 		createRuntimeRotationProxyFixtureModule(fixtureRoot);
@@ -5426,6 +5575,7 @@ describe("codex bin wrapper", () => {
 			'if (args[0] === "app-server") process.exit(0);',
 			"console.log(`PROVIDER_OPENAI:${args.includes('model_provider=\\\"openai\\\"')}`);",
 			"console.log(`OPENAI_PROXY_OVERRIDE:${args.some((arg) => arg.includes('openai_base_url='))}`);",
+			"console.log(`STORAGE_OVERRIDE:${args.some((arg) => arg.includes('disable_response_storage'))}`);",
 			"process.exit(0);",
 		]);
 		const originalHome = join(fixtureRoot, "codex-home");
@@ -5452,6 +5602,7 @@ describe("codex bin wrapper", () => {
 		if (result.status !== 0) throw new Error(output);
 		expect(output).toContain("PROVIDER_OPENAI:true");
 		expect(output).toContain("OPENAI_PROXY_OVERRIDE:true");
+		expect(output).toContain("STORAGE_OVERRIDE:false");
 		await waitForFileText(markerPath, "start:http://127.0.0.1:4567\nclose\n");
 	});
 
@@ -5790,6 +5941,7 @@ describe("codex bin wrapper", () => {
 		if (result.status !== 0) throw new Error(output);
 		expect(output).toContain('model_provider="openai"');
 		expect(output).toContain("openai_base_url=");
+		expect(output).not.toContain("disable_response_storage");
 		expect(output).not.toContain('model_provider="codex-multi-auth-runtime-proxy"');
 		expect(output).toContain("AUTH_EXISTS:true");
 		return waitForFileText(markerPath, "native-openai:true\nstart:http://127.0.0.1:4567\nclose\n");
