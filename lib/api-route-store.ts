@@ -49,6 +49,9 @@ const routeSchema = z.object({
 	accessPrograms: accessPrograms.optional(),
 	modelAccessPrograms: z.record(modelId, accessPrograms)
 		.refine(value => Object.keys(value).length <= 1000).optional(),
+	/** Outbound program when the caller affirmatively enables Daybreak; not a default. */
+	modelDaybreakPrograms: z.record(modelId, z.enum(["daybreak_blue", "daybreak_red"]))
+		.refine(value => Object.keys(value).length <= 1000).optional(),
 	/** Operator-declared model capability metadata when API discovery omits it. */
 	modelReasoningLevels: z.record(modelId, z.array(reasoningLevel).max(9))
 		.refine(value => Object.keys(value).length <= 1000).optional(),
@@ -59,12 +62,13 @@ const routeSchema = z.object({
 		.refine(value => Object.keys(value).length <= 100).optional(),
 });
 export const MAX_API_ROUTES = 100;
-function storeVersion(routes: ApiRouteCredential[]): 1 | 2 | 3 {
+function storeVersion(routes: ApiRouteCredential[]): 1 | 2 | 3 | 4 {
+	if (routes.some((route) => route.modelDaybreakPrograms)) return 4;
 	if (routes.some((route) => route.modelReasoningLevels || route.modelInputModalities || route.modelProfiles)) return 3;
 	return routes.some((route) => route.region === "us") ? 2 : 1;
 }
 const schema = z.object({
-	version: z.union([z.literal(1), z.literal(2), z.literal(3)]),
+	version: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
 	routes: z.array(routeSchema).max(MAX_API_ROUTES),
 });
 export type ApiRouteCredential = z.infer<typeof routeSchema>;
@@ -171,7 +175,7 @@ async function saveApiRoutesLocked(
 			const policy = (value: ApiRouteCredential) => JSON.stringify([
 				value.kind, value.apiKey, apiBaseUrl(value), value.enabled, value.probeCapabilities,
 				value.accessPrograms, value.modelAccessPrograms, value.modelReasoningLevels,
-				value.modelInputModalities, value.modelProfiles,
+				value.modelInputModalities, value.modelProfiles, value.modelDaybreakPrograms,
 				// Visibility is a selection set; menu ordering is not a policy edit.
 				...(discoveryExpansion ? [] : [[...new Set(value.visibleModels)].sort()]),
 			]);

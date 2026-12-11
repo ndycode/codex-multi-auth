@@ -155,6 +155,18 @@ The account pool under `~/.codex/multi-auth` carries over.
 
 ## Changes To Know About
 
+### Optional per-model Daybreak forwarding policy
+
+API route configuration now accepts `modelDaybreakPrograms`, a map from upstream
+model IDs to `daybreak_blue` or `daybreak_red`. This is separate from advertised
+capabilities. It applies only when the request explicitly carries either
+Daybreak value in `access_programs.cyber`; omitted, standard, off, and unknown
+values remain unchanged. Routes and models without a configured mapping retain
+the caller's selection. Other access-program fields are preserved.
+
+The policy is evaluated for the credential selected for each upstream attempt.
+No mappings are enabled by default. Existing configurations need no migration.
+
 ### Provider mismatch hints for Desktop threads
 
 `codex-multi-auth history` now reports sessions recorded under a provider other
