@@ -62,12 +62,13 @@ const routeSchema = z.object({
 		.refine(value => Object.keys(value).length <= 100).optional(),
 });
 export const MAX_API_ROUTES = 100;
-function storeVersion(routes: ApiRouteCredential[]): 1 | 2 | 3 {
+function storeVersion(routes: ApiRouteCredential[]): 1 | 2 | 3 | 4 {
+	if (routes.some((route) => route.modelDaybreakPrograms)) return 4;
 	if (routes.some((route) => route.modelReasoningLevels || route.modelInputModalities || route.modelProfiles)) return 3;
 	return routes.some((route) => route.region === "us") ? 2 : 1;
 }
 const schema = z.object({
-	version: z.union([z.literal(1), z.literal(2), z.literal(3)]),
+	version: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
 	routes: z.array(routeSchema).max(MAX_API_ROUTES),
 });
 export type ApiRouteCredential = z.infer<typeof routeSchema>;

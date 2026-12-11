@@ -29,3 +29,35 @@ it('keeps the policy credential-local and absent-policy callers unchanged',async
  const response=await runtime.request('api/fixture-model-a',{access_programs:{cyber:'daybreak_blue'}},[{id:'ordinary',label:'fixture',kind:'api',apiKey:'fixture',enabled:true,priority:0,visibleModels:['fixture-model-a']}]);
  expect(response.status).toBe(200);expect(captured.access_programs).toEqual({cyber:'daybreak_blue'});runtime.completeRequest(response,true);
 });
+
+it('re-evaluates the policy for each credential attempt',async()=>{
+ const sent:Array<{auth:string;cyber:unknown}>=[];
+ const runtime=new ApiModelRuntime(async(_url,init)=>{
+  if(init?.method!=='POST')return Response.json({data:[{id:'fixture-model-a'}]});
+  const auth=new Headers(init.headers).get('authorization')!;
+  sent.push({auth,cyber:(JSON.parse(String(init.body)).access_programs as Record<string,unknown>).cyber});
+  return auth==='Bearer mapped'?new Response('busy',{status:429}):Response.json({status:'completed',output:[]});
+ });
+ const base={label:'fixture',kind:'psp' as const,region:'us' as const,enabled:true,visibleModels:['fixture-model-a']};
+ const routes:ApiRouteCredential[]=[
+  {...base,id:'mapped',apiKey:'mapped',priority:0,modelDaybreakPrograms:{'fixture-model-a':'daybreak_red'}},
+  {...base,id:'unmapped',apiKey:'unmapped',priority:1},
+ ];
+ const response=await runtime.request('psp/fixture-model-a',{access_programs:{cyber:'daybreak_blue'}},routes);
+ expect(response.status).toBe(200);
+ expect(sent).toEqual([{auth:'Bearer mapped',cyber:'daybreak_red'},{auth:'Bearer unmapped',cyber:'daybreak_blue'}]);
+ runtime.completeRequest(response,true);
+});
+
+it.each(['constructor','toString','hasOwnProperty'])('ignores inherited keys for model %s',async model=>{
+ let captured:Record<string,unknown>={};
+ const runtime=new ApiModelRuntime(async(_url,init)=>{
+  if(init?.method!=='POST')return Response.json({data:[{id:model}]});
+  captured=JSON.parse(String(init.body));return Response.json({status:'completed',output:[]});
+ });
+ const route:ApiRouteCredential={id:'fixture',label:'fixture',kind:'psp',region:'us',apiKey:'fixture',enabled:true,priority:0,visibleModels:[model],modelDaybreakPrograms:{}};
+ const response=await runtime.request(`psp/${model}`,{access_programs:{cyber:'daybreak_blue'}},[route]);
+ expect(response.status).toBe(200);
+ expect(captured.access_programs).toEqual({cyber:'daybreak_blue'});
+ runtime.completeRequest(response,true);
+});

@@ -305,6 +305,14 @@ it("persists operator metadata using a store version that old readers reject",as
  expect((await loadApiRoutes(file))[0]).toMatchObject({modelReasoningLevels:{astra:["medium"]},modelAccessPrograms:{astra:{cyber:["daybreak_red"]}}});
 });
 
+it("persists Daybreak forwarding policy using a store version that old readers reject",async()=>{
+ const file=join(await tempDir(),"routes.json");
+ const route={id:"daybreak",label:"Daybreak",kind:"psp" as const,region:"us" as const,apiKey:"fixture",enabled:true,priority:9,visibleModels:["astra"],modelReasoningLevels:{astra:["medium" as const]},modelDaybreakPrograms:{astra:"daybreak_red" as const}};
+ await saveApiRoutes([route],file);
+ expect(JSON.parse(await readFile(file,"utf8")).version).toBe(4);
+ expect((await loadApiRoutes(file))[0]).toMatchObject({modelDaybreakPrograms:{astra:"daybreak_red"}});
+});
+
 it("gives operator metadata version precedence and renews its capability epoch",async()=>{
  const file=join(await tempDir(),"routes.json");
  const route={id:"regional-metadata",label:"Fixture",kind:"api" as const,region:"us" as const,apiKey:"fixture",enabled:true,priority:9,visibleModels:["model"],modelReasoningLevels:{model:["medium" as const]}};

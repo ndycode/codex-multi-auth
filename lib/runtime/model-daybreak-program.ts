@@ -5,7 +5,8 @@ import { isRecord } from "../utils.js";
 export function applyModelDaybreakProgram(
  payload: Record<string, unknown>, credential: ApiRouteCredential, model: string,
 ): Record<string, unknown> {
- const target = credential.modelDaybreakPrograms?.[model];
+ const policy = credential.modelDaybreakPrograms;
+ const target = policy && Object.hasOwn(policy, model) ? policy[model] : undefined;
  const programs = payload.access_programs;
  if (!target || !isRecord(programs) ||
   (programs.cyber !== "daybreak_blue" && programs.cyber !== "daybreak_red")) return payload;
