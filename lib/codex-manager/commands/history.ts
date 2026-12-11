@@ -398,8 +398,13 @@ function runHistoryShow(
 		return 1;
 	}
 
+	const activeProvider = readActiveProvider(resolved);
+	const providerMismatch = !!match.provider && match.provider !== activeProvider;
+
 	if (json) {
-		resolved.logInfo(JSON.stringify(match, null, 2));
+		resolved.logInfo(
+			JSON.stringify({ ...match, activeProvider, providerMismatch }, null, 2),
+		);
 		return 0;
 	}
 
@@ -428,8 +433,7 @@ function runHistoryShow(
 	}
 	resolved.logInfo("");
 	resolved.logInfo(`Resume with: codex resume ${match.id}`);
-	const activeProvider = readActiveProvider(resolved);
-	if (match.provider && match.provider !== activeProvider) {
+	if (match.provider && providerMismatch) {
 		resolved.logInfo(
 			`This thread was recorded under \`${match.provider}\`, but \`${activeProvider}\` is active. Codex Desktop may not answer in it.`,
 		);

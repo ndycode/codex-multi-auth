@@ -502,6 +502,18 @@ describe("runHistoryCommand provider mismatch (#802)", () => {
 		expect(allOutput(deps.logInfo)).toContain("2 of 2 sessions were recorded under a provider other than the active `openai`");
 	});
 
+	it("reports the active provider and mismatch in history show --json", () => {
+		const deps = withConfig(`model_provider = "${PROXY}"\n`);
+
+		runHistoryCommand(["show", OPENAI_A, "--json"], deps);
+		const mismatched = JSON.parse(String(deps.logInfo.mock.calls[0]?.[0]));
+		expect(mismatched).toMatchObject({ id: OPENAI_A, activeProvider: PROXY, providerMismatch: true });
+
+		deps.logInfo.mockClear();
+		runHistoryCommand(["show", PROXY_ID, "--json"], deps);
+		expect(JSON.parse(String(deps.logInfo.mock.calls[0]?.[0])).providerMismatch).toBe(false);
+	});
+
 	it("treats a missing config.toml as the default openai provider", () => {
 		const deps = withConfig(null);
 

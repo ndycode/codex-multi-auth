@@ -847,7 +847,8 @@ first few user messages. Reopen any session with `codex resume <id>`.
 When sessions belong to a provider other than the active `model_provider` in
 `config.toml`, `list` ends with a per-provider count and the bind command that
 makes them answer again, and `show` flags the mismatch for that one thread.
-`--json` adds `activeProvider` and `otherProviders`.
+`list --json` adds `activeProvider` and `otherProviders`; `show --json` adds
+`activeProvider` and `providerMismatch`.
 Read-only, no network calls, never mutates state.
 
 `mcodex resume <id>` also accepts a session created by the normal `codex`
