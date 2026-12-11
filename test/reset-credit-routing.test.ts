@@ -87,6 +87,13 @@ it('vetoes reset credit spending when an organization scope still holds measured
  expect(org.routable).toBe(true);
  expect(holdsQuotaFloor).toHaveBeenCalledWith(second, org);
  expect(f.service.automatic).not.toHaveBeenCalled();
+ expect(holdsQuotaFloor).toHaveReturnedWith(true);
+ expect(f.service.status).toHaveBeenCalled();
+});
+it('does not treat an authoritative partial denial as floor-held capacity', async () => {
+ const f=fixture();f.account.lastRateLimitReason='quota';f.account.rateLimitResetTimes={codex:Date.now()+90000};
+ await recoverResetQuota({...f.args,quotaForScope:()=>({...f.args.quotaForScope(),ordinaryUsageAllowed:false,primary:{}}),holdsQuotaFloor:vi.fn(()=>true)});
+ expect(f.service.automatic).toHaveBeenCalled();
 });
 
 it('lets a newer quota rejection supersede stale capacity at the floor', async () => {

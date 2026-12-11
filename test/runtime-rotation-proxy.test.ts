@@ -178,13 +178,13 @@ it.each(["stream frame","response headers"] as const)("holds a min-remaining flo
  // Native production default: the pool-wide preemptive threshold is off (0).
  const proxy=await startProxy({accountManager:manager,fetchImpl,options:{nativeOpenai:true,forcedAccountIndex:0,now:()=>now,quotaRemainingPercentThreshold:undefined,readSubscriptionQuota:async()=>({byAccountId:{acc_1:quota()},byEmail:{}})}});
  const send=async(model="chat-fixture")=>(await postResponsesWithHttp(proxy,{model,input:"synthetic",stream:true})).status;
- expect(await send()).toBe(200);
+ expect(await send()).toBe(503);
  // The account keeps 10% in reserve: fresh native permission must not lift the bench the response revealed...
- expect(quotaResetTime(manager.getAccountByIndex(0)!,getModelFamily("chat-fixture"))).toBeGreaterThan(now);
+ expect(calls.filter(call=>call.url.endsWith("/responses"))).toHaveLength(0);
  // The floor also holds a different ordinary model once the first bench is due for re-check.
  now+=61_000;
  expect(await send("chat-fixture-alt")).toBe(503);
- expect(calls.filter(call=>call.url.endsWith("/responses"))).toHaveLength(1);
+ expect(calls.filter(call=>call.url.endsWith("/responses"))).toHaveLength(0);
 });
 
 it("applies a per-account floor from cached quota before the first response observation", async () => {

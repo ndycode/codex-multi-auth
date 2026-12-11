@@ -2212,7 +2212,7 @@ async function handleRequestInner(
    const cached = findQuotaCacheEntryForAccount(subscriptionQuotaCache,account,accountManager.getAccountsSnapshot(),undefined,scope.accountId);
 			const observed = state.subscriptionQuotaObservations?.get(JSON.stringify([scope.id,context.model]));
    const reset=resetCreditState?.snapshots[scope.id];
-   const latest = observed && observed.updatedAt >= (cached?.updatedAt ?? 0) ? observed : cached;
+   const latest = observed && (observed.updatedAt >= (cached?.updatedAt ?? 0) || (observed.ordinaryUsageCheckedAt ?? 0) > (cached?.ordinaryUsageCheckedAt ?? 0)) ? observed : cached;
    const ordinaryCandidate = includeOrdinary
     ? state.preemptiveQuotaScheduler.getSnapshot(buildOrdinaryQuotaKey(account, scope.accountId))
     : undefined;
@@ -3218,14 +3218,17 @@ async function handleRequestInner(
 				selectedScope?.accountId,
 			);
             const selectedScopeId = selectedScope?.id ?? workspaceModelScopes(selected).find(scope=>scope.routable)?.id;
-            const selectedWorkspaceId = selectedQuotaWorkspace(selected);
+            const selectedWorkspaceId = selectedScope?.accountId ?? selectedQuotaWorkspace(selected);
 			const selectedQuota = selectedScope ? quotaForScope(selected, selectedScope) : undefined;
-			if (selectedQuota && selectedScope && quotaFloorOverrideFor(selected) !== undefined &&
-				!hasFreshOrdinaryUsagePermission(selectedQuota, state.now())) {
+            if (selectedQuota && selectedScope && quotaFloorOverrideFor(selected) !== undefined) {
+                const ordinaryKey = buildOrdinaryQuotaKey(selected, selectedScope.accountId);
+                const previousOrdinary = state.preemptiveQuotaScheduler.getSnapshot(ordinaryKey);
+                if (!previousOrdinary || selectedQuota.updatedAt > previousOrdinary.updatedAt) {
 				state.preemptiveQuotaScheduler.updateOrdinaryQuota(
-					buildOrdinaryQuotaKey(selected, selectedScope.accountId),
+                    ordinaryKey,
 					selectedQuota,
 				);
+                }
 			}
 			const nativePermission = selectedScope && hasFreshOrdinaryUsagePermission(selectedQuota,state.now());
 			const preemptiveDeferral = getQuotaDeferral(selected, selectionQuotaScheduleKey, selectedScope?.accountId);
@@ -3481,6 +3484,17 @@ async function handleRequestInner(
 				if (!stillEligible) {
 					writeJson(res, 503, {error:{code:"routing_configuration_changed",message:"Routing eligibility changed while preparing the request. Retry with the current configuration."}});
 					return;
+				}
+			}
+			if (isResponsesRequest && accountId) {
+				const latestDeferral = getQuotaDeferral(refreshed.account, quotaScheduleKey, accountId);
+				if (context.model !== LUNA_RESERVE_MODEL && latestDeferral.defer && latestDeferral.waitMs > 0 && (!state.nativeOpenai || latestDeferral.accountFloorCrossed === true)) {
+					refundConsumedPoolToken(refreshed.account);
+					accountSkipReasons.set(refreshed.account.index, "rate-limited");
+					if (latestDeferral.accountFloorCrossed === true) accountManager.markRateLimitedWithReason(refreshed.account, latestDeferral.waitMs, context.family, "quota", context.model, requestScope?.id, requestScope?.accountId ? {workspaceId: requestScope.accountId} : undefined);
+					if (latestDeferral.accountFloorCrossed === true) accountManager.saveToDiskDebounced();
+					if (isPinned) break;
+					continue;
 				}
 			}
 			const accountIdentity = accountIdentityFromAccount(refreshed.account, state.now());

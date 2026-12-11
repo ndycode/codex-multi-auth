@@ -895,6 +895,16 @@ describe("preemptive quota scheduler", () => {
 		expect(merged.primary.resetAtMs).toBeUndefined();
 		expect(scheduler.getDeferral("acc:model", 5_100).waitMs).toBe(30_000);
 	});
+	it("keeps measured floor usage through a non-quota failure frame", () => {
+		const scheduler = new PreemptiveQuotaScheduler({ remainingPercentThresholdPrimary: 0 });
+		scheduler.update("acc:model", { status: 200, primary: { usedPercent: 70, resetAtMs: 100_000 }, secondary: {}, updatedAt: 1_000 });
+		scheduler.updateFromObservation("acc:model", { status: 403, primary: { usedPercent: 0 }, secondary: {}, updatedAt: 2_000 });
+		expect(scheduler.getDeferral("acc:model", 5_000, { primary: 40 }).accountFloorCrossed).toBe(true);
+	});
+	it("lets a newer valid reset replace a different older reset after usage", () => {
+		const merged = mergeQuotaSchedulerSnapshotWindows({ status: 200, primary: { usedPercent: 70, resetAtMs: 4_000 }, secondary: {}, updatedAt: 1_000 }, { status: 200, primary: { usedPercent: 80, resetAtMs: 8_000 }, secondary: {}, updatedAt: 2_000 });
+		expect(merged.primary.resetAtMs).toBe(8_000);
+	});
 
 	it("keeps short primary-slot windows on the 5h threshold", () => {
 		const scheduler = new PreemptiveQuotaScheduler({

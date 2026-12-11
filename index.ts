@@ -1240,6 +1240,12 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 										: runtimePolicyDecision?.quotaFloorByAccount?.[index];
 
 								const ordinaryQuotaKey = (accountKey: string) => `${accountKey}:ordinary-quota`;
+								const getQuotaObservationAccountKey = (
+									account: Pick<ManagedAccount, "recordId" | "email">,
+									entitlementAccountKey: string,
+								) => account.recordId && !account.email?.trim()
+									? `record:${account.recordId}`
+									: entitlementAccountKey;
 								const getAccountQuotaDeferral = (accountKey: string, policyIndex: number | undefined) =>
 									preemptiveQuotaScheduler.getDeferral(
 										`${accountKey}:${model ?? modelFamily}`,
@@ -1667,8 +1673,7 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 												promptCacheKey: effectivePromptCacheKey,
 											},
 										);
-										const quotaObservationAccountKey = account.recordId && !account.email?.trim()
-											? `record:${account.recordId}` : entitlementAccountKey;
+										const quotaObservationAccountKey = getQuotaObservationAccountKey(account, entitlementAccountKey);
 										const quotaScheduleKey = `${quotaObservationAccountKey}:${model ?? modelFamily}`;
 										const capabilityModelKey = model ?? modelFamily;
 										// Honor the account's `min-remaining` floor here too, not just
@@ -1697,6 +1702,7 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 											accountManager.saveToDiskDebounced();
 											continue;
 										}
+										let compactionApplied = false;
 										if (transformedBody && pendingFastSessionInputTrim) {
 											const activeFastSessionInputTrim =
 												pendingFastSessionInputTrim;
@@ -1723,12 +1729,21 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 												timeoutMs: Math.min(fetchTimeoutMs, 4_000),
 											});
 											if (compactionResult.mode !== "unchanged") {
+												compactionApplied = true;
 												transformedBody = compactionResult.body;
 												requestInit = {
 													...(requestInit ?? {}),
 													body: JSON.stringify(transformedBody),
 												};
 											}
+										}
+										const postCompactionDeferral = compactionApplied
+											? getAccountQuotaDeferral(quotaObservationAccountKey, accountPolicyIndex(account))
+											: { defer: false, waitMs: 0 };
+										if (compactionApplied && postCompactionDeferral.defer && postCompactionDeferral.waitMs > 0) {
+											accountManager.markRateLimitedWithReason(account, postCompactionDeferral.waitMs, modelFamily, "quota", model);
+											accountManager.saveToDiskDebounced();
+											break;
 										}
 
 										// Consume a token before making the request for proactive rate limiting
@@ -1762,7 +1777,7 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 											// Rotate instead of spending the reserve. Only a crossed
 											// floor counts here: short 429 retries are deliberate.
 											if (isSameAccountRetry) {
-												const retryFloorDeferral = getAccountQuotaDeferral(entitlementAccountKey, accountPolicyIndex(account));
+												const retryFloorDeferral = getAccountQuotaDeferral(quotaObservationAccountKey, accountPolicyIndex(account));
 												if (retryFloorDeferral.accountFloorCrossed === true) {
 													accountManager.markRateLimitedWithReason(
 														account,
@@ -2593,7 +2608,7 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 														const policyIndex = accountPolicyIndex(candidate);
 														if (policyIndex === undefined || blockedAccountIndexes.has(policyIndex)) return false;
 														if (accountPolicyIdentity(candidate) !== primaryIdentity) {
-															const deferral = getAccountQuotaDeferral(resolveEntitlementAccountKey(snapshot), policyIndex);
+															const deferral = getAccountQuotaDeferral(getQuotaObservationAccountKey(candidate, resolveEntitlementAccountKey(snapshot)), policyIndex);
 															if (deferral.defer && deferral.waitMs > 0) return false;
 														}
 														liveByIndex.set(snapshot.index, candidate);
@@ -2735,8 +2750,7 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 															// Failover dispatches directly, so apply the same
 															// quota deferral (and `min-remaining` floor) as the
 															// normal selection path before spending this account.
-										const fallbackQuotaObservationAccountKey = fallbackAccount.recordId && !fallbackAccount.email?.trim()
-											? `record:${fallbackAccount.recordId}` : fallbackEntitlementAccountKey;
+										const fallbackQuotaObservationAccountKey = getQuotaObservationAccountKey(fallbackAccount, fallbackEntitlementAccountKey);
 										const fallbackQuotaDeferral = getAccountQuotaDeferral(fallbackQuotaObservationAccountKey, policyIndex);
 															if (
 																fallbackQuotaDeferral.defer &&

@@ -254,7 +254,8 @@ export function mergeQuotaSchedulerSnapshotWindows<T extends QuotaSchedulerSnaps
 	): QuotaSchedulerWindow => {
 		const previousUsageAt = previousWindow?.usedPercent === undefined
 			? undefined : previousWindow.usageObservedAt ?? previous?.updatedAt;
-		const currentUsageAt = currentWindow.usedPercent === undefined
+		const currentCarriesUsage = (current.status >= 200 && current.status < 300) || current.status === 429 || currentWindow.usedPercent === 100;
+		const currentUsageAt = !currentCarriesUsage || currentWindow.usedPercent === undefined
 			? undefined : currentWindow.usageObservedAt ?? current.updatedAt;
 		const usePrevious = previousUsageAt !== undefined &&
 			(currentUsageAt === undefined || previousUsageAt > currentUsageAt);

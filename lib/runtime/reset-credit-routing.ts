@@ -51,8 +51,10 @@ export async function recoverResetQuota(options:{
  };
  const floorHeldCapacity = candidates.some(({account,scope}) => {
   const quota=options.quotaForScope(account,scope);
+  const authoritativeDenial = quota?.ordinaryUsageAllowed === false;
   return options.holdsQuotaFloor?.(account,scope)===true &&
    quota!==undefined&&quota!==null&&
+   !authoritativeDenial&&
    !rejectionForScope(account,scope)&&
    !subscriptionQuotaPreference(quota,options.now()).exhausted;
  });
