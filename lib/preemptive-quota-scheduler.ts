@@ -352,7 +352,20 @@ export class PreemptiveQuotaScheduler {
 	update(key: string, snapshot: QuotaSchedulerSnapshot): void {
 		if (!key) return;
 		this.maybePrune(snapshot.updatedAt || Date.now());
-		this.snapshots.set(key, snapshot);
+		const carriesUsage =
+			(snapshot.status >= 200 && snapshot.status < 300) ||
+			snapshot.status === 429 ||
+			[snapshot.primary, snapshot.secondary].some((window) => window.usedPercent === 100);
+		this.snapshots.set(
+			key,
+			carriesUsage
+				? snapshot
+				: mergeQuotaSchedulerSnapshotWindows(this.snapshots.get(key), {
+						...snapshot,
+						primary: { ...snapshot.primary, usedPercent: undefined, usageObservedAt: undefined },
+						secondary: { ...snapshot.secondary, usedPercent: undefined, usageObservedAt: undefined },
+					}),
+		);
 	}
 
 	updateFromObservation(key: string, fresh: QuotaSchedulerSnapshot): void {

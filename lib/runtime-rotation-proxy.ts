@@ -2212,27 +2212,37 @@ async function handleRequestInner(
    const cached = findQuotaCacheEntryForAccount(subscriptionQuotaCache,account,accountManager.getAccountsSnapshot(),undefined,scope.accountId);
 			const observed = state.subscriptionQuotaObservations?.get(JSON.stringify([scope.id,context.model]));
    const reset=resetCreditState?.snapshots[scope.id];
-   // The newest reading supplies usage. Probe entries carry no permission check, so a
-   // newer one keeps the other entry's check instead of erasing it.
-   const newest = observed && observed.updatedAt >= (cached?.updatedAt ?? 0) ? observed : cached;
-   const other = newest === observed ? cached : observed;
-   const latest = newest && other && newest.ordinaryUsageCheckedAt === undefined && other.ordinaryUsageCheckedAt !== undefined
-    ? { ...newest, ordinaryUsageAllowed: other.ordinaryUsageAllowed, ordinaryUsageCheckedAt: other.ordinaryUsageCheckedAt }
-    : newest;
    const ordinaryCandidate = includeOrdinary
     ? state.preemptiveQuotaScheduler.getSnapshot(buildOrdinaryQuotaKey(account, scope.accountId))
     : undefined;
-   const ordinaryObserved = ordinaryCandidate && (!latest || ordinaryCandidate.updatedAt >= latest.updatedAt)
-    ? ordinaryCandidate
+   const observedQuota = cached && observed
+    ? mergeQuotaSchedulerSnapshotWindows(cached, observed)
+    : observed ?? cached;
+   const mergedQuota = ordinaryCandidate && observedQuota
+    ? mergeQuotaSchedulerSnapshotWindows(observedQuota, ordinaryCandidate)
+    : ordinaryCandidate ?? observedQuota;
+   const permissionSource = [cached, observed]
+    .filter((entry): entry is QuotaCacheEntry => entry?.ordinaryUsageCheckedAt !== undefined)
+    .sort((left, right) => (right.ordinaryUsageCheckedAt ?? 0) - (left.ordinaryUsageCheckedAt ?? 0))[0];
+   // The scheduler keeps no check time, so its permission only counts while no newer frame exists.
+   const schedulerPermission = ordinaryCandidate as
+    (typeof ordinaryCandidate & Partial<Pick<QuotaCacheEntry, "ordinaryUsageAllowed" | "ordinaryUsageCheckedAt">>) | undefined;
+   const schedulerPermissionCurrent = schedulerPermission?.ordinaryUsageAllowed !== undefined &&
+    schedulerPermission.updatedAt >= Math.max(cached?.updatedAt ?? 0, observed?.updatedAt ?? 0);
+   const permission = schedulerPermissionCurrent &&
+    (!permissionSource || schedulerPermission.updatedAt > (permissionSource.ordinaryUsageCheckedAt ?? 0))
+    ? { ordinaryUsageAllowed: schedulerPermission.ordinaryUsageAllowed, ordinaryUsageCheckedAt: schedulerPermission.ordinaryUsageCheckedAt }
+    : permissionSource
+     ? { ordinaryUsageAllowed: permissionSource.ordinaryUsageAllowed, ordinaryUsageCheckedAt: permissionSource.ordinaryUsageCheckedAt }
+     : { ordinaryUsageAllowed: undefined, ordinaryUsageCheckedAt: undefined };
+   const effectiveLatest: QuotaCacheEntry | null | undefined = mergedQuota
+    ? {
+      ...mergedQuota,
+      model: context.model ?? ("model" in mergedQuota && typeof mergedQuota.model === "string" ? mergedQuota.model : ""),
+      ...(ordinaryCandidate ? { model: context.model ?? "", status: 200 } : {}),
+      ...permission,
+     }
     : undefined;
-   // The scheduler keeps percentages only; an observation at least as new keeps its permission check.
-   const latestPermission = ordinaryObserved && latest && latest.updatedAt >= ordinaryObserved.updatedAt &&
-    latest.ordinaryUsageAllowed !== undefined
-    ? { ordinaryUsageAllowed: latest.ordinaryUsageAllowed, ordinaryUsageCheckedAt: latest.ordinaryUsageCheckedAt }
-    : {};
-   const effectiveLatest: QuotaCacheEntry | null | undefined = ordinaryObserved
-    ? { ...ordinaryObserved, model: context.model ?? "", status: 200, ...latestPermission }
-    : latest;
    if(reset && reset.updatedAt > (effectiveLatest?.updatedAt??0) && reset.updatedAt <= state.now() && state.now()-reset.updatedAt<=60000) {
     return mergeResetQuotaObservation(effectiveLatest,resetSnapshotQuota(reset));
    }

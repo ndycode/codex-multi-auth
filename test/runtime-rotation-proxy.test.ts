@@ -238,6 +238,34 @@ it("applies a per-account floor from cached quota before the first response obse
  await proxy.close();
 });
 
+it.each([
+ { weekly: 95, expected: 429 },
+ { weekly: 20, expected: 200 },
+])("keeps a response weekly reading when a newer cache read omits the weekly window (weekly $weekly%)", async ({ weekly, expected }) => {
+ let now = Date.now() - 10 * 60_000;
+ vi.spyOn(Date, "now").mockImplementation(() => now);
+ const manager = new AccountManager(undefined, createStorage(now, 1));
+ let floorOn = false;
+ const evaluate = runtimePolicy.evaluateRuntimePolicy;
+ vi.spyOn(runtimePolicy, "evaluateRuntimePolicy").mockImplementation(async input => ({
+  ...(await evaluate(input)), quotaFloorByAccount: floorOn ? { 0: { secondary: 30 } } : undefined,
+ }));
+ const cached = () => ({updatedAt:now,status:200,model:"chat-fixture",ordinaryUsageAllowed:true,ordinaryUsageCheckedAt:now,primary:{usedPercent:10,resetAtMs:now+3600000},secondary:{}});
+ const {calls,fetchImpl} = createRecordingFetch(call => call.url.includes("/models")
+  ? Response.json({models:[{slug:"chat-fixture"}]})
+  : textEventStream("data: response\n\n", {"x-codex-primary-used-percent":"10","x-codex-primary-reset-after-seconds":"3600","x-codex-secondary-used-percent":String(weekly),"x-codex-secondary-reset-after-seconds":"604800"}));
+ const proxy = await startProxy({accountManager:manager,fetchImpl,options:{nativeOpenai:true,now:()=>now,quotaRemainingPercentThreshold:undefined,readSubscriptionQuota:async()=>({byAccountId:{acc_1:cached()},byEmail:{}})}});
+ const send = async () => (await postResponsesWithHttp(proxy,{model:"chat-fixture",input:"synthetic",stream:true})).status;
+ // No floor yet: the response reports the weekly window.
+ expect(await send()).toBe(200);
+ now += 1_000;
+ floorOn = true;
+ // A newer cache read without a weekly window must not erase the response reading.
+ expect(await send()).toBe(expected);
+ expect(calls.filter(call=>call.url.endsWith("/responses"))).toHaveLength(expected === 200 ? 2 : 1);
+ await proxy.close();
+});
+
 it("uses a fresh native measurement to clear a hard-pinned floor bench", async () => {
  let now = Date.now() - 10 * 60_000;
  vi.spyOn(Date, "now").mockImplementation(() => now);

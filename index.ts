@@ -44,6 +44,7 @@ import {
 	selectBestAccountCandidate,
 	shouldUpdateAccountIdFromToken,
 } from "./lib/accounts.js";
+import { selectedQuotaWorkspace } from "./lib/accounts/rate-limits.js";
 import {
 	createAuthorizationFlow,
 	exchangeAuthorizationCode,
@@ -1243,8 +1244,9 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 								const getQuotaObservationAccountKey = (
 									account: Pick<ManagedAccount, "recordId" | "email">,
 									entitlementAccountKey: string,
+									servingWorkspaceId?: string,
 								) => account.recordId && !account.email?.trim()
-									? `record:${account.recordId}`
+									? `record:${account.recordId}:workspace:${servingWorkspaceId?.trim() || "unknown"}`
 									: entitlementAccountKey;
 								const getAccountQuotaDeferral = (accountKey: string, policyIndex: number | undefined) =>
 									preemptiveQuotaScheduler.getDeferral(
@@ -1673,7 +1675,7 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 												promptCacheKey: effectivePromptCacheKey,
 											},
 										);
-										const quotaObservationAccountKey = getQuotaObservationAccountKey(account, entitlementAccountKey);
+										const quotaObservationAccountKey = getQuotaObservationAccountKey(account, entitlementAccountKey, accountId);
 										const quotaScheduleKey = `${quotaObservationAccountKey}:${model ?? modelFamily}`;
 										const capabilityModelKey = model ?? modelFamily;
 										// Honor the account's `min-remaining` floor here too, not just
@@ -1971,17 +1973,22 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 												response.headers,
 												response.status,
 											);
-											if (quotaSnapshot) {
-												preemptiveQuotaScheduler.update(quotaScheduleKey, quotaSnapshot);
+											const publishQuotaSnapshot = (status: number): void => {
+												if (!quotaSnapshot) return;
+												const classified = quotaSnapshot.status === status
+													? quotaSnapshot
+													: { ...quotaSnapshot, status };
+												preemptiveQuotaScheduler.update(quotaScheduleKey, classified);
 												if (model !== LUNA_RESERVE_MODEL) {
-															preemptiveQuotaScheduler.updateOrdinaryQuota(ordinaryQuotaKey(quotaObservationAccountKey), quotaSnapshot);
+													preemptiveQuotaScheduler.updateOrdinaryQuota(ordinaryQuotaKey(quotaObservationAccountKey), classified);
 												}
-											}
+											};
 
 											if (!response.ok) {
 												const contextOverflowResult =
 													await handleContextOverflow(response, model);
 												if (contextOverflowResult.handled) {
+									publishQuotaSnapshot(response.status);
 													return contextOverflowResult.response;
 												}
 
@@ -1993,6 +2000,7 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 													requestCorrelationId,
 													threadId: threadIdCandidate,
 												});
+												publishQuotaSnapshot(errorResponse.status);
 
 												const unsupportedModelInfo =
 													getUnsupportedCodexModelInfo(errorBody);
@@ -2596,6 +2604,7 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 												return errorResponse;
 											}
 
+											publishQuotaSnapshot(response.status);
 											resetRateLimitBackoff(account.index, quotaKey);
 											runtimeMetrics.cumulativeLatencyMs += fetchLatencyMs;
 											let responseForSuccess = response;
@@ -2615,7 +2624,7 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 														const policyIndex = accountPolicyIndex(candidate);
 														if (policyIndex === undefined || blockedAccountIndexes.has(policyIndex)) return false;
 														if (accountPolicyIdentity(candidate) !== primaryIdentity) {
-															const deferral = getAccountQuotaDeferral(getQuotaObservationAccountKey(candidate, resolveEntitlementAccountKey(snapshot)), policyIndex);
+															const deferral = getAccountQuotaDeferral(getQuotaObservationAccountKey(candidate, resolveEntitlementAccountKey(snapshot), selectedQuotaWorkspace(candidate)), policyIndex);
 															if (deferral.defer && deferral.waitMs > 0) return false;
 														}
 														liveByIndex.set(snapshot.index, candidate);
@@ -2757,7 +2766,7 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 															// Failover dispatches directly, so apply the same
 															// quota deferral (and `min-remaining` floor) as the
 															// normal selection path before spending this account.
-										const fallbackQuotaObservationAccountKey = getQuotaObservationAccountKey(fallbackAccount, fallbackEntitlementAccountKey);
+																	const fallbackQuotaObservationAccountKey = getQuotaObservationAccountKey(fallbackAccount, fallbackEntitlementAccountKey, fallbackAccountId);
 										const fallbackQuotaDeferral = getAccountQuotaDeferral(fallbackQuotaObservationAccountKey, policyIndex);
 															if (
 																fallbackQuotaDeferral.defer &&
@@ -2850,24 +2859,29 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 																		fallbackResponse.headers,
 																		fallbackResponse.status,
 																	);
-																if (fallbackSnapshot) {
-																	preemptiveQuotaScheduler.update(
-																`${fallbackQuotaObservationAccountKey}:${model ?? modelFamily}`,
-																		fallbackSnapshot,
-																	);
-																	if (model !== LUNA_RESERVE_MODEL) {
-																		preemptiveQuotaScheduler.updateOrdinaryQuota(
-															ordinaryQuotaKey(fallbackQuotaObservationAccountKey),
-																			fallbackSnapshot,
-																		);
-																	}
-																}
+										const publishFallbackQuota = (status: number): void => {
+											if (!fallbackSnapshot) return;
+											const classified = fallbackSnapshot.status === status
+												? fallbackSnapshot
+												: { ...fallbackSnapshot, status };
+											preemptiveQuotaScheduler.update(
+												`${fallbackQuotaObservationAccountKey}:${model ?? modelFamily}`,
+												classified,
+											);
+											if (model !== LUNA_RESERVE_MODEL) {
+												preemptiveQuotaScheduler.updateOrdinaryQuota(
+													ordinaryQuotaKey(fallbackQuotaObservationAccountKey),
+													classified,
+												);
+											}
+										};
 																if (!fallbackResponse.ok) {
 																	const {
 																		response: handledFallbackResponse,
 																		rateLimit: fallbackRateLimit,
 																	} =
 																		await handleErrorResponse(fallbackResponse);
+												publishFallbackQuota(handledFallbackResponse.status);
 																	try {
 																		await fallbackResponse.body?.cancel();
 																	} catch {
@@ -2918,6 +2932,7 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 																	}
 																	continue;
 																}
+										publishFallbackQuota(fallbackResponse.status);
 
 																successAccountForResponse = fallbackAccount;
 																successEntitlementAccountKey =

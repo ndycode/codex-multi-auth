@@ -386,6 +386,31 @@ describe("preemptive quota scheduler", () => {
 		expect(scheduler.getDeferral("acc:model", 5_000, { secondary: 50 }).defer).toBe(false);
 	});
 
+	it.each([
+		[403, true],
+		[500, true],
+		[200, false],
+	])("keeps the floor after a %i at 0%% used unless it carries usage (defers: %s)", (status, defers) => {
+		const scheduler = new PreemptiveQuotaScheduler({
+			remainingPercentThresholdPrimary: 5,
+			remainingPercentThresholdSecondary: 5,
+		});
+		scheduler.update("acc:model", {
+			status: 200,
+			primary: { usedPercent: 92, resetAtMs: 65_000 },
+			secondary: { usedPercent: 10, resetAtMs: 660_000 },
+			updatedAt: 1_000,
+		});
+		scheduler.update("acc:model", {
+			status,
+			primary: { usedPercent: 0, resetAtMs: 65_000 },
+			secondary: { usedPercent: 0, resetAtMs: 660_000 },
+			updatedAt: 2_000,
+		});
+
+		expect(scheduler.getDeferral("acc:model", 5_000, { primary: 10 }).defer).toBe(defers);
+	});
+
 	it("flags deferrals that only the per-account floor causes", () => {
 		const scheduler = new PreemptiveQuotaScheduler({
 			remainingPercentThresholdPrimary: 5,

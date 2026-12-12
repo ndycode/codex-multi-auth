@@ -7080,7 +7080,7 @@ describe("OpenAIOAuthPlugin runtime toast forwarding", () => {
 				update.call(this, key, snapshot);
 				if (!seeded) {
 					seeded = true;
-					update.call(this, "record:record-acc-2:gpt-5.1", {
+					update.call(this, "record:record-acc-2:workspace:acc-2:gpt-5.1", {
 						status: 200,
 						primary: { usedPercent: 98, resetAtMs: Date.now() + 3_600_000 },
 						secondary: {},
