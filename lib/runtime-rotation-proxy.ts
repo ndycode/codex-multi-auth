@@ -2212,7 +2212,13 @@ async function handleRequestInner(
    const cached = findQuotaCacheEntryForAccount(subscriptionQuotaCache,account,accountManager.getAccountsSnapshot(),undefined,scope.accountId);
 			const observed = state.subscriptionQuotaObservations?.get(JSON.stringify([scope.id,context.model]));
    const reset=resetCreditState?.snapshots[scope.id];
-   const latest = observed && (observed.updatedAt >= (cached?.updatedAt ?? 0) || (observed.ordinaryUsageCheckedAt ?? 0) > (cached?.ordinaryUsageCheckedAt ?? 0)) ? observed : cached;
+   // The newest reading supplies usage. Probe entries carry no permission check, so a
+   // newer one keeps the other entry's check instead of erasing it.
+   const newest = observed && observed.updatedAt >= (cached?.updatedAt ?? 0) ? observed : cached;
+   const other = newest === observed ? cached : observed;
+   const latest = newest && other && newest.ordinaryUsageCheckedAt === undefined && other.ordinaryUsageCheckedAt !== undefined
+    ? { ...newest, ordinaryUsageAllowed: other.ordinaryUsageAllowed, ordinaryUsageCheckedAt: other.ordinaryUsageCheckedAt }
+    : newest;
    const ordinaryCandidate = includeOrdinary
     ? state.preemptiveQuotaScheduler.getSnapshot(buildOrdinaryQuotaKey(account, scope.accountId))
     : undefined;
