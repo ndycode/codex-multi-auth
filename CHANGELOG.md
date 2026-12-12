@@ -5,6 +5,10 @@ Dates use ISO format (`YYYY-MM-DD`).
 
 This repository's current stable release line is `2.x`. Full release notes live in [`docs/releases/`](docs/releases/) — this file is the short version. Pre-`0.1.0` iteration history is archived in [`docs/releases/legacy-pre-0.1-history.md`](docs/releases/legacy-pre-0.1-history.md). Conventions: entry headings are `## [x.y.z] - YYYY-MM-DD`; section headings come from `Added`, `Changed`, `Fixed`, `Removed`, `Security`, `Internal`, `Notes`; issue and pull-request references link as `[#N](https://github.com/ndycode/codex-multi-auth/pull/N)`.
 
+## [2.28.0] - 2026-12-12
+
+Accounts can keep a quota reserve with per-account min-remaining floors, GPT-6.3 Astra is a first-class model, the runtime proxy's request-body cap is configurable, and launches work again on Codex CLI 0.175.0.
+[Full notes](docs/releases/v2.28.0.md).
 ## [2.27.1] - 2026-12-01
 
 The runtime and CLI performance stack is shipped, and native OpenAI wrapper launches now reach the native rotation proxy with their OAuth credentials intact.

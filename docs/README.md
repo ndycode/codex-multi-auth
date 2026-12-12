@@ -84,10 +84,11 @@ Snapshot material kept for provenance — prefer current `development/` and `ref
 
 ## Release History
 
-Current stable: [v2.27.1](releases/v2.27.1.md) (`npm i -g codex-multi-auth`). The `2.x` line is the current release line; earlier lines are kept as archives.
+Current stable: [v2.28.0](releases/v2.28.0.md) (`npm i -g codex-multi-auth`). The `2.x` line is the current release line; earlier lines are kept as archives.
 
 ### 2.x
 
+- **2.28.x** — [v2.28.0](releases/v2.28.0.md)
 - **2.27.x** — [v2.27.1](releases/v2.27.1.md) · [v2.27.0](releases/v2.27.0.md)
 - **2.26.x** — [v2.26.2](releases/v2.26.2.md) · [v2.26.1](releases/v2.26.1.md) · [v2.26.0](releases/v2.26.0.md)
 - **2.25.x** — [v2.25.0](releases/v2.25.0.md)
