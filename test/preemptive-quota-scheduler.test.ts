@@ -422,7 +422,8 @@ describe("preemptive quota scheduler", () => {
 			secondary: {},
 			updatedAt: 1_000,
 		});
-		for (const updatedAt of [2_000, 3_000]) {
+		// The first failure shares the success's millisecond.
+		for (const updatedAt of [1_000, 2_000, 3_000]) {
 			scheduler.update("acc:model", { status: 403, primary: { usedPercent: 0, resetAtMs: 65_000 }, secondary: {}, updatedAt });
 		}
 

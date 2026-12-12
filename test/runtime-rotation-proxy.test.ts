@@ -269,7 +269,7 @@ it.each([
 it.each([
  { weekly: 75, expected: 429 },
  { weekly: 20, expected: 200 },
-])("keeps a cache weekly reading taken during an in-flight response (weekly $weekly%)", async ({ weekly, expected }) => {
+])("keeps a newer cache weekly reading over an older one carried by a newer response frame (weekly $weekly%)", async ({ weekly, expected }) => {
  let now = Date.now() - 10 * 60_000;
  vi.spyOn(Date, "now").mockImplementation(() => now);
  const manager = new AccountManager(undefined, createStorage(now, 1));

@@ -285,7 +285,8 @@ export function mergeQuotaSchedulerSnapshotWindows<T extends QuotaSchedulerSnaps
 			usedPercent: usable ? usageWindow?.usedPercent : undefined,
 			windowMinutes: newerWindow?.windowMinutes ?? olderWindow?.windowMinutes,
 			resetAtMs: newerResetFollowsUsage ? newerWindow?.resetAtMs : (carryReset ? olderWindow?.resetAtMs : undefined),
-			...(usable && usageAt !== latest.updatedAt ? { usageObservedAt: usageAt } : {}),
+			// A reading taken from the other frame keeps its time, even on a tie, so a later failure cannot erase it.
+			...(usable && (usageAt !== latest.updatedAt || usePrevious !== previousFrameIsNewer) ? { usageObservedAt: usageAt } : {}),
 		};
 	};
 	return {
