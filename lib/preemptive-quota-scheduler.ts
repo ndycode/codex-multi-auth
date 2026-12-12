@@ -242,6 +242,14 @@ export function readQuotaSchedulerSnapshot(headers: Headers, status: number, now
  * usage through its original cache lifetime and retain the latest frame's
  * status and retry metadata.
  */
+/** Whether a frame's usage percentages count as evidence: a success, a 429, or an exhausted window. */
+export function quotaSnapshotCarriesUsage(snapshot: QuotaSchedulerSnapshot, window?: QuotaSchedulerWindow): boolean {
+	if ((snapshot.status >= 200 && snapshot.status < 300) || snapshot.status === 429) return true;
+	return window
+		? window.usedPercent === 100
+		: [snapshot.primary, snapshot.secondary].some((candidate) => candidate.usedPercent === 100);
+}
+
 export function mergeQuotaSchedulerSnapshotWindows<T extends QuotaSchedulerSnapshot>(
 	previous: QuotaSchedulerSnapshot | undefined,
 	current: T,
@@ -252,9 +260,12 @@ export function mergeQuotaSchedulerSnapshotWindows<T extends QuotaSchedulerSnaps
 		previousWindow: QuotaSchedulerWindow | undefined,
 		currentWindow: QuotaSchedulerWindow,
 	): QuotaSchedulerWindow => {
-		const previousUsageAt = previousWindow?.usedPercent === undefined
+		// A carried reading keeps its own observation time, so it stays evidence under a later failed frame.
+		const previousUsageAt = previousWindow?.usedPercent === undefined ||
+			(previous !== undefined && previousWindow.usageObservedAt === undefined &&
+				!quotaSnapshotCarriesUsage(previous, previousWindow))
 			? undefined : previousWindow.usageObservedAt ?? previous?.updatedAt;
-		const currentCarriesUsage = (current.status >= 200 && current.status < 300) || current.status === 429 || currentWindow.usedPercent === 100;
+		const currentCarriesUsage = quotaSnapshotCarriesUsage(current, currentWindow);
 		const currentUsageAt = !currentCarriesUsage || currentWindow.usedPercent === undefined
 			? undefined : currentWindow.usageObservedAt ?? current.updatedAt;
 		const usePrevious = previousUsageAt !== undefined &&
@@ -352,10 +363,7 @@ export class PreemptiveQuotaScheduler {
 	update(key: string, snapshot: QuotaSchedulerSnapshot): void {
 		if (!key) return;
 		this.maybePrune(snapshot.updatedAt || Date.now());
-		const carriesUsage =
-			(snapshot.status >= 200 && snapshot.status < 300) ||
-			snapshot.status === 429 ||
-			[snapshot.primary, snapshot.secondary].some((window) => window.usedPercent === 100);
+		const carriesUsage = quotaSnapshotCarriesUsage(snapshot);
 		this.snapshots.set(
 			key,
 			carriesUsage

@@ -3455,6 +3455,68 @@ describe("OpenAIOAuthPlugin fetch handler", () => {
 		schedulerSpy.mockRestore();
 	});
 
+	it("publishes a quota-limit 404 as a 429 after normalization", async () => {
+		const { PreemptiveQuotaScheduler } = await import(
+			"../lib/preemptive-quota-scheduler.js"
+		);
+		const fetchHelpers = await import("../lib/request/fetch-helpers.js");
+		const updateSpy = vi.spyOn(PreemptiveQuotaScheduler.prototype, "update");
+		vi.mocked(fetchHelpers.handleErrorResponse).mockResolvedValueOnce({
+			response: new Response(JSON.stringify({ error: { code: "usage_limit_reached" } }), { status: 429 }),
+			rateLimit: undefined,
+			errorBody: undefined,
+		});
+		globalThis.fetch = vi.fn().mockResolvedValue(
+			new Response("usage limit", {
+				status: 404,
+				headers: { "x-codex-primary-used-percent": "60", "x-codex-primary-reset-after-seconds": "3600" },
+			}),
+		);
+
+		const { sdk } = await setupPlugin();
+		await sdk.fetch!("https://api.openai.com/v1/chat", {
+			method: "POST",
+			body: JSON.stringify({ model: "gpt-5.1" }),
+		});
+
+		const statuses = updateSpy.mock.calls.map(([, snapshot]) => snapshot.status);
+		expect(statuses).toContain(429);
+		expect(statuses).not.toContain(404);
+		updateSpy.mockRestore();
+	});
+
+	it.each([
+		{ status: 429, usedPercent: "60", early: true },
+		{ status: 400, usedPercent: "100", early: true },
+		{ status: 400, usedPercent: "60", early: false },
+	])("publishes a known quota rejection before reading the error body ($status at $usedPercent%)", async ({ status, usedPercent, early }) => {
+		const { PreemptiveQuotaScheduler } = await import(
+			"../lib/preemptive-quota-scheduler.js"
+		);
+		const fetchHelpers = await import("../lib/request/fetch-helpers.js");
+		const updateSpy = vi.spyOn(PreemptiveQuotaScheduler.prototype, "update");
+		let publishedBeforeBody: number[] = [];
+		vi.mocked(fetchHelpers.handleErrorResponse).mockImplementationOnce(async (response: Response) => {
+			publishedBeforeBody = updateSpy.mock.calls.map(([, snapshot]) => snapshot.status);
+			return { response, rateLimit: undefined, errorBody: undefined };
+		});
+		globalThis.fetch = vi.fn().mockResolvedValue(
+			new Response("error", {
+				status,
+				headers: { "x-codex-primary-used-percent": usedPercent, "x-codex-primary-reset-after-seconds": "3600" },
+			}),
+		);
+
+		const { sdk } = await setupPlugin();
+		await sdk.fetch!("https://api.openai.com/v1/chat", {
+			method: "POST",
+			body: JSON.stringify({ model: "gpt-5.1" }),
+		});
+
+		expect(publishedBeforeBody.length > 0).toBe(early);
+		updateSpy.mockRestore();
+	});
+
 	it("falls back from gpt-5.3-codex to gpt-5.2-codex when unsupported fallback is enabled", async () => {
 		const configModule = await import("../lib/config.js");
 		const fetchHelpers = await import("../lib/request/fetch-helpers.js");

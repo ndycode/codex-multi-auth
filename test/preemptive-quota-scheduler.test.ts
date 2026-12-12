@@ -411,6 +411,36 @@ describe("preemptive quota scheduler", () => {
 		expect(scheduler.getDeferral("acc:model", 5_000, { primary: 10 }).defer).toBe(defers);
 	});
 
+	it("keeps a carried reading through repeated non-quota failures", () => {
+		const scheduler = new PreemptiveQuotaScheduler({
+			remainingPercentThresholdPrimary: 5,
+			remainingPercentThresholdSecondary: 5,
+		});
+		scheduler.update("acc:model", {
+			status: 200,
+			primary: { usedPercent: 92, resetAtMs: 65_000 },
+			secondary: {},
+			updatedAt: 1_000,
+		});
+		for (const updatedAt of [2_000, 3_000]) {
+			scheduler.update("acc:model", { status: 403, primary: { usedPercent: 0, resetAtMs: 65_000 }, secondary: {}, updatedAt });
+		}
+
+		expect(scheduler.getDeferral("acc:model", 5_000, { primary: 10 }).defer).toBe(true);
+	});
+
+	it.each([
+		[403, 20],
+		[200, 92],
+	])("ignores usage from a failed previous frame when merging (previous %i)", (status, expected) => {
+		const merged = mergeQuotaSchedulerSnapshotWindows(
+			{ status, primary: { usedPercent: 92 }, secondary: {}, updatedAt: 2_000 },
+			{ status: 200, primary: { usedPercent: 20 }, secondary: {}, updatedAt: 1_000 },
+		);
+
+		expect(merged.primary.usedPercent).toBe(expected);
+	});
+
 	it("flags deferrals that only the per-account floor causes", () => {
 		const scheduler = new PreemptiveQuotaScheduler({
 			remainingPercentThresholdPrimary: 5,
