@@ -3493,12 +3493,18 @@ describe("OpenAIOAuthPlugin fetch handler", () => {
 		const { PreemptiveQuotaScheduler } = await import(
 			"../lib/preemptive-quota-scheduler.js"
 		);
-		const fetchHelpers = await import("../lib/request/fetch-helpers.js");
+		const contextOverflow = await import("../lib/context-overflow.js");
 		const updateSpy = vi.spyOn(PreemptiveQuotaScheduler.prototype, "update");
-		let publishedBeforeBody: number[] = [];
-		vi.mocked(fetchHelpers.handleErrorResponse).mockImplementationOnce(async (response: Response) => {
-			publishedBeforeBody = updateSpy.mock.calls.map(([, snapshot]) => snapshot.status);
-			return { response, rateLimit: undefined, errorBody: undefined };
+		// The context-overflow check is the first body read. Hold it closed and look at what was published.
+		let publishedBeforeBody: number[] | undefined;
+		let releaseBody!: () => void;
+		const bodyGate = new Promise<void>((resolve) => { releaseBody = resolve; });
+		let bodyReadStarted!: () => void;
+		const bodyReadEntered = new Promise<void>((resolve) => { bodyReadStarted = resolve; });
+		vi.mocked(contextOverflow.handleContextOverflow).mockImplementationOnce(async () => {
+			bodyReadStarted();
+			await bodyGate;
+			return { handled: false };
 		});
 		globalThis.fetch = vi.fn().mockResolvedValue(
 			new Response("error", {
@@ -3508,10 +3514,14 @@ describe("OpenAIOAuthPlugin fetch handler", () => {
 		);
 
 		const { sdk } = await setupPlugin();
-		await sdk.fetch!("https://api.openai.com/v1/chat", {
+		const pending = sdk.fetch!("https://api.openai.com/v1/chat", {
 			method: "POST",
 			body: JSON.stringify({ model: "gpt-5.1" }),
 		});
+		await bodyReadEntered;
+		publishedBeforeBody = updateSpy.mock.calls.map(([, snapshot]) => snapshot.status);
+		releaseBody();
+		await pending;
 
 		expect(publishedBeforeBody.length > 0).toBe(early);
 		updateSpy.mockRestore();
