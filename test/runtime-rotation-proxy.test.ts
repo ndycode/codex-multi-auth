@@ -266,6 +266,63 @@ it.each([
  await proxy.close();
 });
 
+it.each([
+ { weekly: 75, expected: 429 },
+ { weekly: 20, expected: 200 },
+])("keeps a newer cache weekly reading over an older one carried by a newer response frame (weekly $weekly%)", async ({ weekly, expected }) => {
+ let now = Date.now() - 10 * 60_000;
+ vi.spyOn(Date, "now").mockImplementation(() => now);
+ const manager = new AccountManager(undefined, createStorage(now, 1));
+ let floorOn = false;
+ const evaluate = runtimePolicy.evaluateRuntimePolicy;
+ vi.spyOn(runtimePolicy, "evaluateRuntimePolicy").mockImplementation(async input => ({
+  ...(await evaluate(input)), quotaFloorByAccount: floorOn ? { 0: { secondary: 30 } } : undefined,
+ }));
+ const start = now;
+ let cache = { at: start, weekly: 0 };
+ const cached = () => ({updatedAt:cache.at,status:200,model:"chat-fixture",ordinaryUsageAllowed:true,ordinaryUsageCheckedAt:cache.at,primary:{usedPercent:10,resetAtMs:start+3600000},secondary:{usedPercent:cache.weekly,resetAtMs:start+7*86_400_000}});
+ let responseHeaders: Record<string, string> = {"x-codex-primary-used-percent":"10","x-codex-primary-reset-after-seconds":"3600","x-codex-secondary-used-percent":"0","x-codex-secondary-reset-after-seconds":"604800"};
+ const {calls,fetchImpl} = createRecordingFetch(call => call.url.includes("/models")
+  ? Response.json({models:[{slug:"chat-fixture"}]})
+  : textEventStream("data: response\n\n", responseHeaders));
+ const proxy = await startProxy({accountManager:manager,fetchImpl,options:{nativeOpenai:true,now:()=>now,quotaRemainingPercentThreshold:undefined,readSubscriptionQuota:async()=>({byAccountId:{acc_1:cached()},byEmail:{}})}});
+ const send = async () => (await postResponsesWithHttp(proxy,{model:"chat-fixture",input:"synthetic",stream:true})).status;
+ // t=0: a response reports weekly 0.
+ expect(await send()).toBe(200);
+ // t=2000: an external check records the weekly reading, then a response reports only the 5h window.
+ now += 2_000;
+ cache = { at: now - 1_000, weekly };
+ responseHeaders = {"x-codex-primary-used-percent":"10","x-codex-primary-reset-after-seconds":"3600"};
+ expect(await send()).toBe(200);
+ now += 1_000;
+ floorOn = true;
+ // The newer frame carries weekly 0 from t=0; the checked weekly reading is newer and must win.
+ expect(await send()).toBe(expected);
+ expect(calls.filter(call=>call.url.endsWith("/responses"))).toHaveLength(expected === 200 ? 3 : 2);
+ await proxy.close();
+});
+
+it.each([
+ { used: 95, expected: 503 },
+ { used: 20, expected: 200 },
+])("applies the floor to a cache entry without a permission check time ($used% used)", async ({ used, expected }) => {
+ const now = Date.now();
+ const manager = new AccountManager(undefined, createStorage(now, 1));
+ const evaluate = runtimePolicy.evaluateRuntimePolicy;
+ vi.spyOn(runtimePolicy, "evaluateRuntimePolicy").mockImplementation(async input => ({
+  ...(await evaluate(input)), quotaFloorByAccount: { 0: { primary: 30 } },
+ }));
+ const cached = {updatedAt:now,status:200,model:"chat-fixture",primary:{usedPercent:used,resetAtMs:now+3600000},secondary:{}};
+ const {calls,fetchImpl} = createRecordingFetch(call => call.url.includes("/models")
+  ? Response.json({models:[{slug:"chat-fixture"}]})
+  : textEventStream());
+ const proxy = await startProxy({accountManager:manager,fetchImpl,options:{nativeOpenai:true,forcedAccountIndex:0,now:()=>now,quotaRemainingPercentThreshold:undefined,readSubscriptionQuota:async()=>({byAccountId:{acc_1:cached},byEmail:{}})}});
+ const response = await postResponsesWithHttp(proxy,{model:"chat-fixture",input:"synthetic"});
+ expect(response.status).toBe(expected);
+ expect(calls.filter(call => call.url.endsWith("/responses"))).toHaveLength(expected === 200 ? 1 : 0);
+ await proxy.close();
+});
+
 it("uses a fresh native measurement to clear a hard-pinned floor bench", async () => {
  let now = Date.now() - 10 * 60_000;
  vi.spyOn(Date, "now").mockImplementation(() => now);

@@ -145,6 +145,7 @@ import {
 } from "./lib/logger.js";
 import {
 	PreemptiveQuotaScheduler,
+	quotaSnapshotCarriesUsage,
 	readQuotaSchedulerSnapshot,
 } from "./lib/preemptive-quota-scheduler.js";
 import {
@@ -1985,10 +1986,12 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 											};
 
 											if (!response.ok) {
+												// A known quota rejection publishes before the body read, so a stalled body cannot hide it.
+												if (quotaSnapshot && quotaSnapshotCarriesUsage(quotaSnapshot)) publishQuotaSnapshot(response.status);
 												const contextOverflowResult =
 													await handleContextOverflow(response, model);
 												if (contextOverflowResult.handled) {
-									publishQuotaSnapshot(response.status);
+													publishQuotaSnapshot(response.status);
 													return contextOverflowResult.response;
 												}
 
@@ -2876,12 +2879,13 @@ export const OpenAIOAuthPlugin: Plugin = async ({ client }: PluginInput) => {
 											}
 										};
 																if (!fallbackResponse.ok) {
+																	if (fallbackSnapshot && quotaSnapshotCarriesUsage(fallbackSnapshot)) publishFallbackQuota(fallbackResponse.status);
 																	const {
 																		response: handledFallbackResponse,
 																		rateLimit: fallbackRateLimit,
 																	} =
 																		await handleErrorResponse(fallbackResponse);
-												publishFallbackQuota(handledFallbackResponse.status);
+																	publishFallbackQuota(handledFallbackResponse.status);
 																	try {
 																		await fallbackResponse.body?.cancel();
 																	} catch {
