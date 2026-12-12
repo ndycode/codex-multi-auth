@@ -2219,8 +2219,13 @@ async function handleRequestInner(
    const ordinaryObserved = ordinaryCandidate && (!latest || ordinaryCandidate.updatedAt >= latest.updatedAt)
     ? ordinaryCandidate
     : undefined;
+   // The scheduler keeps percentages only; an observation at least as new keeps its permission check.
+   const latestPermission = ordinaryObserved && latest && latest.updatedAt >= ordinaryObserved.updatedAt &&
+    latest.ordinaryUsageAllowed !== undefined
+    ? { ordinaryUsageAllowed: latest.ordinaryUsageAllowed, ordinaryUsageCheckedAt: latest.ordinaryUsageCheckedAt }
+    : {};
    const effectiveLatest: QuotaCacheEntry | null | undefined = ordinaryObserved
-    ? { ...ordinaryObserved, model: context.model ?? "", status: 200 }
+    ? { ...ordinaryObserved, model: context.model ?? "", status: 200, ...latestPermission }
     : latest;
    if(reset && reset.updatedAt > (effectiveLatest?.updatedAt??0) && reset.updatedAt <= state.now() && state.now()-reset.updatedAt<=60000) {
     return mergeResetQuotaObservation(effectiveLatest,resetSnapshotQuota(reset));

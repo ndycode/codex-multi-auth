@@ -95,6 +95,11 @@ it('does not treat an authoritative partial denial as floor-held capacity', asyn
  await recoverResetQuota({...f.args,quotaForScope:()=>({...f.args.quotaForScope(),ordinaryUsageAllowed:false,primary:{}}),holdsQuotaFloor:vi.fn(()=>true)});
  expect(f.service.automatic).toHaveBeenCalled();
 });
+it('keeps the floor veto when a fresh read grants permission with quota left', async () => {
+ const f=fixture();f.account.lastRateLimitReason='quota';f.account.rateLimitResetTimes={codex:Date.now()+90000};
+ await recoverResetQuota({...f.args,quotaForScope:()=>({...f.args.quotaForScope(),ordinaryUsageAllowed:true,primary:{usedPercent:70}}),holdsQuotaFloor:vi.fn(()=>true)});
+ expect(f.service.automatic).not.toHaveBeenCalled();
+});
 
 it('lets a newer quota rejection supersede stale capacity at the floor', async () => {
  const f = fixture();
