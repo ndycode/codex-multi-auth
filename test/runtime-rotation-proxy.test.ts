@@ -7585,6 +7585,23 @@ describe("explicit API model routes",()=>{
 });
 
 describe("model pool capability boundaries",()=>{
+ it("routes the native Persistent wire effort only to a subscription that advertises Persistent", async () => {
+  const storage = createStorage(Date.now(), 3);
+  storage.accounts[2]!.authInvalidatedAt = Date.now();
+  const manager = new AccountManager(undefined, storage);
+  const { calls, fetchImpl } = createRecordingFetch(call => call.url.includes("/models")
+   ? Response.json({ models: [{ slug: "common", supported_reasoning_levels:
+    (call.headers.get("chatgpt-account-id") === "acc_2" ? ["max", "persistent"] : ["max"]).map(effort => ({ effort })) }] })
+   : textEventStream('data: {"type":"response.completed","response":{}}\n\n'));
+  const proxy = await startProxy({ accountManager: manager, fetchImpl, options: { nativeOpenai: true, modelCapacityRetryMs: 0 } });
+  const input = [{ type: "configuration_update", reasoning: { effort: "max" } }, { role: "user", content: "synthetic" }];
+  const response = await postResponses(proxy, { model: "common", reasoning: { effort: "disabled" }, input, stream: true });
+  expect(response.status).toBe(200);
+  await response.text();
+  const sent = calls.filter(call => call.url.includes("/responses"));
+  expect(sent.map(call => call.headers.get("chatgpt-account-id"))).toEqual(["acc_2"]);
+  expect(JSON.parse(sent[0]!.bodyText)).toMatchObject({ model: "common", reasoning: { effort: "disabled" }, input });
+ });
  it.each(["speed/accelerated/common","common"])("routes a speed selection only to a matching credential: %s",async(model)=>{
   const manager=new AccountManager(undefined,createStorage(Date.now()));
   const {calls,fetchImpl}=createRecordingFetch(call=>call.url.includes("/models")?Response.json({models:[{slug:"common",service_tiers:call.headers.get("chatgpt-account-id")==="acc_2"?[{id:"accelerated",name:"Accelerated",description:"Fixture speed"}]:[]}]}):textEventStream('data: {"type":"response.completed","response":{}}\n\n'));
@@ -9351,4 +9368,72 @@ describe("Decisions endpoint routing", () => {
    await removeWithRetry(dir,{recursive:true,force:true});
   }
  });
+});
+
+describe("subscription child program", () => {
+	it.each([
+		["header", "daybreak_red", ["standard", "daybreak_blue"], "daybreak_blue"],
+		["metadata", "daybreak_red", ["daybreak_blue"], "daybreak_blue"],
+		["ordinary", "daybreak_red", ["daybreak_blue"], "daybreak_red"],
+		["header", "daybreak_red", ["daybreak_blue", "daybreak_red"], "daybreak_red"],
+		["header", "daybreak_red", [], "daybreak_red"],
+		["header", "standard", ["daybreak_blue"], "standard"],
+		["header", undefined, ["daybreak_blue"], undefined],
+		["header", "daybreak_blue", ["daybreak_red"], "daybreak_blue"],
+	] as const)("%s %s with %j", async (source, cyber, programs, expected) => {
+		const { calls, fetchImpl } = createRecordingFetch((call) => call.url.includes("/models")
+			? Response.json({ models: [{ slug: "fixture", available_access_programs: { cyber: programs } }] })
+			: Response.json({ status: "completed", output: [] }));
+		const proxy = await startProxy({
+			accountManager: new AccountManager(undefined, createStorage(Date.now(), 1)),
+			fetchImpl,
+			options: { nativeOpenai: true },
+		});
+		const marker = { "x-openai-subagent": "collab_spawn" };
+		const body = {
+			model: "fixture", input: [], access_programs: { cyber, research: "keep" },
+			...(source === "metadata" ? { client_metadata: marker } : {}),
+		};
+		const response = await postResponses(proxy, body, "/responses", source === "header" ? marker : {});
+		await response.text();
+		expect(response.status).toBe(200);
+		const sends = calls.filter((call) => call.url.includes("/responses"));
+		expect(sends).toHaveLength(1);
+		expect(JSON.parse(sends[0]!.bodyText)).toEqual(JSON.parse(JSON.stringify({
+			...body, access_programs: { cyber: expected, research: "keep" },
+		})));
+	});
+
+	it("recomputes the program for each serving workspace after a confirmed quota rejection", async () => {
+		const { calls, fetchImpl } = createRecordingFetch((call) => {
+			const first = call.headers.get(OPENAI_HEADERS.ACCOUNT_ID) === "acc_1";
+			if (call.url.includes("/models")) {
+				return Response.json({ models: [{
+					slug: "fixture", available_access_programs: { cyber: [first ? "daybreak_blue" : "daybreak_red"] },
+				}] });
+			}
+			return first ? Response.json({ error: { code: "usage_limit_reached" } }, { status: 429 }) : textEventStream();
+		});
+		const proxy = await startProxy({
+			accountManager: new AccountManager(undefined, createStorage(Date.now(), 2)),
+			fetchImpl,
+			options: { nativeOpenai: true },
+		});
+		const body = { model: "fixture", input: "synthetic", access_programs: { cyber: "daybreak_red", research: "keep" } };
+		const response = await fetch(`${proxy.baseUrl}/responses`, {
+			method: "POST",
+			headers: {
+				authorization: `Bearer ${DEFAULT_CLIENT_API_KEY}`, "content-type": "application/json",
+				"x-openai-subagent": "collab_spawn",
+			},
+			body: JSON.stringify(body).replace("daybreak_red", "daybreak_\\u0072ed"),
+		});
+		expect(response.status).toBe(200);
+		await response.text();
+		const sends = calls.filter((call) => call.url.includes("/responses"));
+		expect(sends.map((call) => [call.headers.get(OPENAI_HEADERS.ACCOUNT_ID), JSON.parse(call.bodyText)])).toEqual([
+			["acc_1", { ...body, access_programs: { ...body.access_programs, cyber: "daybreak_blue" } }],
+			["acc_2", body],
+		]);
+	});
 });

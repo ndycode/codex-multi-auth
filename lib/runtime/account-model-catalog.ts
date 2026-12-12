@@ -113,6 +113,14 @@ export class AccountModelCatalog {
 		const known = this.cache.get(key)?.lastGood;
 		return !known || known.some(entry => entry.slug === model && supportsModelSettings(entry, effort, tier));
 	}
+	/** Read the same workspace-specific catalog that decides routing, including after a failed refresh. */
+	programsForRouting(key: string, model: string, category: string): string[] {
+		return (this.cache.get(key)?.lastGood ?? []).flatMap((entry) => {
+			if (entry.slug !== model || !isRecord(entry.available_access_programs)) return [];
+			const programs = entry.available_access_programs[category];
+			return Array.isArray(programs) ? programs.filter((program): program is string => typeof program === "string") : [];
+		});
+	}
 	/** Refresh in the background; one fresh eligible route is enough to dispatch early.
 	 * After the wait, routing falls back to {@link supportsForRouting}. The caller still ranks eligible accounts.
 	 */
