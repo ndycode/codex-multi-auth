@@ -53,6 +53,17 @@ describe("runtime policy", () => {
 		expect(decision.blockedAccountIndexes.has(0)).toBe(false);
 	});
 
+	it("carries min-remaining floors for floored accounts only",async()=>{
+		const policyState=state();
+		const flooredKey=getAccountPolicyKey({accountId:"acct_1"},0);
+		policyState.accountPolicies.accounts[flooredKey]={accountKey:flooredKey,tags:[],weight:1,paused:false,drained:false,note:null,updatedAt:1,minRemainingPercent5h:10,minRemainingPercent7d:20};
+		const unflooredKey=getAccountPolicyKey({accountId:"acct_2"},1);
+		policyState.accountPolicies.accounts[unflooredKey]={accountKey:unflooredKey,tags:[],weight:1,paused:false,drained:false,note:null,updatedAt:1};
+		const decision=await evaluateRuntimePolicy({state:policyState,accounts:[{index:0,accountId:"acct_1"},{index:1,accountId:"acct_2"}],model:"gpt-5.3-codex",now:100});
+		expect(decision.quotaFloorByAccount).toEqual({0:{primary:10,secondary:20}});
+		expect(decision.blockedAccountIndexes.size).toBe(0);
+	});
+
 	it("blocks paused accounts and adds profile score boosts", async () => {
 		const policyState = state();
 		const accountKey = getAccountPolicyKey({ accountId: "acct_1" }, 0);

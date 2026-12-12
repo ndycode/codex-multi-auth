@@ -5,12 +5,12 @@ import type { ModelFamily } from '../prompts/codex.js';
 import type { QuotaCacheEntry } from '../quota-cache.js';
 import { parseModelRoute } from '../model-route-policy.js';
 import { subscriptionQuotaPreference } from './subscription-quota-order.js';
-import { resetSnapshotQuota, isResetSubscription, type ResetSnapshot, type ResetCreditService, type ResetExhaustionEvidence } from './reset-credits.js';
+import { mergeResetQuotaObservation, resetSnapshotQuota, isResetSubscription, type ResetSnapshot, type ResetCreditService, type ResetExhaustionEvidence } from './reset-credits.js';
 import { workspaceModelScopes } from './workspace-model-scopes.js';
 type Scope=ReturnType<typeof workspaceModelScopes>[number];
 
 /** Account-level quota blockers belong to the currently routed workspace. */
-function clearRecoveredScopeQuota(options:{account:ManagedAccount;scope:Scope;family:ModelFamily;model:string;manager:AccountManager;clearQuotaScheduler:(account:ManagedAccount)=>void}):boolean {
+function clearRecoveredScopeQuota(options:{account:ManagedAccount;scope:Scope;family:ModelFamily;model:string;manager:AccountManager;clearQuotaScheduler:(account:ManagedAccount,scope:Scope)=>void}):boolean {
  const {account,scope,family,model,manager,clearQuotaScheduler}=options;
  // Recheck selection and enablement: a reset read may outlive a workspace change.
  if(account.lastRateLimitReason!=='quota'||!workspaceModelScopes(account).some(current=>
@@ -19,7 +19,7 @@ function clearRecoveredScopeQuota(options:{account:ManagedAccount;scope:Scope;fa
  const workspace=selectedQuotaWorkspace(account);
  if(workspace){delete account.rateLimitResetTimes[workspaceQuotaKey(family,workspace)];delete account.rateLimitResetTimes[workspaceQuotaKey(`${family}:${model}`,workspace)];}
  if(account.cooldownReason==='rate-limit')manager.clearAccountCooldown(account);
- clearQuotaScheduler(account);
+ clearQuotaScheduler(account,scope);
  return true;
 }
 
@@ -28,7 +28,9 @@ export async function recoverResetQuota(options:{
  scopes:Map<number,Scope[]>;priorityByAccount?:Record<number,number>;preferredIndex?:number|null;quotaForScope:(account:ManagedAccount,scope:Scope)=>QuotaCacheEntry|null|undefined;
  service:Pick<ResetCreditService,'automatic'> & {status:()=>Promise<{snapshots:Awaited<ReturnType<ResetCreditService['status']>>['snapshots']}>};
  quotaRejections?:ReadonlyMap<string,ResetExhaustionEvidence>;
- observations:Map<string,QuotaCacheEntry>;clearQuotaScheduler:(account:ManagedAccount)=>void;now:()=>number;
+ observations:Map<string,QuotaCacheEntry>;clearQuotaScheduler:(account:ManagedAccount,scope:Scope)=>void;now:()=>number;
+ /** True while the account sits at its own `min-remaining` floor (judged on `fresh` when given): it has ordinary quota by design, so it vetoes credit spending and permission does not lift that bench. */
+ holdsQuotaFloor?:(account:ManagedAccount,scope:Scope,fresh?:QuotaCacheEntry)=>boolean;
 }):Promise<boolean>{
  if(options.model===LUNA_RESERVE_MODEL||!options.native||options.pinned||parseModelRoute(options.model).kind!=='oauth')return false;
  const family=options.family??'codex';
@@ -47,6 +49,18 @@ export async function recoverResetQuota(options:{
    Number.isFinite(proof.observedAt)&&proof.observedAt<=now&&now-proof.observedAt<=60000&&
    proof.observedAt>checkedAt?proof:undefined;
  };
+ const floorHeldCapacity = candidates.some(({account,scope}) => {
+  const quota=options.quotaForScope(account,scope);
+  // A denial counts only within the same 60s window as other native evidence.
+  const deniedAt = quota?.ordinaryUsageAllowed === false ? quota.ordinaryUsageCheckedAt ?? quota.updatedAt : undefined;
+  const authoritativeDenial = deniedAt !== undefined && Number.isFinite(deniedAt) &&
+   deniedAt <= options.now() && options.now() - deniedAt <= 60000;
+  return options.holdsQuotaFloor?.(account,scope)===true &&
+   quota!==undefined&&quota!==null&&
+   !authoritativeDenial&&
+   !rejectionForScope(account,scope)&&
+   !subscriptionQuotaPreference(quota,options.now()).exhausted;
+ });
  // Any usable capacity (including the reserve), unknown quota, or non-quota
  // failure prevents an automatic credit from being spent.
  if(candidates.some(({account,scope})=>{
@@ -54,7 +68,8 @@ export async function recoverResetQuota(options:{
   const skip=options.manager.getAccountRuntimeSkipReason(account.index,family,options.model);
   if(skip&&!['rate-limited','cooling-down:rate-limit'].includes(skip))return true;
   const quota=subscriptionQuotaPreference(options.quotaForScope(account,scope),options.now());
-  return !quota.exhausted&&!rejectionForScope(account,scope)&&!['rate-limited','cooling-down:rate-limit'].includes(skip??'');
+  return !quota.exhausted&&!rejectionForScope(account,scope)&&!['rate-limited','cooling-down:rate-limit'].includes(skip??'') &&
+   !(floorHeldCapacity && options.holdsQuotaFloor?.(account,scope)===true);
  }))return false;
  candidates.sort((a,b)=>Number(b.account.index===options.preferredIndex)-Number(a.account.index===options.preferredIndex)||(options.priorityByAccount?.[a.account.index]??1)-(options.priorityByAccount?.[b.account.index]??1));
  const targets=candidates.filter(({scope})=>!scope.accountId.startsWith("org-")).map(({scope})=>({key:scope.id,accountId:scope.accountId}));
@@ -66,7 +81,11 @@ export async function recoverResetQuota(options:{
   return quota.exhausted&&quota.observedAt!==null
    ?[{key:scope.id,accountId:scope.accountId,observedAt:quota.observedAt}]:[];
  });
- await options.service.automatic(targets,evidence);
+ // A floor-held account that still has ordinary quota (an `org-*` workspace
+ // is not a redemption target, so the service cannot see it) vetoes spending
+ // a credit. A floored account that is genuinely exhausted does not.
+ // Confirmed scheduled recovery below still runs.
+ if(!floorHeldCapacity)await options.service.automatic(targets,evidence);
  const state=await options.service.status();let recovered=false;
  for(const {account,scope} of candidates){
   const snapshot=state.snapshots[scope.id];const previous=options.quotaForScope(account,scope);
@@ -79,8 +98,11 @@ export async function recoverResetQuota(options:{
    ?typeof previous?.ordinaryUsageAllowed==='boolean'?previous.ordinaryUsageCheckedAt??previous.updatedAt:0
    :previous?.updatedAt??0;
   if(!snapshot||snapshot.updatedAt<Math.max(previousAt,rejectedAt)||options.now()-snapshot.updatedAt>60000||snapshot.updatedAt>options.now())continue;
-  options.observations.set(JSON.stringify([scope.id,options.model]),resetSnapshotQuota(snapshot));
-  if(snapshot.ordinaryUsageAllowed!==true)continue;
+  const fresh=resetSnapshotQuota(snapshot);
+  options.observations.set(JSON.stringify([scope.id,options.model]),
+   mergeResetQuotaObservation(previous,fresh));
+  // Judge the floor on this read, not on the percentages that benched the account.
+  if(snapshot.ordinaryUsageAllowed!==true||options.holdsQuotaFloor?.(account,scope,fresh))continue;
   clearRecoveredScopeQuota({...options,account,scope,family});
   recovered=true;
  }

@@ -134,17 +134,25 @@ it.each([1,2] as const)("does not replay a legacy v%i receipt after rollback pre
 
 it("uses the selected provider workspace for dispatch and quota admission without changing accountId", async () => {
  const disk=createStorage(Date.now(),1);disk.pinnedAccountIndex=0;
- Object.assign(disk.accounts[0]!,{workspaces:[{id:"acc_1",enabled:true},{id:"selected-b",enabled:true}],currentWorkspaceIndex:1});
+ const nativeAccess = "header." + Buffer.from(JSON.stringify({"https://api.openai.com/auth":{chatgpt_account_id:"selected-b"}})).toString("base64url") + ".sig";
+ Object.assign(disk.accounts[0]!,{access:undefined,accessToken:nativeAccess,workspaces:[{id:"serving-b",enabled:true}],currentWorkspaceIndex:0});
  const manager=new AccountManager(undefined,disk);
- const {calls,fetchImpl}=createRecordingFetch(call=>call.headers.get("chatgpt-account-id")==="selected-b"
+ const rateLimits = await import("../lib/accounts/rate-limits.js");
+ vi.spyOn(rateLimits, "selectedQuotaWorkspace").mockReturnValue("selected-b");
+ const quotaKeys: string[] = [];
+ const originalGetDeferral = PreemptiveQuotaScheduler.prototype.getDeferral;
+ vi.spyOn(PreemptiveQuotaScheduler.prototype,"getDeferral").mockImplementation(function(key, now, override, ordinaryKey) {
+  quotaKeys.push(key);
+  return originalGetDeferral.call(this,key,now,override,ordinaryKey);
+ });
+ const {calls,fetchImpl}=createRecordingFetch(call=>call.headers.get("chatgpt-account-id")==="serving-b"
   ? Response.json({error:{code:"usage_limit_reached"}},{status:429,headers:{"retry-after":"3600"}}):textEventStream());
  const proxy=await startProxy({accountManager:manager,fetchImpl,options:{forcedAccountIndex:0}});
  const send=()=>postResponsesWithHttp(proxy,{model:"chat-fixture",input:"synthetic"});
  expect((await send()).status).toBe(503);expect((await send()).status).toBe(503);
- expect(calls).toHaveLength(1);expect(calls[0]!.headers.get("chatgpt-account-id")).toBe("selected-b");
- const account=manager.getAccountByIndex(0)!;account.currentWorkspaceIndex=0;
- expect((await send()).status).toBe(200);expect(account.accountId).toBe("acc_1");
- account.currentWorkspaceIndex=1;expect((await send()).status).toBe(503);expect(calls).toHaveLength(2);
+ expect(calls).toHaveLength(1);expect(calls[0]!.headers.get("chatgpt-account-id")).toBe("serving-b");
+ const expectedSelectionKey = buildQuotaScheduleKey(manager.getAccountByIndex(0)!, "codex", "chat-fixture", "serving-b");
+ expect(quotaKeys[0]).toBe(expectedSelectionKey);
 });
 
 it("keeps native requests usable after a near-limit stream frame with fresh permission", async () => {
@@ -159,6 +167,180 @@ it("keeps native requests usable after a near-limit stream frame with fresh perm
  expect((await send()).status).toBe(200);
  expect(calls.filter(call=>call.url.endsWith("/responses"))).toHaveLength(2);
  expect(quotaResetTime(manager.getAccountByIndex(0)!,getModelFamily("chat-fixture"))).toBe(0);
+});
+
+it.each(["stream frame","response headers"] as const)("holds a min-remaining floor in native mode even with fresh permission (%s)", async transport => {
+ // Start in the past: the clock advances below, and ledger rows written here
+ // must not post-date rows that later suites read as latest.
+ let now=Date.now()-10*60_000;
+ vi.spyOn(Date,"now").mockImplementation(()=>now);
+ const manager=new AccountManager(undefined,createStorage(now,1));
+ const evaluate=runtimePolicy.evaluateRuntimePolicy;
+ vi.spyOn(runtimePolicy,"evaluateRuntimePolicy").mockImplementation(async input=>({...(await evaluate(input)),quotaFloorByAccount:{0:{primary:10}}}));
+ // Every quota read grants a fresh ordinary-usage permission.
+ let usedPercent = 95;
+ const quota=()=>({updatedAt:now,status:200,model:"chat-fixture",ordinaryUsageAllowed:true,ordinaryUsageCheckedAt:now,primary:{usedPercent,resetAtMs:now+3600000},secondary:{}});
+ const completed='data: {"type":"response.completed","response":{}}\n\n';
+ const frame=`data: ${JSON.stringify({type:"codex.rate_limits",rate_limits:{primary:{used_percent:95,reset_at:Math.floor(now/1000)+3600}}})}\n\n${completed}`;
+ const {calls,fetchImpl}=createRecordingFetch(call=>call.url.includes("/models")?Response.json({models:[{slug:"chat-fixture"},{slug:"chat-fixture-alt"}]})
+  :transport==="stream frame"?textEventStream(frame):textEventStream(completed,{"x-codex-primary-used-percent":"95","x-codex-primary-reset-after-seconds":"3600"}));
+ // Native production default: the pool-wide preemptive threshold is off (0).
+ const proxy=await startProxy({accountManager:manager,fetchImpl,options:{nativeOpenai:true,forcedAccountIndex:0,now:()=>now,quotaRemainingPercentThreshold:undefined,readSubscriptionQuota:async()=>({byAccountId:{acc_1:quota()},byEmail:{}})}});
+ const send=async(model="chat-fixture")=>(await postResponsesWithHttp(proxy,{model,input:"synthetic",stream:true})).status;
+ expect(await send()).toBe(503);
+ // The account keeps 10% in reserve: fresh native permission must not lift the bench the response revealed...
+ expect(calls.filter(call=>call.url.endsWith("/responses"))).toHaveLength(0);
+ // The floor also holds a different ordinary model once the first bench is due for re-check.
+ now+=61_000;
+ usedPercent = 0;
+ expect(await send("chat-fixture-alt")).toBe(200);
+ expect(calls.filter(call=>call.url.endsWith("/responses"))).toHaveLength(1);
+});
+
+it.each(["stream frame","response headers"] as const)("benches a min-remaining floor crossed during a response with fresh permission (%s)", async transport => {
+ let now=Date.now()-10*60_000;
+ vi.spyOn(Date,"now").mockImplementation(()=>now);
+ const manager=new AccountManager(undefined,createStorage(now,1));
+ const evaluate=runtimePolicy.evaluateRuntimePolicy;
+ vi.spyOn(runtimePolicy,"evaluateRuntimePolicy").mockImplementation(async input=>({...(await evaluate(input)),quotaFloorByAccount:{0:{primary:10}}}));
+ // The cached reading is healthy; only the response reveals the crossing.
+ const quota=()=>({updatedAt:now,status:200,model:"chat-fixture",ordinaryUsageAllowed:true,ordinaryUsageCheckedAt:now,primary:{usedPercent:20,resetAtMs:now+3600000},secondary:{}});
+ const completed='data: {"type":"response.completed","response":{}}\n\n';
+ const frame=`data: ${JSON.stringify({type:"codex.rate_limits",rate_limits:{primary:{used_percent:95,reset_at:Math.floor(now/1000)+3600}}})}\n\n${completed}`;
+ const {calls,fetchImpl}=createRecordingFetch(call=>call.url.includes("/models")?Response.json({models:[{slug:"chat-fixture"},{slug:"chat-fixture-alt"}]})
+  :transport==="stream frame"?textEventStream(frame):textEventStream(completed,{"x-codex-primary-used-percent":"95","x-codex-primary-reset-after-seconds":"3600"}));
+ const proxy=await startProxy({accountManager:manager,fetchImpl,options:{nativeOpenai:true,forcedAccountIndex:0,now:()=>now,quotaRemainingPercentThreshold:undefined,readSubscriptionQuota:async()=>({byAccountId:{acc_1:quota()},byEmail:{}})}});
+ const send=async(model="chat-fixture")=>{const response=await postResponsesWithHttp(proxy,{model,input:"synthetic",stream:true});return response.status;};
+ expect(await send()).toBe(200);
+ expect(calls.filter(call=>call.url.endsWith("/responses"))).toHaveLength(1);
+ // The streamed crossing benches the account despite the fresh permission...
+ expect(quotaResetTime(manager.getAccountByIndex(0)!,getModelFamily("chat-fixture"))).toBeGreaterThan(now);
+ // ...and the next request does not spend the reserve.
+ expect(await send("chat-fixture-alt")).toBe(503);
+ expect(calls.filter(call=>call.url.endsWith("/responses"))).toHaveLength(1);
+});
+
+it("applies a per-account floor from cached quota before the first response observation", async () => {
+ const now = Date.now();
+ const manager = new AccountManager(undefined, createStorage(now, 1));
+ const evaluate = runtimePolicy.evaluateRuntimePolicy;
+ vi.spyOn(runtimePolicy, "evaluateRuntimePolicy").mockImplementation(async input => ({
+  ...(await evaluate(input)), quotaFloorByAccount: { 0: { primary: 30 } },
+ }));
+ const cached = {updatedAt:now,status:200,model:"chat-fixture",ordinaryUsageAllowed:true,ordinaryUsageCheckedAt:now,primary:{usedPercent:75,resetAtMs:now+3600000},secondary:{}};
+ const {calls,fetchImpl} = createRecordingFetch(call => call.url.includes("/models")
+  ? Response.json({models:[{slug:"chat-fixture"}]})
+  : textEventStream());
+ const proxy = await startProxy({accountManager:manager,fetchImpl,options:{nativeOpenai:true,forcedAccountIndex:0,now:()=>now,quotaRemainingPercentThreshold:undefined,readSubscriptionQuota:async()=>({byAccountId:{acc_1:cached},byEmail:{}})}});
+ const response = await postResponsesWithHttp(proxy,{model:"chat-fixture",input:"synthetic"});
+ expect(response.status).toBe(503);
+ expect(calls.filter(call => call.url.endsWith("/responses"))).toHaveLength(0);
+ await proxy.close();
+});
+
+it.each([
+ { weekly: 95, expected: 429 },
+ { weekly: 20, expected: 200 },
+])("keeps a response weekly reading when a newer cache read omits the weekly window (weekly $weekly%)", async ({ weekly, expected }) => {
+ let now = Date.now() - 10 * 60_000;
+ vi.spyOn(Date, "now").mockImplementation(() => now);
+ const manager = new AccountManager(undefined, createStorage(now, 1));
+ let floorOn = false;
+ const evaluate = runtimePolicy.evaluateRuntimePolicy;
+ vi.spyOn(runtimePolicy, "evaluateRuntimePolicy").mockImplementation(async input => ({
+  ...(await evaluate(input)), quotaFloorByAccount: floorOn ? { 0: { secondary: 30 } } : undefined,
+ }));
+ const cached = () => ({updatedAt:now,status:200,model:"chat-fixture",ordinaryUsageAllowed:true,ordinaryUsageCheckedAt:now,primary:{usedPercent:10,resetAtMs:now+3600000},secondary:{}});
+ const {calls,fetchImpl} = createRecordingFetch(call => call.url.includes("/models")
+  ? Response.json({models:[{slug:"chat-fixture"}]})
+  : textEventStream("data: response\n\n", {"x-codex-primary-used-percent":"10","x-codex-primary-reset-after-seconds":"3600","x-codex-secondary-used-percent":String(weekly),"x-codex-secondary-reset-after-seconds":"604800"}));
+ const proxy = await startProxy({accountManager:manager,fetchImpl,options:{nativeOpenai:true,now:()=>now,quotaRemainingPercentThreshold:undefined,readSubscriptionQuota:async()=>({byAccountId:{acc_1:cached()},byEmail:{}})}});
+ const send = async () => (await postResponsesWithHttp(proxy,{model:"chat-fixture",input:"synthetic",stream:true})).status;
+ // No floor yet: the response reports the weekly window.
+ expect(await send()).toBe(200);
+ now += 1_000;
+ floorOn = true;
+ // A newer cache read without a weekly window must not erase the response reading.
+ expect(await send()).toBe(expected);
+ expect(calls.filter(call=>call.url.endsWith("/responses"))).toHaveLength(expected === 200 ? 2 : 1);
+ await proxy.close();
+});
+
+it("uses a fresh native measurement to clear a hard-pinned floor bench", async () => {
+ let now = Date.now() - 10 * 60_000;
+ vi.spyOn(Date, "now").mockImplementation(() => now);
+ const manager = new AccountManager(undefined, createStorage(now, 1));
+ const evaluate = runtimePolicy.evaluateRuntimePolicy;
+ vi.spyOn(runtimePolicy, "evaluateRuntimePolicy").mockImplementation(async input => ({
+  ...(await evaluate(input)), quotaFloorByAccount: { 0: { primary: 30 } },
+ }));
+ let measuredUsage = 0;
+ const quota = () => ({updatedAt:now,status:200,model:"chat-fixture",ordinaryUsageAllowed:true,ordinaryUsageCheckedAt:now,primary:{usedPercent:measuredUsage,resetAtMs:now+3600000},secondary:{}});
+ const {calls,fetchImpl} = createRecordingFetch(call => call.url.includes("/models")
+  ? Response.json({models:[{slug:"chat-fixture"}]})
+  : textEventStream("data: response\n\n", {"x-codex-primary-used-percent":"75","x-codex-primary-reset-after-seconds":"3600"}));
+ const proxy = await startProxy({accountManager:manager,fetchImpl,options:{nativeOpenai:true,forcedAccountIndex:0,now:()=>now,quotaRemainingPercentThreshold:undefined,readSubscriptionQuota:async()=>({byAccountId:{acc_1:quota()},byEmail:{}})}});
+ const send = async () => (await postResponsesWithHttp(proxy,{model:"chat-fixture",input:"synthetic",stream:true})).status;
+ expect(await send()).toBe(200);
+ now += 1_000;
+ expect(await send()).toBe(503);
+ expect(calls.filter(call=>call.url.endsWith("/responses"))).toHaveLength(1);
+ now += 61_000;
+ measuredUsage = 0;
+ expect(await send()).toBe(200);
+ expect(calls.filter(call=>call.url.endsWith("/responses"))).toHaveLength(2);
+});
+
+it("does not dispatch after a floor crossing published during the credential read", async () => {
+ let now = Date.now() - 10 * 60_000;
+ vi.spyOn(Date, "now").mockImplementation(() => now);
+ const disk = createStorage(now, 1);
+ disk.accounts[0]!.recordId = "credential-read-floor";
+ const manager = new AccountManager(undefined, disk);
+ const evaluate = runtimePolicy.evaluateRuntimePolicy;
+ vi.spyOn(runtimePolicy, "evaluateRuntimePolicy").mockImplementation(async input => ({
+  ...(await evaluate(input)), quotaFloorByAccount: { 0: { primary: 30 } },
+ }));
+ let scheduler: PreemptiveQuotaScheduler | undefined;
+ let scheduleKey: string | undefined;
+ const originalGetDeferral = PreemptiveQuotaScheduler.prototype.getDeferral;
+ vi.spyOn(PreemptiveQuotaScheduler.prototype, "getDeferral").mockImplementation(function(key, clock, override, ordinaryKey) {
+  scheduler ??= this;
+  scheduleKey ??= key;
+  return originalGetDeferral.call(this, key, clock, override, ordinaryKey);
+ });
+ let releaseRead!: () => void;
+ let readStarted!: () => void;
+ let readCount = 0;
+ const readGate = new Promise<void>(resolve => { releaseRead = resolve; });
+ const readEntered = new Promise<void>(resolve => { readStarted = resolve; });
+ const {calls,fetchImpl} = createRecordingFetch(() => textEventStream());
+ const proxy = await startProxy({accountManager:manager,fetchImpl,options:{nativeOpenai:true,forcedAccountIndex:0,now:()=>now,readNativeAccountStorage:async()=>{if (++readCount === 1) return structuredClone(disk);readStarted();await readGate;return structuredClone(disk);}}});
+ const pending = postResponsesWithHttp(proxy,{model:"chat-fixture",input:"synthetic"});
+ await readEntered;
+ expect(scheduler).toBeDefined();
+ expect(scheduleKey).toBeDefined();
+ scheduler!.update(scheduleKey!,{status:200,primary:{usedPercent:95,resetAtMs:now+3600000},secondary:{},updatedAt:now});
+ releaseRead();
+ expect((await pending).status).toBe(503);
+ expect(calls.filter(call=>call.url.endsWith("/responses"))).toHaveLength(0);
+});
+
+it("allows a healthy pinned account below its min-remaining floor", async () => {
+ const now = Date.now();
+ const manager = new AccountManager(undefined, createStorage(now, 1));
+ const evaluate = runtimePolicy.evaluateRuntimePolicy;
+ vi.spyOn(runtimePolicy, "evaluateRuntimePolicy").mockImplementation(async input => ({
+  ...(await evaluate(input)), quotaFloorByAccount: { 0: { primary: 30 } },
+ }));
+ const cached = {updatedAt:now,status:200,model:"chat-fixture",ordinaryUsageAllowed:true,ordinaryUsageCheckedAt:now,primary:{usedPercent:20,resetAtMs:now+3600000},secondary:{}};
+ const {calls,fetchImpl} = createRecordingFetch(call => call.url.includes("/models")
+  ? Response.json({models:[{slug:"chat-fixture"}]})
+  : textEventStream());
+ const proxy = await startProxy({accountManager:manager,fetchImpl,options:{nativeOpenai:true,forcedAccountIndex:0,now:()=>now,quotaRemainingPercentThreshold:undefined,readSubscriptionQuota:async()=>({byAccountId:{acc_1:cached},byEmail:{}})}});
+ const response = await postResponsesWithHttp(proxy,{model:"chat-fixture",input:"synthetic"});
+ expect(response.status).toBe(200);
+ expect(calls.filter(call => call.url.endsWith("/responses"))).toHaveLength(1);
 });
 
 it.each(["deadline", "scheduler"] as const)("rechecks provider %s admission after refresh selects a blocked workspace", async blocker => {
@@ -1031,7 +1213,9 @@ it.each(["quota headers on 400", "body-only quota 429", "body-only quota 429 wit
         code: rejection === "generic 429" ? "rate_limit_exceeded" : rejection === "model capacity 429" ? "model_capacity_exceeded" : "usage_limit_reached",
         message: "synthetic quota exceeded",
       } }, { status: 429 });
-      return textEventStream();
+      return rejection === "body-only quota 429 with native capacity"
+        ? textEventStream("data: recovered\n\n", {"x-codex-primary-used-percent":"20", "x-codex-primary-reset-after-seconds":"3600"})
+        : textEventStream();
     });
     const quota = { updatedAt: now - 1, status: 200, model: "chat-fixture", planType: "pro", primary: { usedPercent: 100 }, secondary: {} };
     const proxy = await startProxy({ accountManager: manager, fetchImpl, options: { nativeOpenai: true, modelCapacityRetryMs: 0,
@@ -4023,6 +4207,79 @@ describe("runtime rotation proxy", () => {
 		).toBeTypeOf("number");
 	});
 
+	it.each([
+		{ floor: 40, expected: ["acc_1", "acc_2"] },
+		{ floor: 20, expected: ["acc_1", "acc_1"] },
+	])("applies a min-remaining floor of $floor% from the runtime policy", async ({ floor, expected }) => {
+		const now = Date.now();
+		const accountManager = new AccountManager(undefined, createStorage(now));
+		const evaluate = runtimePolicy.evaluateRuntimePolicy;
+		vi.spyOn(runtimePolicy, "evaluateRuntimePolicy").mockImplementation(async (input) => ({
+			...(await evaluate(input)),
+			quotaFloorByAccount: { 0: { primary: floor } },
+		}));
+		const { calls, fetchImpl } = createRecordingFetch((_call, attempt) =>
+			textEventStream(`data: attempt-${attempt}\n\n`, {
+				"x-codex-primary-used-percent": attempt === 1 ? "70" : "10",
+				"x-codex-primary-reset-after-seconds": "60",
+			}),
+		);
+		const proxy = await startProxy({ accountManager, fetchImpl });
+
+		await (await postResponses(proxy, { model: "gpt-5-codex", stream: true })).text();
+		await (await postResponses(proxy, { model: "gpt-5-codex", stream: true })).text();
+
+		// 30% remaining is far above the pool threshold; only the floor decides.
+		expect(calls.map((call) => call.headers.get(OPENAI_HEADERS.ACCOUNT_ID))).toEqual(expected);
+	});
+
+	it("re-checks a floor-only bench so clearing the floor frees the account within a minute", async () => {
+		// Start in the past: the clock advances two minutes below, and ledger rows
+		// written here must not post-date rows that later suites read as latest.
+		let now = Date.now() - 10 * 60_000;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		const accountManager = new AccountManager(undefined, createStorage(now));
+		let floor: number | undefined = 40;
+		const evaluate = runtimePolicy.evaluateRuntimePolicy;
+		vi.spyOn(runtimePolicy, "evaluateRuntimePolicy").mockImplementation(async (input) => ({
+			...(await evaluate(input)),
+			quotaFloorByAccount: floor === undefined ? undefined : { 0: { primary: floor } },
+		}));
+		// The 5-hour window resets in an hour, so an uncapped bench would last that long.
+		const { calls, fetchImpl } = createRecordingFetch(() =>
+			textEventStream("data: ok\n\n", {
+				"x-codex-primary-used-percent": "70",
+				"x-codex-primary-reset-after-seconds": "3600",
+			}),
+		);
+		const proxy = await startProxy({
+			accountManager,
+			fetchImpl,
+			options: { forcedAccountIndex: 0, now: () => now },
+		});
+		const send = async (model = "gpt-5-codex"): Promise<number> => {
+			const response = await postResponses(proxy, { model, stream: true });
+			await response.text();
+			return response.status;
+		};
+
+		// 70% used crosses the 40% floor: the pinned account is benched...
+		expect(await send()).toBe(HTTP_STATUS.OK);
+		expect(await send()).toBe(HTTP_STATUS.SERVICE_UNAVAILABLE);
+		// ...for at most a minute at a time, and re-benched while the floor holds.
+		expect(
+			quotaResetTime(accountManager.getAccountByIndex(0)!, getModelFamily("gpt-5-codex")) - now,
+		).toBeLessThanOrEqual(60_000);
+		now += 61_000;
+		// A different ordinary model shares the same quota and floor.
+		expect(await send("gpt-5.2")).toBe(HTTP_STATUS.SERVICE_UNAVAILABLE);
+		// Clearing the floor frees the account at the next re-check.
+		floor = undefined;
+		now += 61_000;
+		expect(await send()).toBe(HTTP_STATUS.OK);
+		expect(calls).toHaveLength(2);
+	});
+
 	it("uses the preemptive scheduler fallback when exhaustion has no reset header", async () => {
 		const now = Date.now();
 		const accountManager = new AccountManager(undefined, createStorage(now));
@@ -5273,6 +5530,40 @@ describe("runtime rotation proxy", () => {
 			clearSpy.mockRestore();
 			flushSpy.mockRestore();
 		}
+	});
+
+	it("re-evaluates the runtime policy for the manager a stale-state reload adopts", async () => {
+		const now = Date.now();
+		const wedge = (storage: AccountStorageV3) => {
+			for (const account of storage.accounts) {
+				account.coolingDownUntil = now + 60_000;
+				account.cooldownReason = "server-error";
+				account.rateLimitResetTimes = { codex: now + 60_000 };
+			}
+			return storage;
+		};
+		const staleManager = new AccountManager(undefined, wedge(createStorage(now, 2)));
+		// The reload reorders the pool, so index-keyed policy entries must be rebuilt.
+		const reloadedStorage = wedge(createStorage(now, 2));
+		reloadedStorage.accounts.reverse();
+		const reloadedManager = new AccountManager(undefined, reloadedStorage);
+		vi.spyOn(reloadedManager, "flushPendingSave").mockResolvedValue();
+		vi.spyOn(AccountManager, "loadFromDisk").mockResolvedValueOnce(reloadedManager);
+		const evaluate = runtimePolicy.evaluateRuntimePolicy;
+		const policySpy = vi
+			.spyOn(runtimePolicy, "evaluateRuntimePolicy")
+			.mockImplementation((input) => evaluate(input));
+		const { fetchImpl } = createRecordingFetch(() => textEventStream());
+		const proxy = await startProxy({ accountManager: staleManager, fetchImpl });
+
+		const response = await postResponses(proxy, { model: "gpt-5-codex" });
+		await response.text();
+
+		expect(response.status).toBe(HTTP_STATUS.OK);
+		expect(policySpy.mock.calls.map(([input]) => input.accounts.map((account) => account.accountId))).toEqual([
+			["acc_1", "acc_2"],
+			["acc_2", "acc_1"],
+		]);
 	});
 
 	it("does not attempt stale-runtime recovery when accounts are policy-blocked (issue #606)", async () => {

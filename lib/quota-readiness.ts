@@ -7,7 +7,7 @@ import type { AccountMetadataV3 } from "./storage.js";
 
 export type QuotaCacheAccountRef = Pick<AccountMetadataV3, "accountId" | "email" | "recordId" | "workspaces" | "currentWorkspaceIndex"> & Partial<Pick<AccountMetadataV3, "refreshToken" | "addedAt" | "accessToken" | "codexCliMirror">>;
 
-type QuotaWindowLike = Pick<QuotaCacheWindow, "usedPercent" | "resetAtMs" | "windowMinutes">;
+type QuotaWindowLike = Pick<QuotaCacheWindow, "usedPercent" | "resetAtMs" | "windowMinutes" | "usageObservedAt">;
 
 export function normalizeQuotaAccountId(value: string | undefined): string | null {
 	const trimmed = value?.trim();
@@ -94,7 +94,7 @@ export function quotaUsedPercentIsExhausted(
 	);
 }
 
-function quotaWindowIsExhausted(
+export function quotaWindowIsExhausted(
 	window: QuotaWindowLike | undefined,
 	now = Date.now(),
 	updatedAt?: number,
@@ -102,6 +102,9 @@ function quotaWindowIsExhausted(
 	if (typeof window?.resetAtMs === "number" && now >= window.resetAtMs) {
 		return false;
 	}
+	const observedAt = window?.usageObservedAt ?? updatedAt;
+	if (typeof observedAt === "number" && Number.isFinite(observedAt) &&
+		now >= observedAt + RATE_LIMIT_CACHE_TTL_MS) return false;
 	// quota-forecast-02: a window can be 100% used with NO resetAtMs. Without a
 	// staleness escape that reads as "exhausted forever". When we know when the
 	// snapshot was taken (updatedAt) and the window length (windowMinutes),
@@ -109,10 +112,10 @@ function quotaWindowIsExhausted(
 	// snapshot, the window must have rolled over, so stop treating it as exhausted.
 	if (
 		typeof window?.resetAtMs !== "number" &&
-		typeof updatedAt === "number" &&
+		typeof observedAt === "number" &&
 		typeof window?.windowMinutes === "number" &&
 		window.windowMinutes > 0 &&
-		now >= updatedAt + window.windowMinutes * 60_000
+		now >= observedAt + window.windowMinutes * 60_000
 	) {
 		return false;
 	}
