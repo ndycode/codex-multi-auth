@@ -197,6 +197,29 @@ it.each(["stream frame","response headers"] as const)("holds a min-remaining flo
  expect(calls.filter(call=>call.url.endsWith("/responses"))).toHaveLength(1);
 });
 
+it.each(["stream frame","response headers"] as const)("benches a min-remaining floor crossed during a response with fresh permission (%s)", async transport => {
+ let now=Date.now()-10*60_000;
+ vi.spyOn(Date,"now").mockImplementation(()=>now);
+ const manager=new AccountManager(undefined,createStorage(now,1));
+ const evaluate=runtimePolicy.evaluateRuntimePolicy;
+ vi.spyOn(runtimePolicy,"evaluateRuntimePolicy").mockImplementation(async input=>({...(await evaluate(input)),quotaFloorByAccount:{0:{primary:10}}}));
+ // The cached reading is healthy; only the response reveals the crossing.
+ const quota=()=>({updatedAt:now,status:200,model:"chat-fixture",ordinaryUsageAllowed:true,ordinaryUsageCheckedAt:now,primary:{usedPercent:20,resetAtMs:now+3600000},secondary:{}});
+ const completed='data: {"type":"response.completed","response":{}}\n\n';
+ const frame=`data: ${JSON.stringify({type:"codex.rate_limits",rate_limits:{primary:{used_percent:95,reset_at:Math.floor(now/1000)+3600}}})}\n\n${completed}`;
+ const {calls,fetchImpl}=createRecordingFetch(call=>call.url.includes("/models")?Response.json({models:[{slug:"chat-fixture"},{slug:"chat-fixture-alt"}]})
+  :transport==="stream frame"?textEventStream(frame):textEventStream(completed,{"x-codex-primary-used-percent":"95","x-codex-primary-reset-after-seconds":"3600"}));
+ const proxy=await startProxy({accountManager:manager,fetchImpl,options:{nativeOpenai:true,forcedAccountIndex:0,now:()=>now,quotaRemainingPercentThreshold:undefined,readSubscriptionQuota:async()=>({byAccountId:{acc_1:quota()},byEmail:{}})}});
+ const send=async(model="chat-fixture")=>{const response=await postResponsesWithHttp(proxy,{model,input:"synthetic",stream:true});return response.status;};
+ expect(await send()).toBe(200);
+ expect(calls.filter(call=>call.url.endsWith("/responses"))).toHaveLength(1);
+ // The streamed crossing benches the account despite the fresh permission...
+ expect(quotaResetTime(manager.getAccountByIndex(0)!,getModelFamily("chat-fixture"))).toBeGreaterThan(now);
+ // ...and the next request does not spend the reserve.
+ expect(await send("chat-fixture-alt")).toBe(503);
+ expect(calls.filter(call=>call.url.endsWith("/responses"))).toHaveLength(1);
+});
+
 it("applies a per-account floor from cached quota before the first response observation", async () => {
  const now = Date.now();
  const manager = new AccountManager(undefined, createStorage(now, 1));

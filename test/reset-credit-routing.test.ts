@@ -92,8 +92,13 @@ it('vetoes reset credit spending when an organization scope still holds measured
 });
 it('does not treat an authoritative partial denial as floor-held capacity', async () => {
  const f=fixture();f.account.lastRateLimitReason='quota';f.account.rateLimitResetTimes={codex:Date.now()+90000};
- await recoverResetQuota({...f.args,quotaForScope:()=>({...f.args.quotaForScope(),ordinaryUsageAllowed:false,primary:{}}),holdsQuotaFloor:vi.fn(()=>true)});
+ await recoverResetQuota({...f.args,quotaForScope:()=>({...f.args.quotaForScope(),ordinaryUsageAllowed:false,ordinaryUsageCheckedAt:950,primary:{}}),holdsQuotaFloor:vi.fn(()=>true)});
  expect(f.service.automatic).toHaveBeenCalled();
+});
+it('keeps the floor veto when the native denial is older than the evidence window', async () => {
+ const f=fixture();f.account.lastRateLimitReason='quota';f.account.rateLimitResetTimes={codex:Date.now()+90000};
+ await recoverResetQuota({...f.args,now:()=>61_000,quotaForScope:()=>({...f.args.quotaForScope(),ordinaryUsageAllowed:false,ordinaryUsageCheckedAt:950,primary:{}}),holdsQuotaFloor:vi.fn(()=>true)});
+ expect(f.service.automatic).not.toHaveBeenCalled();
 });
 it('keeps the floor veto when a fresh read grants permission with quota left', async () => {
  const f=fixture();f.account.lastRateLimitReason='quota';f.account.rateLimitResetTimes={codex:Date.now()+90000};

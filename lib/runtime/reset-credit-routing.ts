@@ -51,7 +51,10 @@ export async function recoverResetQuota(options:{
  };
  const floorHeldCapacity = candidates.some(({account,scope}) => {
   const quota=options.quotaForScope(account,scope);
-  const authoritativeDenial = quota?.ordinaryUsageAllowed === false;
+  // A denial counts only within the same 60s window as other native evidence.
+  const deniedAt = quota?.ordinaryUsageAllowed === false ? quota.ordinaryUsageCheckedAt ?? quota.updatedAt : undefined;
+  const authoritativeDenial = deniedAt !== undefined && Number.isFinite(deniedAt) &&
+   deniedAt <= options.now() && options.now() - deniedAt <= 60000;
   return options.holdsQuotaFloor?.(account,scope)===true &&
    quota!==undefined&&quota!==null&&
    !authoritativeDenial&&

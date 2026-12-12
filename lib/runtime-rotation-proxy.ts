@@ -3231,15 +3231,13 @@ async function handleRequestInner(
             const selectedScopeId = selectedScope?.id ?? workspaceModelScopes(selected).find(scope=>scope.routable)?.id;
             const selectedWorkspaceId = selectedScope?.accountId ?? selectedQuotaWorkspace(selected);
 			const selectedQuota = selectedScope ? quotaForScope(selected, selectedScope) : undefined;
-            if (selectedQuota && selectedScope && quotaFloorOverrideFor(selected) !== undefined) {
-                const ordinaryKey = buildOrdinaryQuotaKey(selected, selectedScope.accountId);
-                const previousOrdinary = state.preemptiveQuotaScheduler.getSnapshot(ordinaryKey);
-                if (!previousOrdinary || selectedQuota.updatedAt > previousOrdinary.updatedAt) {
+			// The scheduler merges each window by its own reading time, so an older
+			// frame can still contribute a newer weekly reading.
+			if (selectedQuota && selectedScope && quotaFloorOverrideFor(selected) !== undefined) {
 				state.preemptiveQuotaScheduler.updateOrdinaryQuota(
-                    ordinaryKey,
+					buildOrdinaryQuotaKey(selected, selectedScope.accountId),
 					selectedQuota,
 				);
-                }
 			}
 			const nativePermission = selectedScope && hasFreshOrdinaryUsagePermission(selectedQuota,state.now());
 			const preemptiveDeferral = getQuotaDeferral(selected, selectionQuotaScheduleKey, selectedScope?.accountId);
