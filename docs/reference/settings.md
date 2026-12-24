@@ -174,7 +174,7 @@ settings/env-only — the only interactive control is the on/off toggle):
 | Key | Default | Effect |
 | --- | --- | --- |
 | `codexRuntimeRotationProxy` | `true` | Enable the default-on localhost Responses proxy for forwarded official Codex CLI/app sessions |
-| `schedulingStrategy` | `hybrid` | `hybrid` spreads load across available accounts; `sequential` (drain-first) keeps one active account until exhausted, then advances |
+| `schedulingStrategy` | `hybrid` | `hybrid` scores available accounts. `sequential` keeps one active account until exhausted. `proportional` splits requests by account weight. |
 | `routingMutex` | `legacy` | `legacy` (default) or `enabled` to serialize account selection **within a single process** |
 | `pidOffsetEnabled` | `true` | Bias parallel processes toward different accounts under high concurrency (no-op for single-account pools; pin + health still win) |
 | `minRotationIntervalMs` | `60000` | Minimum bias window toward the last-served account before free hybrid switch (`0` disables) |
@@ -261,7 +261,7 @@ Common operator overrides (aligned with
 - `CODEX_AUTH_TOKEN_INVALIDATION_COOLDOWN_MS` — default `300000`
 - `CODEX_AUTH_PID_OFFSET_ENABLED` — default on; `0` disables per-process selection bias
 - `CODEX_AUTH_ROUTING_MUTEX` — `legacy` (default) or `enabled`
-- `CODEX_AUTH_SCHEDULING_STRATEGY` — `hybrid` (default) or `sequential`
+- `CODEX_AUTH_SCHEDULING_STRATEGY` accepts `hybrid` (default), `sequential`, or `proportional`.
 - `CODEX_AUTH_BACKGROUND_RESPONSES` — enable the stateful background Responses path
 - `CODEX_AUTH_NO_BROWSER` — `1` suppresses browser launch for automation/headless
 

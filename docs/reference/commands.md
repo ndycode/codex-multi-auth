@@ -377,7 +377,7 @@ codex-multi-auth account policy list [--json]
 - `pause`/`drain` are enforced by `evaluateRuntimePolicy`: blocked accounts are
   skipped by hybrid selection and rotation. A manual pin can still target them;
   they surface as unavailable when selection would choose them.
-- `weight` (0–10, default 1) adds a small score boost in hybrid selection.
+- `weight` (0 to 10, default 1) adjusts the hybrid score or sets the relative share in proportional scheduling. Decimals are accepted. See [proportional scheduling](../configuration.md#proportional-scheduling).
 - `priority` (0–9) is configured routing policy, not a unique ranking — multiple
   accounts can share a tier, lower tiers are tried first within the applicable
   privacy pool, and tier 0 is reserved for subscriptions (API/ZDR credentials

@@ -1,4 +1,5 @@
 import type { WebSocketDisconnectDiagnostic, WebSocketUpgradeRejectionDiagnostic } from "./responses-websocket.js";
+import { SchedulingStrategySchema, type SchedulingStrategy } from "../schemas.js";
 import { withNativeBindingLock } from "./native-binding-lock.js";
 import { isRecord } from "../utils.js";
 import { hasNativeProviderConfig, rewriteNativeProviderConfig, restoreNativeProviderConfig } from "./native-provider-config.js";
@@ -100,7 +101,7 @@ export interface AppBindRouterStatus {
 	websocketActiveConnections?: number | null;
 	websocketCapacityReclaims?: number | null;
 	lastWebsocketUpgradeRejection?: WebSocketUpgradeRejectionDiagnostic | null;
-	schedulingStrategy?: "hybrid" | "sequential";
+	schedulingStrategy?: SchedulingStrategy;
 	state: string | null;
 	pid: number | null;
 	startedAt?: number | null;
@@ -498,8 +499,7 @@ async function readRouterStatus(path: string): Promise<AppBindRouterStatus | nul
 		websocketActiveConnections: readWebsocketCounter(record.websocketActiveConnections, 64),
 		websocketCapacityReclaims: readWebsocketCounter(record.websocketCapacityReclaims),
 		lastWebsocketUpgradeRejection: readWebsocketUpgradeRejection(record.lastWebsocketUpgradeRejection),
-		schedulingStrategy: record.schedulingStrategy === "hybrid" || record.schedulingStrategy === "sequential"
-			? record.schedulingStrategy : undefined,
+		schedulingStrategy: SchedulingStrategySchema.safeParse(record.schedulingStrategy).data,
 		state: readString(record, "state"),
 		pid: readNumber(record, "pid"),
 		startedAt: readNumber(record, "startedAt"),

@@ -294,7 +294,8 @@
           "type": "string",
           "enum": [
             "hybrid",
-            "sequential"
+            "sequential",
+            "proportional"
           ]
         }
       },

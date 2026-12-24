@@ -2,7 +2,47 @@ import { compareSubscriptionQuota, usesSubscriptionReserve, type SubscriptionQuo
 import { AUTH_INVALIDATION_MARKER, type AccountManager, type ManagedAccount } from "../accounts.js";
 import type { ModelFamily } from "../prompts/codex.js";
 import type { RuntimePolicyDecision } from "../policy/runtime-policy.js";
+import type { SchedulingStrategy } from "../schemas.js";
 import type { SessionAffinityStore } from "../session-affinity.js";
+
+export class ProportionalAccountScheduler {
+	private readonly credits = new Map<string | number, { weight: number; balance: number }>();
+
+	select(
+		candidates: ManagedAccount[],
+		inventory: ManagedAccount[],
+		weightByAccount: Readonly<Record<number, number>> | undefined,
+	): ManagedAccount | null {
+		const keyFor = (account: ManagedAccount) => account.recordId ?? account.index;
+		const inventoryKeys = new Set(inventory.map(keyFor));
+		for (const key of this.credits.keys()) {
+			if (!inventoryKeys.has(key)) this.credits.delete(key);
+		}
+
+		const candidatesWithWeights = candidates.map(account => ({
+			account,
+			weight: weightByAccount?.[account.index] ?? 1,
+		}));
+		const totalWeight = candidatesWithWeights.reduce((total, { weight }) => total + weight, 0);
+		let winner: { account: ManagedAccount; credit: { balance: number } } | null = null;
+		for (const { account, weight } of candidatesWithWeights) {
+			const key = keyFor(account);
+			let credit = this.credits.get(key);
+			if (!credit || credit.weight !== weight) {
+				credit = { weight, balance: 0 };
+				this.credits.set(key, credit);
+			}
+			if (weight === 0 && totalWeight > 0) continue;
+			credit.balance += totalWeight > 0 ? weight / totalWeight : 1 / candidates.length;
+			if (!winner || credit.balance > winner.credit.balance) winner = { account, credit };
+		}
+		if (!winner) return null;
+		winner.credit.balance -= 1;
+		return winner.account;
+	}
+}
+
+export type AccountSelectionStrategy = Exclude<SchedulingStrategy, "proportional"> | ProportionalAccountScheduler;
 
 /**
  * Whether a runtime skip reason is a cooldown, the one blocker a pinned
@@ -157,7 +197,7 @@ export function chooseAccount(params: {
 	skipReasons?: Map<number, string>;
 	stickyBoostByAccount?: Record<number, number>;
 	pidOffsetEnabled?: boolean;
-	schedulingStrategy?: "hybrid" | "sequential";
+	schedulingStrategy?: AccountSelectionStrategy;
 	/** Internal recursive-pass snapshot; selection is synchronous, so one copy is consistent. */
 	accountSnapshot?: ManagedAccount[];
 	/**
@@ -198,7 +238,7 @@ export function chooseAccount(params: {
 		skipReasons,
 		stickyBoostByAccount,
 		pidOffsetEnabled,
-		schedulingStrategy,
+		schedulingStrategy = "hybrid",
 		allowPinnedCooldown,
 	} = params;
 
@@ -215,35 +255,47 @@ export function chooseAccount(params: {
   if (selected) return selected;
  }
 
-	if (pinnedIndex === null && policy?.priorityByAccount) {
-		const priorities = policy.priorityByAccount;
+	const eligiblePriorityTier = () => {
+		const priorities = policy?.priorityByAccount;
 		let candidates = getAccountSnapshot().filter(account => {
-			if (account.enabled === false || attemptedIndexes.has(account.index) || policy.blockedAccountIndexes.has(account.index)) return false;
+			if (account.enabled === false || attemptedIndexes.has(account.index) || policy?.blockedAccountIndexes.has(account.index)) return false;
 			const reason = accountManager.getAccountRuntimeSkipReason(account.index, family, model);
 			if (reason) skipReasons?.set(account.index, reason);
 			return !reason;
 		});
+		if (quotaByAccount) {
+			const usable = candidates.filter(account => !quotaByAccount[account.index]?.exhausted);
+			const nonReserve = usable.filter(account => !usesSubscriptionReserve(quotaByAccount[account.index]));
+			candidates = nonReserve.length ? nonReserve : usable;
+		}
+		const tier = Math.min(...candidates.map(account => priorities?.[account.index] ?? 1));
+		return candidates.filter(account => (priorities?.[account.index] ?? 1) === tier);
+	};
+
+	if (pinnedIndex === null && typeof schedulingStrategy !== "string") {
+		const selected = schedulingStrategy.select(eligiblePriorityTier(), getAccountSnapshot(), policy?.weightByAccount);
+		const live = selected && accountManager.getAccountByIndex(selected.index);
+		if (live) accountManager.markSwitched(live, "rotation", family);
+		return live;
+	}
+
+	if (pinnedIndex === null && policy?.priorityByAccount) {
+		const priorities = policy.priorityByAccount;
+		const candidates = eligiblePriorityTier();
 		if (!candidates.length) return null;
-  if (quotaByAccount) {
-   const usable = candidates.filter(a => !quotaByAccount[a.index]?.exhausted);
-   if (!usable.length) return null;
-   const nonReserve = usable.filter(a => !usesSubscriptionReserve(quotaByAccount[a.index]));
-   candidates = nonReserve.length ? nonReserve : usable;
-  }
-		const tier = Math.min(...candidates.map(a => priorities[a.index] ?? 1));
-		const tierIndexes = new Set(candidates.filter(a => (priorities[a.index] ?? 1) === tier).map(a => a.index));
+		const tierIndexes = new Set(candidates.map(account => account.index));
 		// Runtime policy fills default priority 1 even without a configured order.
 		const useSavedOrder = schedulingStrategy === "sequential" &&
 			Object.values(priorities).some(priority => priority !== 1);
 		let preferred = useSavedOrder
-			? candidates.find(account => tierIndexes.has(account.index))?.index
+			? candidates[0]?.index
 			: params.preferredIndex;
   if (quotaByAccount && schedulingStrategy !== "sequential") {
    // Rank only measured accounts: "no data" compares equal to everything, which
    // is not transitive and would make the winner depend on storage order.
    const ranked = candidates.flatMap(a=>{
     const quota=quotaByAccount[a.index];
-    return tierIndexes.has(a.index) && quota ? [{account:a,quota}] : [];
+    return quota ? [{account:a,quota}] : [];
    }).sort((a,b)=>compareSubscriptionQuota(a.quota,b.quota)).map(entry=>entry.account);
    const best=ranked[0];
    const bestQuota=best && quotaByAccount[best.index];

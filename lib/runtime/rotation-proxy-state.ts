@@ -21,6 +21,8 @@ import {
 } from "./runtime-observability.js";
 import type { RuntimeRotationProxyStatus } from "./rotation-server-types.js";
 import type { SessionAffinityStore } from "../session-affinity.js";
+import type { SchedulingStrategy } from "../schemas.js";
+import { ProportionalAccountScheduler, type AccountSelectionStrategy } from "./rotation-account-selection.js";
 import { redirectRuntimeRefreshCommits, waitForRuntimeRefreshCommits } from "./rotation-token-refresh.js";
 
 /**
@@ -38,7 +40,7 @@ export interface RotationProxyStateInit {
 	catalogAccount?: { email: string; accountId: string; };
 	activeAccountManager: AccountManager;
 	routingMutexMode: "enabled" | "legacy";
-	schedulingStrategy: "hybrid" | "sequential";
+	schedulingStrategy: SchedulingStrategy;
 	fetchImpl: typeof fetch;
 	/**
 	 * The embedder's configured fetcher, captured before `state.fetchImpl` is
@@ -90,6 +92,7 @@ export interface RotationProxyStateInit {
  * @internal
  */
 export interface RotationProxyState extends RotationProxyStateInit {
+	readonly accountSelectionStrategy: AccountSelectionStrategy;
 	readonly knownAccountManagers: Set<AccountManager>;
 	readonly status: RuntimeRotationProxyStatus;
 	modelCatalog?: AccountModelCatalog;
@@ -201,6 +204,9 @@ export function createRotationProxyState(
 ): RotationProxyState {
 	return {
 		...init,
+		accountSelectionStrategy: init.schedulingStrategy === "proportional"
+			? new ProportionalAccountScheduler()
+			: init.schedulingStrategy,
 		knownAccountManagers: new Set<AccountManager>([init.activeAccountManager]),
 		status: {
 			startedAt: init.now(),

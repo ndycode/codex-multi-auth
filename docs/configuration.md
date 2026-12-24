@@ -103,7 +103,7 @@ These are safe for most operators and cover the common day-to-day adjustments.
 | `CODEX_AUTH_FETCH_TIMEOUT_MS=<ms>` | HTTP request timeout (default `60000`, min `1000`) |
 | `CODEX_AUTH_STREAM_STALL_TIMEOUT_MS=<ms>` | Stream stall timeout (default `45000`, min `1000`) |
 | `CODEX_AUTH_RUNTIME_PROXY_MAX_REQUEST_BODY_MIB=<MiB>` | Local proxy request-body limit (default `64`, range `1`–`512`) |
-| `CODEX_AUTH_SCHEDULING_STRATEGY=hybrid\|sequential` | Account scheduling strategy (default `hybrid`); see [Sequential / drain-first scheduling](#sequential--drain-first-scheduling) |
+| `CODEX_AUTH_SCHEDULING_STRATEGY=hybrid\|sequential\|proportional` | Account scheduling strategy (default `hybrid`). See [account scheduling](#account-scheduling). |
 | `CODEX_AUTH_MIN_ROTATION_INTERVAL_MS=<ms>` | Minimum time between global account switches (default `60000`; `0` disables the last-served bias) |
 | `CODEX_AUTH_TOKEN_INVALIDATION_COOLDOWN_MS=<ms>` | Cooldown after an explicit upstream token revocation (default `300000`) |
 | `CODEX_AUTH_PID_OFFSET_ENABLED=0/1` | Per-process account-selection bias for parallel agents (default on) |
@@ -217,18 +217,35 @@ The setting accepts whole MiB from 1 to 512; one MiB is 1,048,576 bytes. The env
 
 This limits local HTTP request bodies (including decoded compressed bodies) and WebSocket messages. Larger limits can significantly increase peak memory consumption, especially with concurrent requests; keep 64 MiB unless needed. This setting does not change the upstream provider's payload, context, quota, or access limits.
 
-### Sequential / drain-first scheduling
+### Account scheduling
 
 `schedulingStrategy` controls how the proxy picks an account for each request:
 
 - `hybrid` (default) spreads load across all available accounts using a weighted health/token/freshness score. Both accounts tend to consume quota at a similar pace.
 - `sequential` (drain-first) uses accounts one at a time. Runtime policy assigns every account priority `1` by default, so a priority map is normally present even without user configuration. When all priorities are `1`, the active cursor stays on its healthy account until it is unavailable, then scans forward and wraps the pool. Quota reset timing does not override that cursor.
+- `proportional` splits requests among eligible accounts by account weight.
+
+#### Sequential / drain-first scheduling
 
 Setting at least one account priority to a value other than `1` enables saved list order within the lowest eligible priority tier in sequential mode. Quota reset timing and active-account preference do not reorder that tier. An earlier configured account regains preference when it becomes eligible again. For example, priorities `0, 0, 1` use the first eligible priority-0 account in saved order before falling back to priority 1.
 
 Sequential routing still respects model eligibility, disabled workspaces/accounts, policy blocks, rate limits, cooldowns, circuit breakers, exhausted quota, and the subscription reserve. With customized priorities, it falls back through saved order and subsequent priority tiers when an account is unavailable.
 
 In `sequential` mode a manual pin (`codex-multi-auth switch <index>`) still takes precedence and is never overridden. Sequential mode intentionally ignores per-session affinity: every conversation follows the configured order or active cursor, regardless of which account originally handled it. Enable it with `schedulingStrategy: "sequential"` in settings or `CODEX_AUTH_SCHEDULING_STRATEGY=sequential` for a per-process trial.
+
+#### Proportional scheduling
+
+Set `schedulingStrategy` to `"proportional"` in `pluginConfig`, or launch the proxy with `CODEX_AUTH_SCHEDULING_STRATEGY=proportional`. Restart a running proxy to apply the setting. Use `account weight` to set each account's relative share. For a 25%, 65%, and 10% split, run the following commands.
+
+```bash
+codex-multi-auth account weight 1 2.5
+codex-multi-auth account weight 2 6.5
+codex-multi-auth account weight 3 1
+```
+
+Weights accept decimals from 0 to 10 and default to 1. The proxy divides each weight by the sum of weights in the eligible priority tier. Two weights of 2.5 and 6.5 target about 28% and 72%. A zero-weight account gets a turn only if every eligible account in its tier has weight 0. In that case the proxy gives each eligible account an equal share.
+
+Manual pins, priority tiers, quota reserves and floors, health checks, rate limits, and policy blocks take precedence. Proportional mode ignores session affinity and hybrid score boosts. Each proxy keeps its own schedule, so shares settle over repeated requests with stable eligibility. Retries and changes in availability can shift the observed split.
 
 ### Many parallel agents / high concurrency
 

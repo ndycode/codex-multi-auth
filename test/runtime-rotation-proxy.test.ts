@@ -6311,6 +6311,45 @@ describe("routing mutex serializes selection + cursor commit (issue #14 / L4)", 
 	});
 });
 
+describe("proportional runtime routing (issue #813)", () => {
+	it.each(["legacy", "enabled"])("routes a same-session workload by weight with the %s mutex", async mutex => {
+		vi.stubEnv("CODEX_AUTH_SCHEDULING_STRATEGY", "proportional");
+		vi.stubEnv("CODEX_AUTH_ROUTING_MUTEX", mutex);
+		onTestFinished(() => { vi.unstubAllEnvs(); });
+		const { getAccountPolicyKey, upsertAccountPolicy } = await import("../lib/account-policy.js");
+		const accounts = createStorage(Date.now(), 2);
+		const policyState = await runtimePolicy.loadRuntimePolicyState();
+		const policies = { ...policyState.accountPolicies, accounts: {} };
+		const weights = [2.5, 6.5];
+		accounts.accounts.forEach((account, index) => {
+			upsertAccountPolicy(policies, getAccountPolicyKey(account, index), policy => {
+				policy.weight = weights[index] ?? 1;
+			});
+		});
+		vi.spyOn(runtimePolicy, "loadRuntimePolicyState").mockResolvedValue({
+			...policyState,
+			accountPolicies: policies,
+		});
+		const accountManager = new AccountManager(undefined, accounts);
+		const { calls, fetchImpl } = createRecordingFetch(() => textEventStream("data: forwarded\n\n"));
+		const proxy = await startProxy({ accountManager, fetchImpl });
+		expect(proxy.getStatus().schedulingStrategy).toBe("proportional");
+		for (let index = 0; index < 18; index++) {
+			const response = await postResponses(proxy, {
+				model: "gpt-5-codex",
+				input: "test",
+				stream: true,
+			}, "/responses", { session_id: "same-session" });
+			expect(response.status).toBe(200);
+			await response.text();
+		}
+		const credentials = calls.map(call => call.headers.get("authorization"));
+		expect(credentials).toHaveLength(18);
+		expect(credentials.filter(value => value === "Bearer access-1")).toHaveLength(5);
+		expect(credentials.filter(value => value === "Bearer access-2")).toHaveLength(13);
+	});
+});
+
 describe("sequential mode survives the routing-mutex path (issue #509)", () => {
 	const prevMutex = process.env.CODEX_AUTH_ROUTING_MUTEX;
 	const prevStrategy = process.env.CODEX_AUTH_SCHEDULING_STRATEGY;

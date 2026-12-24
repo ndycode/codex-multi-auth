@@ -3038,7 +3038,7 @@ async function handleRequestInner(
 					skipReasons: accountSkipReasons,
 					stickyBoostByAccount: rotationStickyBoost,
 					pidOffsetEnabled: state.pidOffsetEnabled,
-					schedulingStrategy: state.schedulingStrategy,
+					schedulingStrategy: state.accountSelectionStrategy,
 					// A shared network cooldown is not evidence that the pinned
 					// credentials cannot serve independent concurrent work. Let each
 					// new request try; its own retries remain bounded and backed off.

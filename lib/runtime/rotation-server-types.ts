@@ -4,6 +4,7 @@ import type { ApiRouteCredential } from "../api-route-store.js";
 import type { AccountStorageV3 } from "../storage.js";
 import type { AccountManager } from "../accounts.js";
 import type { ModelFamily } from "../prompts/codex.js";
+import type { SchedulingStrategy } from "../schemas.js";
 
 export interface RuntimeRotationProxyServer {
 	host: string;
@@ -21,7 +22,7 @@ export interface RuntimeRotationProxyServer {
 }
 
 export interface RuntimeRotationProxyStatus {
-	schedulingStrategy?: "hybrid" | "sequential";
+	schedulingStrategy?: SchedulingStrategy;
 	streamQuotaUpdates?: number;
 	lastStreamQuotaUpdateAt?: number;
  websocketConnections?: number;

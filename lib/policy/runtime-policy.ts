@@ -58,6 +58,7 @@ export interface RuntimePolicyDecision {
 	blockedAccountIndexes: Set<number>;
 	blockedAccountReasons?: Record<number, string>;
 	scoreBoostByAccount: Record<number, number>;
+	weightByAccount?: Record<number, number>;
 	priorityByAccount?: Record<number, number>;
 	emergencyAccountIndexes?: Set<number>;
 	/**
@@ -212,6 +213,7 @@ export async function evaluateRuntimePolicy(input: {
 	const scoreBoostByAccount: Record<number, number> = {};
 	const priorityByAccount: Record<number, number> = {};
 	const emergencyAccountIndexes = new Set<number>();
+	let weightByAccount: Record<number, number> | undefined;
 	let quotaFloorByAccount: Record<number, QuotaThresholdOverride> | undefined;
 	const profile = input.state.project.profile;
 
@@ -295,6 +297,7 @@ export async function evaluateRuntimePolicy(input: {
 		}
 		if (accountPolicy) {
 			boost += (accountPolicy.weight - 1) * 2;
+			(weightByAccount ??= {})[account.index] = accountPolicy.weight;
 		}
 		if (
 			accountPolicy &&
@@ -355,6 +358,7 @@ export async function evaluateRuntimePolicy(input: {
 		blockedAccountIndexes,
 		blockedAccountReasons,
 		scoreBoostByAccount,
+		weightByAccount,
 		priorityByAccount,
 		emergencyAccountIndexes,
 		quotaFloorByAccount,

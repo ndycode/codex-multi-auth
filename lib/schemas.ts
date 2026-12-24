@@ -22,6 +22,9 @@ function schemaLog(): ScopedLogger | null {
 // Plugin Configuration Schema
 // ============================================================================
 
+export const SchedulingStrategySchema = z.enum(["hybrid", "sequential", "proportional"]);
+export type SchedulingStrategy = z.infer<typeof SchedulingStrategySchema>;
+
 export const PluginConfigSchema = z.object({
 	locale: z.enum(["auto", "en", "zh"]).optional(),
 	codexMode: z.boolean().optional(),
@@ -90,7 +93,7 @@ export const PluginConfigSchema = z.object({
 		.record(z.string(), z.number().positive())
 		.optional(),
 	routingMutex: z.enum(["enabled", "legacy"]).optional(),
-	schedulingStrategy: z.enum(["hybrid", "sequential"]).optional(),
+	schedulingStrategy: SchedulingStrategySchema.optional(),
 });
 
 export type PluginConfigFromSchema = z.infer<typeof PluginConfigSchema>;

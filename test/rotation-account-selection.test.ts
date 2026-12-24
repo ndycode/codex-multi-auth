@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AccountManager } from "../lib/accounts.js";
 import type { RuntimePolicyDecision } from "../lib/policy/runtime-policy.js";
-import { chooseAccount } from "../lib/runtime/rotation-account-selection.js";
+import { chooseAccount, ProportionalAccountScheduler } from "../lib/runtime/rotation-account-selection.js";
 import { SessionAffinityStore } from "../lib/session-affinity.js";
 import type { AccountMetadataV3, AccountStorageV3 } from "../lib/storage.js";
 
@@ -558,6 +558,71 @@ describe("sequential order within priority tiers", () => {
 		const params = { ...baseParams(accountManager), policy, preferredIndex: 0, schedulingStrategy: "sequential" as const };
 		expect(chooseAccount(params)?.index).toBe(1);
 		expect(chooseAccount({ ...params, pinnedIndex: 2 })?.index).toBe(2);
+	});
+});
+
+describe("proportional scheduling", () => {
+	it("renormalizes when accounts are limited and resumes their share when they return", () => {
+		const accountManager = manager(3, {
+			1: { coolingDownUntil: NOW + 60_000, cooldownReason: "network-error" },
+		});
+		const params = {
+			...baseParams(accountManager),
+			schedulingStrategy: new ProportionalAccountScheduler(),
+			policy: { ...policyWith(), weightByAccount: { 0: 2.5, 1: 6.5, 2: 1 } },
+		};
+		const select = (requests: number) => Array.from({ length: requests }, () => chooseAccount(params)?.index);
+		expect(select(7).sort()).toEqual([0, 0, 0, 0, 0, 2, 2]);
+		const recovered = accountManager.getAccountByIndex(1);
+		if (!recovered) throw new Error("Expected the cooled account");
+		recovered.coolingDownUntil = undefined;
+		expect(select(20).sort()).toEqual([
+			...Array(5).fill(0), ...Array(13).fill(1), ...Array(2).fill(2),
+		]);
+	});
+
+	it("gives pins, priority, policy blocks and quota precedence over weights", () => {
+		const accountManager = manager(4);
+		const quota = (remainingPercent: number) => ({
+			plan: "subscription" as const,
+			remainingPercent,
+			resetAtMs: NOW + 60_000,
+			urgency: null,
+			exhausted: remainingPercent === 0,
+			observedAt: NOW,
+		});
+		const policy = {
+			...policyWith([3]),
+			priorityByAccount: { 0: 1, 1: 0, 2: 0, 3: 0 },
+			weightByAccount: { 0: 1, 1: 10, 2: 10, 3: 10 },
+		};
+		const params = {
+			...baseParams(accountManager),
+			schedulingStrategy: new ProportionalAccountScheduler(),
+			policy,
+			preferredIndex: 0,
+		};
+		const select = (overrides: Partial<Parameters<typeof chooseAccount>[0]> = {}) =>
+			chooseAccount({ ...params, ...overrides })?.index;
+		expect(select()).toBe(1);
+		expect(select({ pinnedIndex: 0 })).toBe(0);
+		expect(select({ fallbackPinnedIndex: 0 })).toBe(0);
+		expect(select({ pinnedIndex: 3 })).toBeUndefined();
+		expect(select({
+			subscriptionQuotaByAccount: { 0: quota(100), 1: quota(0), 2: quota(5) },
+		})).toBe(0);
+	});
+
+	it("uses zero-weight accounts when the tier has no eligible positive weight", () => {
+		const accountManager = manager();
+		const params = {
+			...baseParams(accountManager),
+			schedulingStrategy: new ProportionalAccountScheduler(),
+			policy: { ...policyWith(), weightByAccount: { 1: 0, 2: 0 } },
+		};
+		expect([chooseAccount(params)?.index, chooseAccount(params)?.index]).toEqual([0, 0]);
+		const retry = { ...params, attemptedIndexes: new Set([0]) };
+		expect([chooseAccount(retry)?.index, chooseAccount(retry)?.index]).toEqual([1, 2]);
 	});
 });
 

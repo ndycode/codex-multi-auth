@@ -86,7 +86,7 @@ Used only for host plugin mode through the host runtime config file.
 
 | Field | Type | Default | Env override |
 | --- | --- | --- | --- |
-| `schedulingStrategy` | enum | `hybrid` | `CODEX_AUTH_SCHEDULING_STRATEGY` (`hybrid`\|`sequential`) |
+| `schedulingStrategy` | enum | `hybrid` | `CODEX_AUTH_SCHEDULING_STRATEGY` (`hybrid`\|`sequential`\|`proportional`) |
 | `retryAllAccountsRateLimited` | boolean | `false` | `CODEX_AUTH_RETRY_ALL_RATE_LIMITED` |
 | `retryAllAccountsMaxWaitMs` | number | `0` | `CODEX_AUTH_RETRY_ALL_MAX_WAIT_MS` (min `0`) |
 | `retryAllAccountsMaxRetries` | number | `0` | `CODEX_AUTH_RETRY_ALL_MAX_RETRIES` (min `0`) |
@@ -97,6 +97,8 @@ Used only for host plugin mode through the host runtime config file.
 | `routingMutex` | enum | `legacy` | `CODEX_AUTH_ROUTING_MUTEX` (`legacy`\|`enabled`) |
 
 `schedulingStrategy` picks how the runtime proxy selects an account per request. `hybrid` keeps the weighted health/token/freshness selection that spreads load across accounts. `sequential` (drain-first) sticks to one active account until it is fully exhausted, then advances; earlier accounts become eligible again as soon as their quota window recovers. A manual pin still wins, and sequential mode ignores per-session affinity.
+
+`proportional` uses smooth weighted round robin within the eligible priority tier. Each proxy tracks running balances by account record identity. Each eligible account gains its share of a turn, and the account with the largest balance spends a turn. Manual pins and admission gates still apply.
 
 `routingMutex` serializes account selection + cursor advance on the proxy hot path *within one process*. `"legacy"` (default) runs selection inline for historical performance; `"enabled"` takes a process-local reentrant async mutex around selection commits. It does nothing across separate processes — see [Concurrency and Windows notes](#concurrency-and-windows-notes).
 

@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach, beforeEach } from "vitest";
 import { DEFAULT_PLUGIN_CONFIG, getSchedulingStrategy } from "../lib/config.js";
+import { PluginConfigSchema } from "../lib/schemas.js";
 import type { PluginConfig } from "../lib/types.js";
 
 describe("schedulingStrategy config flag (issue #509)", () => {
@@ -44,6 +45,13 @@ describe("schedulingStrategy config flag (issue #509)", () => {
 			schedulingStrategy: "hybrid",
 		};
 		expect(getSchedulingStrategy(cfg)).toBe("sequential");
+	});
+
+	it("accepts proportional scheduling in settings and the environment", () => {
+		const config = PluginConfigSchema.parse({ schedulingStrategy: "proportional" });
+		expect(getSchedulingStrategy(config)).toBe("proportional");
+		process.env.CODEX_AUTH_SCHEDULING_STRATEGY = "proportional";
+		expect(getSchedulingStrategy({ schedulingStrategy: "hybrid" })).toBe("proportional");
 	});
 
 	it("env var CODEX_AUTH_SCHEDULING_STRATEGY=hybrid overrides config", () => {

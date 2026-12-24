@@ -512,8 +512,11 @@ export async function runStatusCommand(
 	const runtimeSnapshot = await deps.loadRuntimeObservabilitySnapshot?.() ?? null;
  const quotaPreferences = forecastQuotas.map(quota=>subscriptionQuotaPreference(quota,now));
  const automaticOrder = new Map<number,number>();
- if (appBindStatus?.nativeOpenai) {
-  const schedulingStrategy = appBindStatus.schedulingStrategy ?? getSchedulingStrategy(loadPluginConfig());
+ const schedulingStrategy = appBindStatus?.nativeOpenai
+  ? appBindStatus.schedulingStrategy ?? getSchedulingStrategy(loadPluginConfig())
+  : null;
+ const proportionalOrder = schedulingStrategy === "proportional" && typeof storage.pinnedAccountIndex !== "number";
+ if (appBindStatus?.nativeOpenai && !proportionalOrder) {
   let candidates=storage.accounts.map((account,index)=>({account,index,quota:quotaPreferences[index] ?? subscriptionQuotaPreference(null,now),tier:resolveAccountPolicy(accountPolicies, account, index)?.priority ?? 1}));
   const useSavedOrder = candidates.some(account => account.tier !== 1);
   candidates = candidates.filter(a=>forecastResults[a.index]?.availability === "ready" && !a.quota.exhausted);
@@ -837,7 +840,7 @@ export async function runStatusCommand(
 				const reserve = usesSubscriptionReserve(preference) ? "；" + SUBSCRIPTION_RESERVE_PERCENT + "% 保留额度（最后使用）" : "";
 				const pinnedElsewhere = typeof storage.pinnedAccountIndex === "number" && storage.pinnedAccountIndex !== i;
 				const pinnedIndex = storage.pinnedAccountIndex;
-				logInfo("   自动顺序：" + (order ? "#" + order : pinnedElsewhere && typeof pinnedIndex === "number" ? "无（账号 " + (pinnedIndex + 1) + " 已固定）" : "不可用") + reset + reserve);
+				logInfo((proportionalOrder ? "   调度策略：按权重分配" : "   自动顺序：" + (order ? "#" + order : pinnedElsewhere && typeof pinnedIndex === "number" ? "无（账号 " + (pinnedIndex + 1) + " 已固定）" : "不可用")) + reset + reserve);
 			}
 			const quota = forecastQuotas[i];
 			if (quota) {
@@ -976,7 +979,8 @@ export async function runStatusCommand(
    const reset=preference?.resetAtMs ? `; limiting window resets in ${formatWaitTime(Math.max(0,preference.resetAtMs-now))}` : "; quota reset unknown; run check";
    const reserve=usesSubscriptionReserve(preference)?`; ${SUBSCRIPTION_RESERVE_PERCENT}% reserve (last resort)`:"";
    const pinnedElsewhere=typeof storage.pinnedAccountIndex==="number" && storage.pinnedAccountIndex!==i;
-   logInfo(paint(`   automatic order: ${order ? `#${order}` : pinnedElsewhere ? `none (account ${(storage.pinnedAccountIndex ?? 0)+1} is pinned)` : "unavailable"}${reset}${reserve}`,reserve?"warning":"accent"));
+   const routing = proportionalOrder ? "scheduling: proportional" : `automatic order: ${order ? `#${order}` : pinnedElsewhere ? `none (account ${(storage.pinnedAccountIndex ?? 0)+1} is pinned)` : "unavailable"}`;
+   logInfo(paint(`   ${routing}${reset}${reserve}`,reserve?"warning":"accent"));
   }
   const quota = forecastQuotas[i];
   if (quota) {
