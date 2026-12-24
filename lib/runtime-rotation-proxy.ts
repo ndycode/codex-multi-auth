@@ -19,7 +19,7 @@ import { inferenceAccountKey } from "./runtime/inference-activity.js";
 import { modelScopeId, workspaceModelScopes } from "./runtime/workspace-model-scopes.js";
 import { RuntimeCapabilityFailures, classifyCapabilityFailure } from "./runtime/runtime-capability-failures.js";
 import { ResponseOutcome } from "./request/response-outcome.js";
-import { ResponsesWebSocketGateway } from "./runtime/responses-websocket.js";
+import { MAX_UPSTREAM_WEBSOCKET_REQUEST_BYTES, ResponsesWebSocketGateway } from "./runtime/responses-websocket.js";
 import { enrichPersistedApiCapabilities } from "./runtime/persisted-api-capabilities.js";
 import { ApiModelCapabilities } from "./runtime/api-model-capabilities.js";
 import { saveModelInventory } from "./runtime/model-discovery-status.js";
@@ -3652,22 +3652,20 @@ async function handleRequestInner(
 				// A timeout may occur after generation; do not retry within this request.
 				// A realtime call may already exist upstream; never create a second one.
 				// A web search outage is not a reason to cool inference accounts.
-				if (isImageRequest || isTranscribeRequest || isRealtimeCallRequest || isSearchRequest) {
-					const operation = isImageRequest
-						? "image"
-						: isTranscribeRequest
-							? "transcribe"
-							: isRealtimeCallRequest
-								? "realtime"
-								: "search";
-					const errorCode = `${operation}_upstream_transport_error`;
-					const label = isImageRequest
-						? "Image"
-						: isTranscribeRequest
-							? "Transcription"
-							: isRealtimeCallRequest
-								? "Realtime call"
-								: "Web search";
+				const skipResponsesReplay = isResponsesRequest && (
+					context.body.byteLength > MAX_UPSTREAM_WEBSOCKET_REQUEST_BYTES ||
+					[error, error instanceof Error ? error.cause : undefined]
+						.some((cause) => isRecord(cause) && cause.code === "UND_ERR_INVALID_ARG")
+				);
+				const operation = isImageRequest ? ["image", "Image"]
+					: isTranscribeRequest ? ["transcribe", "Transcription"]
+					: isRealtimeCallRequest ? ["realtime", "Realtime call"]
+					: isSearchRequest ? ["search", "Web search"]
+					: skipResponsesReplay ? ["responses", "Responses"]
+					: undefined;
+				if (operation) {
+					const [name, label] = operation;
+					const errorCode = `${name}_upstream_transport_error`;
 					writeJson(res, 502, {
 						error: {
 							code: errorCode,

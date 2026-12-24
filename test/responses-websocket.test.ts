@@ -1,5 +1,5 @@
 import { PassThrough } from "node:stream";
-import type { IncomingMessage } from "node:http";
+import type { IncomingHttpHeaders, IncomingMessage } from "node:http";
 import { afterEach, expect, it, vi } from "vitest";
 import { createServer, type Server } from "node:http";
 import { once } from "node:events";
@@ -1105,11 +1105,11 @@ it("enforces the decompressed upstream payload limit without replay or HTTP fall
 
 
 it("routes oversized UTF-8 creates over HTTP without downgrading the client socket or generating prewarm", async () => {
- const posts: string[] = [];
+ const posts: Array<{ headers: IncomingHttpHeaders; body: string }> = [];
  const upstream = createServer(async (req, res) => {
   const chunks: Buffer[] = [];
   for await (const chunk of req) chunks.push(Buffer.from(chunk));
-  posts.push(Buffer.concat(chunks).toString());
+  posts.push({ headers: req.headers, body: Buffer.concat(chunks).toString() });
   res.writeHead(200, { "content-type": "text/event-stream" });
   res.end(`data: ${JSON.stringify({type: "response.completed", response: {id: "resp_http_large", output: []}})}\n\n`);
  });
@@ -1120,7 +1120,22 @@ it("routes oversized UTF-8 creates over HTTP without downgrading the client sock
   creates.push(JSON.parse(raw.toString()));
   ws.send(JSON.stringify({type: "response.completed", response: {id: "resp_small", output: []}}));
  }));
- const g = await customGateway({upstream, maxPayloadBytes: 12 * 1024 * 1024, outboundHeaders: {"chatgpt-account-id": "fixture-workspace"}});
+ const g = await customGateway({
+  upstream,
+  maxPayloadBytes: 12 * 1024 * 1024,
+  outboundHeaders: {
+   connection: "Upgrade",
+   upgrade: "websocket",
+   "keep-alive": "timeout=1",
+   "proxy-connection": "keep-alive",
+   te: "trailers",
+   "sec-websocket-accept": "fixture-handshake",
+   host: "fixture.invalid",
+   "content-length": "0",
+   "chatgpt-account-id": "fixture-workspace",
+   "openai-beta": "responses=experimental",
+  },
+ });
  const ws = await g.connect();
  const input = [{role: "user", content: "é".repeat(4 * 1024 * 1024)}];
  expect((await turn(ws, {model: "fixture", input, generate: false})).at(-1)).toMatchObject({type: "response.completed"});
@@ -1128,7 +1143,20 @@ it("routes oversized UTF-8 creates over HTTP without downgrading the client sock
  expect(creates).toHaveLength(0);
  expect((await turn(ws, {model: "fixture", input})).at(-1)).toMatchObject({type: "response.completed"});
  expect(posts).toHaveLength(1);
- expect(JSON.parse(posts[0]!)).toMatchObject({input, stream: true});
+ const post = posts[0]!;
+ expect(JSON.parse(post.body)).toMatchObject({input, stream: true});
+ expect(post.headers).toMatchObject({
+  authorization: "Bearer fixture-upstream",
+  "chatgpt-account-id": "fixture-workspace",
+  "content-type": "application/json",
+  "openai-beta": "responses=experimental",
+  "content-length": String(Buffer.byteLength(post.body)),
+ });
+ expect(post.headers.host).toMatch(/^127\.0\.0\.1:\d+$/);
+ expect(post.headers.connection?.toLowerCase()).not.toBe("upgrade");
+ for (const name of ["upgrade", "keep-alive", "proxy-connection", "te", "sec-websocket-accept"]) {
+  expect(post.headers).not.toHaveProperty(name);
+ }
  expect(creates).toHaveLength(0);
  expect((await turn(ws, {model: "fixture", input: []})).at(-1)).toMatchObject({type: "response.completed"});
  expect(creates).toHaveLength(1);

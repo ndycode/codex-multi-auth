@@ -2,6 +2,7 @@ import { MAX_API_ROUTES } from "../api-route-store.js";
 import { apiRetryDelayMs } from "../request/api-retry-delay.js";
 import { OPENAI_HEADER_VALUES } from "../constants.js";
 import { ClientCancellationError } from "../request/client-cancellation.js";
+import { HOP_BY_HOP_HEADERS } from "../request/stream-failover-runtime.js";
 import type { Duplex } from "node:stream";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
@@ -56,7 +57,7 @@ const HTTP_FALLBACK_FAILURE_THRESHOLD = 2;
 const MAX_CLIENT_SESSIONS = 64;
 // Conservative request ceiling below observed upstream 1009 rejections. This
 // is a local routing guard, not a claim about the upstream's undocumented cap.
-const MAX_UPSTREAM_WEBSOCKET_REQUEST_BYTES = 8 * 1024 * 1024;
+export const MAX_UPSTREAM_WEBSOCKET_REQUEST_BYTES = 8 * 1024 * 1024;
 const DEFAULT_BRIDGE_KEEPALIVE_MS = 10_000;
 const DEFAULT_UPSTREAM_SILENCE_MS = 5 * 60_000;
 // Retire pooled API channels before the upstream's observed five-minute lease can
@@ -265,7 +266,13 @@ class SocketSession {
 		}
 		// This is a newly submitted create. Never retry a create already sent
 		// over a WebSocket; its generation outcome can be ambiguous.
-		return this.httpFetch(input, init);
+		const headers = new Headers(init.headers);
+		for (const name of [...headers.keys()]) {
+			if (HOP_BY_HOP_HEADERS.has(name) || name === "host" || name === "proxy-connection" || name.startsWith("sec-websocket-")) {
+				headers.delete(name);
+			}
+		}
+		return this.httpFetch(input, { ...init, headers });
 	}
 	private rememberHttpRecovery(key: string): void {
 		if (!this.httpOnly.has(key) && this.httpOnly.size >= MAX_API_ROUTES) {

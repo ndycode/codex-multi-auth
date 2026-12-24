@@ -1155,7 +1155,11 @@ a request whose generation outcome is uncertain.
 An upstream create larger than 8 MiB of serialized UTF-8 after delta reduction
 uses HTTP for that request, retaining the local WebSocket. This is a conservative
 local guard, not the upstream's documented limit. Subsequent requests can use
-WebSockets when they fit. Non-generating prewarm during HTTP recovery completes
+WebSockets when they fit. HTTP recovery strips WebSocket handshake headers and
+keeps the full request body. If a managed Responses upload over 8 MiB fails
+before the upstream responds, or the HTTP client rejects the request arguments,
+the proxy returns 502 without replaying the upload or cooling down accounts.
+Non-generating prewarm during HTTP recovery completes
 locally without inference. At capacity, recovery can still reject the native
 upgrade; an already-fallen-back native session can retain HTTP until it is
 reinitialized because the router cannot reset native transport state.
