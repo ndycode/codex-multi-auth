@@ -893,6 +893,7 @@ describe("Documentation Integrity", () => {
 			"*.sh -linguist-detectable",
 			"*.html -linguist-detectable",
 			"config/schema/config.schema.json text eol=lf",
+			"vendor/** text eol=lf",
 		]);
 	});
 
