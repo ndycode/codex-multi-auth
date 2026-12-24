@@ -9,3 +9,4 @@
 # test/config-schema-generated.test.ts; pin LF so Windows autocrlf
 # checkouts do not produce spurious drift failures.
 config/schema/config.schema.json text eol=lf
+vendor/** text eol=lf
