@@ -3590,6 +3590,26 @@ async function handleRequestInner(
 				};
 				if (context.method === "POST") {
 					upstreamRequestInit.body = context.body;
+					// A native collaboration child can inherit its parent's program. Use
+					// only the serving workspace's advertised programs for this attempt.
+					const metadata = parsedResponsesBody?.client_metadata;
+					const child = incomingHeaders.get("x-openai-subagent") === "collab_spawn" ||
+						(isRecord(metadata) && metadata["x-openai-subagent"] === "collab_spawn");
+					if (
+						isResponsesRequest && child && requestScope && requestModelCatalog && context.model &&
+						isRecord(parsedResponsesBody?.access_programs) && parsedResponsesBody.access_programs.cyber === "daybreak_red"
+					) {
+						const programs = requestModelCatalog.programsForRouting(requestScope.id, context.model, "cyber");
+						if (programs.includes("daybreak_blue") && !programs.includes("daybreak_red")) {
+							const payload = context.body === requestBody ? parsedResponsesBody : parseRequestBody(context.body);
+							if (payload && isRecord(payload.access_programs)) {
+								upstreamRequestInit.body = Buffer.from(JSON.stringify({
+									...payload,
+									access_programs: { ...payload.access_programs, cyber: "daybreak_blue" },
+								}));
+							}
+						}
+					}
 				}
 				const fetchTimeoutMs = isImageRequest
 					? Math.max(state.fetchTimeoutMs, 300_000)

@@ -203,6 +203,27 @@ it("advertises only effort and tier pairs that a single account can serve", asyn
 });
 
 describe("fail-open routing", () => {
+	it("uses the serving workspace's last successful catalog for program routing", async () => {
+		let phase = 0;
+		const catalog = new AccountModelCatalog(async (key) => {
+			if (phase === 1) throw new Error("catalog unavailable");
+			const program = key === "blue" && phase === 0 ? "daybreak_blue" : "daybreak_red";
+			return { models: [{ slug: "fixture", available_access_programs: { cyber: [program] } }] };
+		});
+		await catalog.list(["blue", "red"]);
+		expect(catalog.programsForRouting("blue", "fixture", "cyber")).toEqual(["daybreak_blue"]);
+		expect(catalog.programsForRouting("red", "fixture", "cyber")).toEqual(["daybreak_red"]);
+		expect(catalog.programsForRouting("unknown", "fixture", "cyber")).toEqual([]);
+		phase = 1;
+		catalog.refresh();
+		await catalog.list(["blue"]);
+		expect(catalog.cachedList(["blue"])).toEqual([]);
+		expect(catalog.programsForRouting("blue", "fixture", "cyber")).toEqual(["daybreak_blue"]);
+		phase = 2;
+		catalog.refresh();
+		await catalog.list(["blue"]);
+		expect(catalog.programsForRouting("blue", "fixture", "cyber")).toEqual(["daybreak_red"]);
+	});
 	it("routes an unknown catalog but excludes by a fetched one", async () => {
 		const catalog = new AccountModelCatalog(async key => { if (key === "down") throw new CatalogRetryError(120_000); return { models: [{ slug: "present" }] }; });
 		expect(await catalog.prepareRouting(["down"], "anything", "high", "priority", () => true, 10_000)).toBe("ready");
