@@ -279,6 +279,11 @@ vi.mock("../lib/codex-cli/state.js", async () =>
 	),
 );
 
+vi.mock(import("../lib/auth/account-access.js"), async (importOriginal) => ({
+	...await importOriginal(),
+	fetchAuthorizedAccounts: async () => null,
+}));
+
 vi.mock("../lib/quota-probe.js", async () =>
 	(await import("./helpers/cli-test-fixtures.js")).quotaProbeModuleMock(
 		quotaProbeMocks,
