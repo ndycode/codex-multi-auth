@@ -1839,6 +1839,28 @@ describe("runtime rotation proxy", () => {
 		expect(response.status).toBe(502);
 		expect(calls).toHaveLength(1);
 	});
+	it.each([
+		{ code: "UND_ERR_INVALID_ARG", size: 16 },
+		{ code: "ECONNRESET", size: 8 * 1024 * 1024 + 1 },
+	])("isolates a $code request failure from the account pool", async ({ code, size }) => {
+		const accountManager = new AccountManager(undefined, createStorage(Date.now(), 2));
+		const { calls, fetchImpl } = createRecordingFetch((_call, attempt) => {
+			if (attempt === 1) {
+				throw new TypeError("fetch failed", { cause: Object.assign(new Error(), { code }) });
+			}
+			return Response.json({ id: "next", output: [] });
+		});
+		const proxy = await startProxy({ accountManager, fetchImpl });
+		const response = await postResponses(proxy, { model: "gpt-5.6-sol", input: "a".repeat(size) });
+		expect(response.status).toBe(502);
+		expect(await response.json()).toMatchObject({ error: { code: "responses_upstream_transport_error" } });
+		expect(calls).toHaveLength(1);
+		expect(accountManager.getAccountByIndex(0)?.cooldownReason).toBeUndefined();
+		expect(accountManager.getAccountByIndex(1)?.cooldownReason).toBeUndefined();
+		const next = await postResponses(proxy, { model: "gpt-5.6-sol", input: "hello" });
+		expect(next.status).toBe(200);
+		await next.text();
+	});
 	it("fails fast without cooling or rotating when the upstream answers a redirect", async () => {
 		// redirect:"error" turns an upstream 3xx into a fetch rejection (undici:
 		// TypeError "fetch failed" caused by "unexpected redirect"). That is
