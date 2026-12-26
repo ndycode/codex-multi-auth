@@ -1,4 +1,5 @@
 import { applyModelDaybreakProgram } from "./model-daybreak-program.js";
+import { declaresPersistentMode, persistentSelection, PersistentTurns } from "./api-persistent-reasoning.js";
 import { apiBaseUrl } from "../api-region.js";
 import { ClientCancellationError } from "../request/client-cancellation.js";
 import { mapWithConcurrency } from "../concurrency.js";
@@ -166,6 +167,7 @@ export class ApiModelRuntime {
  private readonly discoveryUpdates = new Map<string, Promise<ApiRouteCredential>>();
 	lastPersistenceError: string | null = null;
 	private readonly failures = new RuntimeCapabilityFailures(() => this.now());
+	private readonly persistentTurns = new PersistentTurns(() => this.now());
 	private readonly rateBackoff = new ApiRateBackoff(() => this.now());
 	private readonly responseAdmissions = new WeakMap<Response, (success: boolean) => void>();
 	private readonly visibility = new Map<string, string[]>();
@@ -408,25 +410,31 @@ export class ApiModelRuntime {
 		await Promise.resolve();
         if (signal?.aborted) throw new ClientCancellationError();
         this.activeKeys = new Set(routes.map(credential => this.key(credential)));
+		const persistent = persistentSelection(body);
+		let eligibleRoutes = routes;
 		let route;
 		try {
-			if (isNonResponsesModel(parseModelRoute(alias).upstreamModel))
+			const { upstreamModel, kind } = parseModelRoute(alias);
+			if (isNonResponsesModel(upstreamModel))
 				return this.failure(
 					400,
 					"model_requires_other_endpoint",
 					"This model uses a media, audio, embedding, or legacy endpoint and cannot serve a Codex Responses turn. Select a text/coding model.",
 				);
-            const settings = {
-				serviceTier:
-					typeof body.service_tier === "string" ? body.service_tier : undefined,
-				reasoningEffort:
-					requestCatalogEffort(body),
-            };
-            // Resolve against fresh evidence before waiting for unrelated cold catalogs.
-            route = resolveModelRoute(alias, this.warmCatalogs(routes), settings);
-            if (!route.candidates.length) {
-                route = resolveModelRoute(alias, await this.catalogs(routes, false, false, true, false, parseModelRoute(alias).kind), settings);
-            }
+			// Apply the same credential policy to warm, cold and backup selection.
+			if (persistent)
+				eligibleRoutes = routes.filter(r => declaresPersistentMode(r, upstreamModel));
+			const settings = {
+				serviceTier: typeof body.service_tier === "string" ? body.service_tier : undefined,
+				reasoningEffort: requestCatalogEffort(body),
+			};
+			// Resolve against fresh evidence before waiting for unrelated cold catalogs.
+			route = resolveModelRoute(alias, this.warmCatalogs(eligibleRoutes), settings);
+			if (!route.candidates.length) {
+				// A subset lookup must not replace the complete active catalog.
+				const catalogs = await this.catalogs(eligibleRoutes, false, false, true, false, kind, false);
+				route = resolveModelRoute(alias, catalogs, settings);
+			}
 		} catch {
 			return this.failure(400, "invalid_model_route");
 		}
@@ -491,6 +499,9 @@ export class ApiModelRuntime {
 			signal?.addEventListener("abort", abort, { once: true });
 			const timer = setTimeout(abort, 60000);
 			try {
+				const turn = persistent
+					? this.persistentTurns.prepare(payload, persistent, this.key(credential))
+					: undefined;
 				onAttempt?.(routes.indexOf(credential));
 				const response = await this.fetchImpl(
 					`${apiBaseUrl(credential)}/responses`,
@@ -500,7 +511,7 @@ export class ApiModelRuntime {
 							authorization: `Bearer ${credential.apiKey}`,
 							"content-type": "application/json",
 						},
-						body: JSON.stringify(applyModelDaybreakProgram(payload, credential, route.upstreamModel)),
+						body: JSON.stringify(applyModelDaybreakProgram(turn?.payload ?? payload, credential, route.upstreamModel)),
 						redirect: "error",
 						signal: controller.signal,
 					},
@@ -518,7 +529,7 @@ export class ApiModelRuntime {
 						const value = response.headers.get(name);
 						if (value) headers.set(name, value);
 					}
-					const forwarded = new Response(response.body, {
+					const forwarded = new Response(turn ? turn.response(response) : response.body, {
 						status: response.status,
 						headers,
 					});
@@ -582,7 +593,7 @@ export class ApiModelRuntime {
         // pool. Discover omitted backups once, without crossing pool or region.
         if (!discoveredBackups) {
             discoveredBackups = true;
-            const backups = routes.filter(credential => credential.enabled &&
+            const backups = eligibleRoutes.filter(credential => credential.enabled &&
                 credential.kind === route.kind &&
                 (selectedRegion === undefined || (credential.region ?? "global") === selectedRegion) &&
                 !route.candidates.some(candidate => candidate.id === credential.id));
