@@ -1,0 +1,183 @@
+import { expect, it } from "vitest";
+import type { ApiRouteCredential } from "../lib/api-route-store.js";
+import { buildVisibleModelUnion } from "../lib/model-route-policy.js";
+import { ApiModelRuntime } from "../lib/runtime/api-model-runtime.js";
+import { PersistentTurns } from "../lib/runtime/api-persistent-reasoning.js";
+
+const route: ApiRouteCredential = {
+	id: "private", label: "Fixture", kind: "zdr", priority: 1,
+	enabled: true, apiKey: "fixture", visibleModels: ["example", "other"],
+	modelReasoningLevels: { example: ["medium", "max", "persistent"] },
+};
+const native = {
+	reasoning: { effort: "disabled", summary: "auto" },
+	client_metadata: {
+		"x-codex-turn-metadata": JSON.stringify({ reasoning_effort: "persistent" }),
+	},
+};
+
+function fixture() {
+	const sent: { body: Record<string, unknown>; auth: string | null }[] = [];
+	const runtime = new ApiModelRuntime(async (url, init) => {
+		if (String(url).endsWith("/models"))
+			return Response.json({ data: [{ id: "example" }, { id: "other" }] });
+		sent.push({
+			body: JSON.parse(String(init?.body)),
+			auth: new Headers(init?.headers).get("authorization"),
+		});
+		return Response.json({ output: [] });
+	});
+	return { runtime, sent };
+}
+
+it("translates a native Persistent selection only on the advertising ZDR credential", async () => {
+	const { runtime, sent } = fixture();
+	const unknown = { ...route, id: "unknown", priority: 0, apiKey: "unknown", modelReasoningLevels: undefined };
+	const routes = [unknown, route];
+	const picker = buildVisibleModelUnion(await runtime.catalogs(routes));
+	expect(picker.find(m => m.slug === "zdr/example")?.supported_reasoning_levels)
+		.toContainEqual(expect.objectContaining({ effort: "persistent" }));
+	const tool = { type: "function", name: "lookup" };
+	const body = { ...native, tools: [tool], include: ["message.output_text.logprobs"], store: true };
+	const attempts: number[] = [];
+	const res = await runtime.request("zdr/example", body, routes, undefined, index => attempts.push(index));
+	expect(res.status).toBe(200);
+	expect(attempts).toEqual([1]);
+	expect(sent).toEqual([{
+		auth: "Bearer fixture",
+		body: {
+			model: "example", store: false,
+			reasoning: { summary: "auto", experimental: { persistent: { deadline: "24h" } } },
+			tools: [tool, { type: "clock" }],
+			include: ["message.output_text.logprobs", "reasoning.encrypted_content"],
+		},
+	}]);
+	expect(body.tools).toEqual([tool]);
+	expect(body.reasoning.effort).toBe("disabled");
+});
+
+it("keeps timing history and an existing clock on a stateless continuation", async () => {
+	const { runtime, sent } = fixture();
+	const input = [{ type: "reasoning_deadline", deadline: "2030-01-01T00:00:00Z" }];
+	const tools = [{ type: "clock" }];
+	const include = ["reasoning.encrypted_content"];
+	await runtime.request("zdr/example", {
+		reasoning: { effort: "persistent" }, tools, input, include,
+	}, [route]);
+	expect(sent[0]?.body).toEqual({
+		model: "example", store: false, tools, input, include,
+		reasoning: { experimental: { persistent: { deadline: "24h" } } },
+	});
+});
+
+it("does not infer long-running work from disabled alone, an old hint, or invalid metadata", async () => {
+	const { runtime, sent } = fixture();
+	for (const body of [
+		{ reasoning: { effort: "disabled" } },
+		{ ...native, reasoning: { effort: "max" } },
+		{ ...native, client_metadata: { "x-codex-turn-metadata": "{" } },
+	]) {
+		await runtime.request("zdr/example", body, [route]);
+	}
+	expect(sent.map(s => s.body.reasoning)).toEqual([
+		{ effort: "disabled" }, { effort: "max" }, native.reasoning,
+	]);
+	expect(sent.every(s => !s.body.tools && !s.body.client_metadata)).toBe(true);
+});
+
+it("does not send a native Persistent turn on an unconfirmed model or a different pool", async () => {
+	const { runtime, sent } = fixture();
+	const otherPool = { ...route, id: "separate", kind: "psp" as const };
+	const unavailable = { ...route, modelReasoningLevels: undefined };
+	for (const model of ["example", "other"]) {
+		const result = await runtime.request(`zdr/${model}`, native, [unavailable, otherPool]);
+		expect(result.status).toBe(503);
+	}
+	expect(sent).toHaveLength(0);
+});
+
+it("starts Persistent in an existing conversation with one joint tool and reasoning update", async () => {
+	const { runtime, sent } = fixture();
+	const input = [{ role: "assistant", content: "earlier" }, { role: "user", content: "continue" }];
+	await runtime.request("zdr/example", { ...native, input }, [route]);
+	const body = sent[0]?.body;
+	expect(body?.input).toEqual([...input, {
+		type: "configuration_update",
+		reasoning: { experimental: { persistent: { deadline: "24h" } } },
+		tools: { add: [{ definition: { type: "clock" } }] },
+	}]);
+	expect(body?.reasoning).toEqual({ summary: "auto" });
+	expect(body?.tools).toBeUndefined();
+});
+
+it("preserves local clock tools and the original deadline across native tool calls", async () => {
+	const sent: Record<string, unknown>[] = [];
+	const deadline = { type: "reasoning_deadline", id: "rd_1", deadline: "2030-01-01T00:00:00Z", reason: "activated" };
+	const reminder = { type: "current_time_reminder", id: "ctr_1", current_time: "2029-12-31T00:00:00Z" };
+	const call = { type: "function_call", name: "sleep", call_id: "one", namespace: "codex_clock", arguments: "{}" };
+	const runtime = new ApiModelRuntime(async (url, init) => {
+		if (String(url).endsWith("/models")) return Response.json({ data: [{ id: "example" }] });
+		sent.push(JSON.parse(String(init?.body)));
+		const events = [deadline, reminder, call].map((item, output_index) => ({
+			type: "response.output_item.done", output_index, item,
+		}));
+		const data = [...events, { type: "response.completed", response: { output: [deadline, reminder, call] } }]
+			.map(e => "data: " + JSON.stringify(e) + "\r\n\r\n").join("");
+		return new Response(new ReadableStream({
+			start(controller) {
+				for (const byte of new TextEncoder().encode(data)) controller.enqueue(Uint8Array.of(byte));
+				controller.close();
+			},
+		}), { headers: { "content-type": "text/event-stream" } });
+	});
+	const input = [{ role: "user", content: "wait" }];
+	const local = { type: "namespace", name: "clock", tools: [{ type: "function", name: "sleep" }] };
+	const body = { ...native, input, stream: true, tools: [local], client_metadata: {
+		"x-codex-turn-metadata": JSON.stringify({ reasoning_effort: "persistent", thread_id: "thread", turn_id: "turn" }),
+	} };
+	const first = await runtime.request("zdr/example", body, [route]);
+	const text = await first.text();
+	runtime.completeRequest(first, true);
+	expect(sent[0]?.tools).toEqual([{ ...local, name: "codex_clock" }, { type: "clock" }]);
+	expect(text.match(/"namespace":"clock"/g)).toHaveLength(2);
+	const result = { type: "function_call_output", call_id: "one", output: "done" };
+	const followUp = { ...body, input: [...input, { ...call, namespace: "clock" }, result] };
+	const second = await runtime.request("zdr/example", followUp, [route]);
+	await second.text();
+	runtime.completeRequest(second, true);
+	expect(sent[1]?.input).toEqual([...input, deadline, reminder, call, result]);
+	const other = await runtime.request("zdr/example", { ...followUp, client_metadata: native.client_metadata }, [route]);
+	await other.text();
+	expect(JSON.stringify(sent[2])).not.toContain("rd_1");
+});
+
+it("only restores timing for the completed turn on the same credential and input prefix", async () => {
+	const turns = new PersistentTurns(Date.now);
+	const selection = { thread_id: "one", turn_id: "first" };
+	const input = [{ role: "user", content: "start" }];
+	const body = { model: "example", input, reasoning: native.reasoning };
+	const timing = { type: "reasoning_deadline", id: "rd_private", deadline: "2030-01-01T12:00:00Z" };
+	const tool = { type: "function_call", call_id: "test" };
+	const next = { ...body, input: [...input, tool, { type: "function_call_output", call_id: "test" }] };
+	for (const status of ["incomplete", "completed"]) {
+		const turn = turns.prepare(body, selection, "first-key");
+		const stream = turn.response(Response.json({ status, output: [timing, tool] }));
+		await new Response(stream).text();
+		const follow = turns.prepare(next, selection, "first-key");
+		expect(JSON.stringify(follow.payload).includes("rd_private")).toBe(status === "completed");
+	}
+	for (const other of [
+		turns.prepare(next, selection, "second-key"),
+		turns.prepare(next, { ...selection, thread_id: "two" }, "first-key"),
+		turns.prepare(next, { ...selection, turn_id: "second" }, "first-key"),
+		turns.prepare({ ...next, input: [{ role: "user", content: "different" }] }, selection, "first-key"),
+	]) expect(JSON.stringify(other.payload)).not.toContain("rd_private");
+});
+
+it("keeps a caller's existing namespace independent of the native clock alias", async () => {
+	const { runtime, sent } = fixture();
+	const existing = { type: "namespace", name: "codex_clock", tools: [] };
+	const local = { type: "namespace", name: "clock", tools: [] };
+	await runtime.request("zdr/example", { ...native, tools: [existing, local] }, [route]);
+	expect(sent[0]?.body.tools).toEqual([existing, { ...local, name: "codex_clock_2" }, { type: "clock" }]);
+});

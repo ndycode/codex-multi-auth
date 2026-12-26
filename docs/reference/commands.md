@@ -188,6 +188,21 @@ Program expiry and changes to configured candidates invalidate the relevant
 cached result even inside the 15-minute general cache. A per-model program map
 replaces the entire route default map; omitted families do not inherit defaults.
 
+Persistent reasoning is separate from fixed-effort probes. After confirming
+support for the model on a credential, use `login --api` to edit its model
+metadata. Select `persistent` **alongside** the existing fixed levels you want
+to keep. The declaration replaces the discovered effort list. Leave Ultra
+unchecked if you rely on Codex's automatic multi-agent mapping.
+
+When you select Persistent, the router translates Codex's selection into
+[Responses API persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning)
+with the hosted clock, a 24-hour deadline and `store: false`. An explicit
+`persistent` effort also selects this mode. A bare `disabled` without a
+Persistent selection in Codex turn metadata does not activate it. Long runs
+can consume more tokens. No additional automatic probes are required.
+The router retains API clock and deadline items in memory for tool
+continuations. Restarting the router clears this history.
+
 While a CLI/app router is running, enabled API/ZDR routes with
 `probeCapabilities: true` also receive a daily capability check of their visible
 models. These checks consume API usage, include small explicit access-program
