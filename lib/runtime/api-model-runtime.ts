@@ -549,7 +549,11 @@ export class ApiModelRuntime {
                 const sanitized: Record<string,string> = {message:"Upstream rejected the API request.",code:"api_request_rejected"};
                 for (const field of ["code","type","param"]) {
                     const value=source[field];
-                    if (typeof value === "string" && /^[A-Za-z0-9_.]{1,80}$/.test(value)) sanitized[field]=value;
+                    if (typeof value !== "string" || value.length > 80) continue;
+                    // Indexed parameter paths identify rejected history items without exposing their values.
+                    if (/^[A-Za-z0-9_.]+$/.test(value) ||
+                        (field === "param" && /^[A-Za-z0-9_]+(?:\[\d+\]|\.[A-Za-z0-9_]+)+$/.test(value)))
+                        sanitized[field] = value;
                 }
 				if (response.status === 429) {
 					const permanent = ["insufficient_quota", "billing_hard_limit_reached", "billing_not_active", "usage_limit_reached"].some(code => source.code === code || source.type === code);

@@ -181,3 +181,33 @@ it("keeps a caller's existing namespace independent of the native clock alias", 
 	await runtime.request("zdr/example", { ...native, tools: [existing, local] }, [route]);
 	expect(sent[0]?.body.tools).toEqual([existing, { ...local, name: "codex_clock_2" }, { type: "clock" }]);
 });
+
+it("keeps indexed API rejection paths without forwarding provider text or malformed fields", async () => {
+	for (const param of ["input[5].tools", "input[42].tools.add[0].definition", "input[secret]", "input[1]\nprivate", "input[" + "1".repeat(90) + "]"]) {
+		const runtime = new ApiModelRuntime(async (_url, init) => init?.method === "POST"
+			? Response.json({ error: { code: "unsupported_value", type: "invalid_request_error", param, message: "private" } }, { status: 400 })
+			: Response.json({ data: [{ id: "example" }] }));
+		const result = await runtime.request("zdr/example", native, [route]);
+		const error = (await result.json()).error;
+		expect(result.status).toBe(400);
+		expect(error.code).toBe("unsupported_value");
+		expect(error.message).not.toContain("private");
+		expect(error.param).toBe(param.endsWith("tools") || param.endsWith("definition") ? param : undefined);
+	}
+});
+
+it("reserves the hosted clock when a restored chat introduced local tools incrementally", async () => {
+	const { runtime, sent } = fixture();
+	const local = { type: "namespace", name: "clock", tools: [] };
+	const original = { type: "additional_tools", role: "developer", tools: [local] };
+	const call = { type: "function_call", namespace: "clock", name: "sleep" };
+	await runtime.request("zdr/example", {
+		...native, tools: [{ type: "namespace", name: "codex_clock", tools: [] }],
+		input: [original, call, { role: "user", content: "continue" }],
+	}, [route]);
+	expect(sent[0]?.body.input).toMatchObject([
+		{ tools: [{ name: "codex_clock_2" }] }, { namespace: "codex_clock_2" },
+		{ role: "user" }, { type: "configuration_update", tools: { add: [{ definition: { type: "clock" } }] } },
+	]);
+	expect(local.name).toBe("clock");
+});

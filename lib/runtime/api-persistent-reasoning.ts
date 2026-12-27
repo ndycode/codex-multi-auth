@@ -45,15 +45,22 @@ function mapCall(item: unknown, from: string, to: string): unknown {
 
 /** The API reserves "clock". Keep Codex's local sleep and time functions callable. */
 function aliasClock(payload: Item): string | undefined {
-	if (!Array.isArray(payload.tools)) return;
-	const local = payload.tools.find(t => isRecord(t) && t.type === "namespace" && t.name === "clock");
-	if (!local) return;
-	const names = new Set(payload.tools.filter(isRecord).map(t => t.name));
+	const tools: unknown[] = Array.isArray(payload.tools) ? payload.tools : [];
+	const input: unknown[] = Array.isArray(payload.input) ? payload.input : [];
+	const incremental = (item: unknown): item is Item & { tools: unknown[] } =>
+		isRecord(item) && item.type === "additional_tools" && Array.isArray(item.tools);
+	const definitions = [...tools, ...input.filter(incremental).flatMap(item => item.tools)].filter(isRecord);
+	const local = (tool: Item) => tool.type === "namespace" && tool.name === "clock";
+	if (!definitions.some(local)) return;
+	const names = new Set(definitions.map(t => t.name));
 	let alias = "codex_clock";
 	for (let n = 2; names.has(alias); n++) alias = "codex_clock_" + n;
-	payload.tools = payload.tools.map(tool => tool === local ? { ...tool, name: alias } : tool);
+	const rename = (tool: unknown) => isRecord(tool) && local(tool) ? { ...tool, name: alias } : tool;
+	if (Array.isArray(payload.tools)) payload.tools = tools.map(rename);
 	if (Array.isArray(payload.input))
-		payload.input = payload.input.map(item => mapCall(item, "clock", alias));
+		payload.input = input.map(item => incremental(item)
+			? { ...item, tools: item.tools.map(rename) }
+			: mapCall(item, "clock", alias));
 	return alias;
 }
 
