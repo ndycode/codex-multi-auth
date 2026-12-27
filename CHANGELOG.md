@@ -5,6 +5,10 @@ Dates use ISO format (`YYYY-MM-DD`).
 
 This repository's current stable release line is `2.x`. Full release notes live in [`docs/releases/`](docs/releases/) — this file is the short version. Pre-`0.1.0` iteration history is archived in [`docs/releases/legacy-pre-0.1-history.md`](docs/releases/legacy-pre-0.1-history.md). Conventions: entry headings are `## [x.y.z] - YYYY-MM-DD`; section headings come from `Added`, `Changed`, `Fixed`, `Removed`, `Security`, `Internal`, `Notes`; issue and pull-request references link as `[#N](https://github.com/ndycode/codex-multi-auth/pull/N)`.
 
+## [2.30.1] - 2026-12-27
+
+Opt-in Claude-Mem companion skill and loopback helper (`./claude-mem`), default image inputs on API/ZDR/PSP routes, and native Persistent reasoning forwarding on API routes.
+[Full notes](docs/releases/v2.30.1.md).
 ## [2.29.0] - 2026-12-27
 
 Opt-in plugin sync across Codex accounts through the official Codex CLI, weighted request distribution across eligible accounts, isolated oversized HTTP recovery uploads, and workspace-aligned subscription child access.
