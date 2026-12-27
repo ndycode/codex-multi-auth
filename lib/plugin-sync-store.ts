@@ -1,5 +1,6 @@
 import { promises as fs } from "node:fs";
 import { basename, join } from "node:path";
+import { withRetry } from "./fs-retry.js";
 import { logWarn } from "./logger.js";
 import { getCodexMultiAuthDir } from "./runtime-paths.js";
 import {
@@ -10,7 +11,7 @@ import {
 	withJsonStoreWriteQueue,
 	writeJsonStoreFileAtomicWithRetry,
 } from "./storage/json-store-lock.js";
-import { isRecord, sleep } from "./utils.js";
+import { isRecord } from "./utils.js";
 
 export interface PluginSyncStore {
 	version: 1;
@@ -21,11 +22,6 @@ export interface PluginSyncStore {
 const PLUGIN_SYNC_FILE_NAME = "plugin-sync.json";
 const RETRYABLE_FS_CODES = new Set(["EBUSY", "EPERM"]);
 const PLUGIN_ID_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-
-function isRetryableFsError(error: unknown): boolean {
-	const code = (error as NodeJS.ErrnoException | undefined)?.code;
-	return typeof code === "string" && RETRYABLE_FS_CODES.has(code);
-}
 
 /**
  * Validates and normalizes a Codex plugin selector (`<plugin>@<marketplace>`).
@@ -72,19 +68,11 @@ function normalizeStore(value: unknown): PluginSyncStore {
 }
 
 async function readFileWithRetry(path: string): Promise<string> {
-	let lastError: unknown;
-	for (let attempt = 0; attempt < 5; attempt += 1) {
-		try {
-			return await fs.readFile(path, "utf8");
-		} catch (error) {
-			lastError = error;
-			if (!isRetryableFsError(error) || attempt >= 4) throw error;
-			await sleep(10 * 2 ** attempt);
-		}
-	}
-	throw lastError instanceof Error
-		? lastError
-		: new Error("plugin sync store read retry exhausted");
+	return withRetry(() => fs.readFile(path, "utf8"), {
+		maxAttempts: 5,
+		backoffMs: (attempt) => 10 * 2 ** (attempt - 1),
+		retryableCodes: RETRYABLE_FS_CODES,
+	});
 }
 
 export function getPluginSyncStorePath(): string {
@@ -93,13 +81,25 @@ export function getPluginSyncStorePath(): string {
 
 export async function loadPluginSyncStore(
 	path: string = getPluginSyncStorePath(),
+	options: { strict?: boolean } = {},
 ): Promise<PluginSyncStore> {
 	try {
 		const parsed: unknown = JSON.parse(await readFileWithRetry(path));
+		if (
+			options.strict &&
+			(!isRecord(parsed) ||
+				parsed.version !== 1 ||
+				!Array.isArray(parsed.plugins))
+		) {
+			throw new Error("Invalid plugin sync store format");
+		}
 		return normalizeStore(parsed);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
 			return emptyStore();
+		}
+		if (options.strict) {
+			throw error;
 		}
 		logWarn(
 			`Failed to load plugin sync list from ${basename(path)}: ${
@@ -118,7 +118,7 @@ async function updatePluginSyncStore(
 		withJsonStoreFileLock(path, () =>
 			withJsonStoreCasRetry(async () => {
 				const expectedMtimeMs = await getJsonStoreFileMtimeMs(path);
-				const current = await loadPluginSyncStore(path);
+				const current = await loadPluginSyncStore(path, { strict: true });
 				const nextPlugins = dedupeAndSortPluginIds(mutate(current));
 				const nextStore: PluginSyncStore = {
 					version: 1,

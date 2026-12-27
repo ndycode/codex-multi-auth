@@ -1,7 +1,13 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { promises as fs } from "node:fs";
+import { join } from "node:path";
+import { withRetry } from "../fs-retry.js";
 import { normalizePluginId } from "../plugin-sync-store.js";
+import { getCodexHomeDir } from "../runtime-paths.js";
 import { isRecord } from "../utils.js";
 import { resolveInstalledCodexBin, type ResolvedCodexBin } from "./bin.js";
+import { loadCodexCliState } from "./state.js";
 
 export type CodexPluginAuthPolicy =
 	| "ON_INSTALL"
@@ -174,19 +180,66 @@ export function parseCodexPluginCatalog(stdout: string): CodexPluginCatalog {
 	if (!isRecord(parsed)) {
 		throw new Error("Official Codex CLI returned an invalid plugin catalog.");
 	}
-	const rawInstalled = Array.isArray(parsed.installed) ? parsed.installed : [];
-	const rawAvailable = Array.isArray(parsed.available) ? parsed.available : [];
-	const installed = dedupePluginEntries(
-		rawInstalled
-			.map((item) => parsePluginEntry(item, true))
-			.filter((item): item is CodexPluginEntry => item !== null),
+	if (!Array.isArray(parsed.installed) || !Array.isArray(parsed.available)) {
+		throw new Error(
+			"Official Codex CLI returned a plugin catalog missing `installed` or `available` arrays.",
+		);
+	}
+	const parsedInstalled: CodexPluginEntry[] = [];
+	for (const item of parsed.installed) {
+		const entry = parsePluginEntry(item, true);
+		if (!entry) {
+			throw new Error(
+				"Official Codex CLI returned a malformed entry in `installed` plugins.",
+			);
+		}
+		parsedInstalled.push(entry);
+	}
+	const parsedAvailable: CodexPluginEntry[] = [];
+	for (const item of parsed.available) {
+		const entry = parsePluginEntry(item, false);
+		if (!entry) {
+			throw new Error(
+				"Official Codex CLI returned a malformed entry in `available` plugins.",
+			);
+		}
+		parsedAvailable.push(entry);
+	}
+	return {
+		installed: dedupePluginEntries(parsedInstalled),
+		available: dedupePluginEntries(parsedAvailable),
+	};
+}
+
+/**
+ * Computes an opaque fingerprint of the active official Codex CLI account so
+ * multi-step operations like `plugins sync` can detect a concurrent `switch`
+ * before installing plugins onto the wrong account.
+ */
+export async function getActiveCodexAccountFingerprint(): Promise<string> {
+	const authPath = join(getCodexHomeDir(), "auth.json");
+	let authDigest = "missing";
+	try {
+		const raw = await withRetry(() => fs.readFile(authPath), {
+			maxAttempts: 5,
+			backoffMs: (attempt) => 10 * 2 ** (attempt - 1),
+			retryableCodes: ["EBUSY", "EPERM"],
+		});
+		authDigest = createHash("sha256").update(raw).digest("hex");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+			throw error;
+		}
+	}
+	const state = await loadCodexCliState({ forceRefresh: true }).catch(
+		() => null,
 	);
-	const available = dedupePluginEntries(
-		rawAvailable
-			.map((item) => parsePluginEntry(item, false))
-			.filter((item): item is CodexPluginEntry => item !== null),
-	);
-	return { installed, available };
+	return JSON.stringify({
+		authDigest,
+		activeAccountId: state?.activeAccountId ?? null,
+		activeEmail: state?.activeEmail ?? null,
+		authFileAccountId: state?.authFileAccountId ?? null,
+	});
 }
 
 function parseConnections(raw: unknown): CodexPluginConnectionAuth[] {

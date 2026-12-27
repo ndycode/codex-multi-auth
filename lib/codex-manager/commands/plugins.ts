@@ -1,4 +1,5 @@
 import {
+	getActiveCodexAccountFingerprint,
 	installCodexCliPlugin,
 	listCodexCliPlugins,
 	planPluginSync,
@@ -33,6 +34,7 @@ export interface PluginsCommandDeps {
 		pluginId: string,
 		entry?: CodexPluginEntry,
 	) => Promise<CodexPluginInstallResult>;
+	getAccountFingerprint?: () => Promise<string>;
 	confirmInstall?: (message: string) => Promise<boolean>;
 	isInteractive?: () => boolean;
 	logInfo?: (message: string) => void;
@@ -395,6 +397,7 @@ async function handleSyncSubcommand(
 			| "loadStore"
 			| "listCliPlugins"
 			| "installCliPlugin"
+			| "getAccountFingerprint"
 			| "confirmInstall"
 			| "isInteractive"
 			| "logInfo"
@@ -446,6 +449,18 @@ async function handleSyncSubcommand(
 		return 0;
 	}
 
+	let initialAccountFingerprint: string;
+	try {
+		initialAccountFingerprint = await deps.getAccountFingerprint();
+	} catch (error) {
+		deps.logError(
+			`Failed to read active Codex account state: ${
+				error instanceof Error ? error.message : String(error)
+			}`,
+		);
+		return 1;
+	}
+
 	let catalog: CodexPluginCatalog;
 	try {
 		catalog = await deps.listCliPlugins();
@@ -462,6 +477,7 @@ async function handleSyncSubcommand(
 	const emitJson = (extra: {
 		applied: boolean;
 		cancelled?: boolean;
+		accountChanged?: boolean;
 		actionRequired?: string;
 		installed: CodexPluginInstallResult[];
 		failed: CodexPluginInstallResult[];
@@ -477,6 +493,7 @@ async function handleSyncSubcommand(
 					dryRun,
 					applied: extra.applied,
 					...(extra.cancelled ? { cancelled: true } : {}),
+					...(extra.accountChanged ? { accountChanged: true } : {}),
 					...(extra.actionRequired
 						? { actionRequired: extra.actionRequired }
 						: {}),
@@ -608,27 +625,55 @@ async function handleSyncSubcommand(
 	const installed: CodexPluginInstallResult[] = [];
 	const failed: CodexPluginInstallResult[] = [];
 	const authRequired: CodexPluginAuthRequirement[] = [];
+	let accountChanged = false;
 
-	for (const item of plan.installable) {
-		const result = await deps.installCliPlugin(item.pluginId, item.entry);
-		if (result.ok) {
-			installed.push(result);
-			if (result.authRequirement) {
-				authRequired.push(result.authRequirement);
+	const hasAccountChanged = async (): Promise<boolean> => {
+		const currentFingerprint = await deps.getAccountFingerprint();
+		return currentFingerprint !== initialAccountFingerprint;
+	};
+
+	if (await hasAccountChanged()) {
+		accountChanged = true;
+	} else {
+		for (const item of plan.installable) {
+			if (await hasAccountChanged()) {
+				accountChanged = true;
+				break;
 			}
-		} else {
-			failed.push(result);
+			const result = await deps.installCliPlugin(item.pluginId, item.entry);
+			if (result.ok) {
+				installed.push(result);
+				if (result.authRequirement) {
+					authRequired.push(result.authRequirement);
+				}
+			} else {
+				failed.push(result);
+			}
 		}
 	}
 
 	if (json) {
 		emitJson({
-			applied: true,
+			applied: installed.length > 0 || failed.length > 0,
+			accountChanged,
 			installed,
 			failed,
 			authRequired,
 		});
-		return failed.length > 0 ? 1 : 0;
+		return accountChanged || failed.length > 0 ? 1 : 0;
+	}
+
+	if (accountChanged) {
+		deps.logError(
+			`Active Codex account changed during plugin sync (${installed.length} installed before aborting). Re-run \`codex-multi-auth plugins sync\` to plan against the new account.`,
+		);
+		if (authRequired.length > 0) {
+			deps.logInfo("Connections requiring separate authorization:");
+			for (const req of authRequired) {
+				deps.logInfo(formatAuthRequirementLine(req));
+			}
+		}
+		return 1;
 	}
 
 	deps.logInfo(
@@ -682,6 +727,8 @@ export async function runPluginsCommand(
 			deps.installCliPlugin ??
 			((pluginId: string, entry?: CodexPluginEntry) =>
 				installCodexCliPlugin(pluginId, entry)),
+		getAccountFingerprint:
+			deps.getAccountFingerprint ?? (() => getActiveCodexAccountFingerprint()),
 		confirmInstall:
 			deps.confirmInstall ?? ((message: string) => confirm(message, true)),
 		isInteractive:

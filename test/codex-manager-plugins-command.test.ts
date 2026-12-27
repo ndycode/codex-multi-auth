@@ -210,6 +210,25 @@ describe("codex-cli plugins boundary and planner", () => {
 		expect(result.error).toContain("Invalid plugin selector");
 		expect(execFile).not.toHaveBeenCalled();
 	});
+
+	it("rejects plugin catalogs with missing arrays or malformed entries", () => {
+		expect(() => parseCodexPluginCatalog("{}")).toThrow(
+			/missing `installed` or `available` arrays/i,
+		);
+		expect(() =>
+			parseCodexPluginCatalog(JSON.stringify({ installed: [], available: {} })),
+		).toThrow(/missing `installed` or `available` arrays/i);
+		expect(() =>
+			parseCodexPluginCatalog(
+				JSON.stringify({ installed: [{ broken: true }], available: [] }),
+			),
+		).toThrow(/malformed entry in `installed`/i);
+		expect(() =>
+			parseCodexPluginCatalog(
+				JSON.stringify({ installed: [], available: ["not-an-object"] }),
+			),
+		).toThrow(/malformed entry in `available`/i);
+	});
 });
 
 function createMemoryCommandDeps(
@@ -274,6 +293,7 @@ function createMemoryCommandDeps(
 					: undefined,
 		}),
 		confirmInstall: async () => true,
+		getAccountFingerprint: async () => "acct-1",
 		isInteractive: () => false,
 		logInfo: (msg) => infos.push(msg),
 		logError: (msg) => errors.push(msg),
@@ -487,6 +507,53 @@ describe("runPluginsCommand", () => {
 			installed: Array<{ pluginId: string }>;
 		};
 		expect(payload.source).toBe("cli");
+		expect(payload.installed.map((item) => item.pluginId)).toEqual([
+			"figma@openai-curated",
+		]);
+	});
+
+	it("aborts sync without installing if the active account changes while awaiting confirmation", async () => {
+		let currentAccount = "acct-1";
+		const installCliPlugin = vi.fn();
+		const { deps, errors } = createMemoryCommandDeps(["figma@openai-curated"], {
+			isInteractive: () => true,
+			getAccountFingerprint: async () => currentAccount,
+			confirmInstall: async () => {
+				currentAccount = "acct-2";
+				return true;
+			},
+			installCliPlugin,
+		});
+
+		const exitCode = await runPluginsCommand(["sync"], deps);
+		expect(exitCode).toBe(1);
+		expect(installCliPlugin).not.toHaveBeenCalled();
+		expect(errors.join("\n")).toContain("Active Codex account changed");
+	});
+
+	it("aborts remaining installs if the active account changes between plugin installs", async () => {
+		let currentAccount = "acct-1";
+		const installedCalls: string[] = [];
+		const { deps, infos } = createMemoryCommandDeps(
+			["figma@openai-curated", "github@openai-curated"],
+			{
+				getAccountFingerprint: async () => currentAccount,
+				installCliPlugin: async (pluginId, entry) => {
+					installedCalls.push(pluginId);
+					currentAccount = "acct-2";
+					return { ok: true, pluginId, version: entry?.version };
+				},
+			},
+		);
+
+		const exitCode = await runPluginsCommand(["sync", "--yes", "--json"], deps);
+		expect(exitCode).toBe(1);
+		expect(installedCalls).toEqual(["figma@openai-curated"]);
+		const payload = JSON.parse(infos[0] ?? "{}") as {
+			accountChanged?: boolean;
+			installed: Array<{ pluginId: string }>;
+		};
+		expect(payload.accountChanged).toBe(true);
 		expect(payload.installed.map((item) => item.pluginId)).toEqual([
 			"figma@openai-curated",
 		]);
