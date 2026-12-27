@@ -5,7 +5,7 @@
 [mcp_servers.claude_mem]
 command = "npx"
 args = ["-y", "claude-mem@17.18.1", "mcp"]
-# Uncomment to opt in explicitly:
+# Set enabled = true to opt in explicitly after choosing your project below:
 enabled = false
 
 [mcp_servers.claude_mem.env]

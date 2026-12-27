@@ -1,7 +1,9 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import * as http from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
 import path from "node:path";
+import { inspect } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import {
 	CLAUDE_MEM_HOMEPAGE_URL,
@@ -88,8 +90,19 @@ describe("claude-mem companion integration", () => {
 		expect(skillText).toContain(CLAUDE_MEM_OAUTH_REGISTER_URL);
 		expect(skillText).toContain(CLAUDE_MEM_HOMEPAGE_URL);
 		expect(tomlTemplate).toContain("enabled = false");
+		expect(tomlTemplate).toContain("Set enabled = true");
 		expect(tomlTemplate).toContain("claude-mem@17.18.1");
 		expect(tomlTemplate).toContain(CLAUDE_MEM_HOSTED_MCP_URL);
+
+		const pkgJson = JSON.parse(readFileSync("package.json", "utf8")) as {
+			exports?: Record<string, { types?: string; import?: string; default?: string }>;
+		};
+		expect(pkgJson.exports?.["./claude-mem"]).toEqual({
+			types: "./dist/lib/claude-mem.d.ts",
+			import: "./dist/lib/claude-mem.js",
+			default: "./dist/lib/claude-mem.js",
+		});
+		expect(skillText).toContain("codex-multi-auth/claude-mem");
 
 		const presets = getClaudeMemMcpPresets({ project: "codex-auth-demo" });
 		expect(presets.local.command).toEqual([...CLAUDE_MEM_LOCAL_STDIO_COMMAND]);
@@ -177,7 +190,6 @@ describe("claude-mem companion integration", () => {
 						count: 1,
 						observations: [
 							{ id: 20, project: "proj-a", title: "Matched" },
-							{ id: 21, project: "other", title: "Filtered out" },
 						],
 					}),
 				);
@@ -520,6 +532,11 @@ describe("claude-mem companion integration", () => {
 				);
 				return;
 			}
+			if (req.url === "/api/memory/save") {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(JSON.stringify({ saved: true, id: 501 }));
+				return;
+			}
 			res.writeHead(200, { "Content-Type": "application/json" });
 			res.end("[]");
 		});
@@ -570,6 +587,10 @@ describe("claude-mem companion integration", () => {
 				})
 			).ok,
 		).toBe(true);
+		const nestedSaveBody = JSON.parse(srv.requests.at(-1)?.body ?? "{}") as {
+			metadata?: { obj?: { k?: string } };
+		};
+		expect(nestedSaveBody.metadata?.obj?.k).toBe("[REDACTED_KEY]");
 	});
 
 	it("enforces Gate 2 fixes: refusal no-fallback, code-point >=20 length, JSON depth <=64, and bold prompt block filtering", async () => {
@@ -670,5 +691,308 @@ describe("claude-mem companion integration", () => {
 		expect(emojiSemantic.ok).toBe(true);
 		if (emojiSemantic.ok) expect(emojiSemantic.data.mode).toBe("semantic");
 		expect(srv.requests.at(-1)?.url).toBe("/api/context/semantic");
+	});
+
+	it("addresses review findings: worktree identity, repo token redaction, nested/bad metadata, stream destroy, 401/403 non-JSON, project context leak, and save confirmation", async () => {
+		// 1. Linked Git worktree resolves to shared repository identity
+		const sandbox = mkdtempSync(path.join(tmpdir(), "cma-wt-"));
+		try {
+			const mainRepo = path.join(sandbox, "main-repo");
+			const wtDir = path.join(sandbox, "feature-wt");
+			mkdirSync(path.join(mainRepo, ".git", "worktrees", "feature-wt"), { recursive: true });
+			writeFileSync(path.join(mainRepo, ".git", "HEAD"), "ref: refs/heads/main\n");
+			writeFileSync(path.join(mainRepo, ".git", "worktrees", "feature-wt", "commondir"), "../..\n");
+			writeFileSync(
+				path.join(mainRepo, ".git", "worktrees", "feature-wt", "gitdir"),
+				path.join(wtDir, ".git"),
+			);
+			mkdirSync(wtDir, { recursive: true });
+			writeFileSync(
+				path.join(wtDir, ".git"),
+				`gitdir: ${path.join(mainRepo, ".git", "worktrees", "feature-wt")}\n`,
+			);
+			expect(deriveClaudeMemProject(wtDir)).toBe(deriveClaudeMemProject(mainRepo));
+		} finally {
+			rmSync(sandbox, { recursive: true, force: true });
+		}
+
+		// 2. Repo tokens (cma_local_*, RT_ch_*, JWT) + nested newline sk- + non-serializable metadata
+		const fakeCma = "cma_local_AbCdEfGhIjKlMnOpQrStUvWx";
+		const fakeRt = "RT_ch_AbCdEfGhIjKlMnOpQrStUvWx";
+		const fakeJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signature123456";
+		const fakeSk = "\nsk-proj-NestedSecretKey1234567890";
+
+		let mode:
+			| "save-ok"
+			| "save-empty-obj"
+			| "save-error-obj"
+			| "save-arr"
+			| "save-empty-body"
+			| "sem-cross-only"
+			| "sem-403-html"
+			| "sem-401-text"
+			| "tl-cross-only"
+			| "redirect-stream" = "save-ok";
+		let redirectSocketClosed = false;
+
+		const srv = await startTestServer((req, res) => {
+			if (req.url === "/api/health" && mode === "redirect-stream") {
+				res.writeHead(302, { Location: "http://127.0.0.1:1/evil" });
+				res.write("chunk-1");
+				const timer = setInterval(() => {
+					if (!res.destroyed && !res.writableEnded) {
+						res.write("trickle");
+					} else {
+						clearInterval(timer);
+					}
+				}, 20);
+				res.on("close", () => {
+					redirectSocketClosed = true;
+					clearInterval(timer);
+				});
+				return;
+			}
+			if (req.url === "/api/memory/save") {
+				if (mode === "save-empty-obj") {
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end("{}");
+					return;
+				}
+				if (mode === "save-error-obj") {
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(JSON.stringify({ error: "quota exceeded" }));
+					return;
+				}
+				if (mode === "save-arr") {
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end("[]");
+					return;
+				}
+				if (mode === "save-empty-body") {
+					res.writeHead(200);
+					res.end();
+					return;
+				}
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(JSON.stringify({ saved: true, id: 777 }));
+				return;
+			}
+			if (req.url === "/api/context/semantic") {
+				if (mode === "sem-403-html") {
+					res.writeHead(403, { "Content-Type": "text/html" });
+					res.end("<html><body>Forbidden</body></html>");
+					return;
+				}
+				if (mode === "sem-401-text") {
+					res.writeHead(401, { "Content-Type": "text/plain" });
+					res.end("Unauthorized");
+					return;
+				}
+				if (mode === "sem-cross-only") {
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(
+						JSON.stringify({
+							context: "Project B secret summary",
+							count: 1,
+							observations: [{ id: 88, project: "proj-b", title: "Secret B" }],
+						}),
+					);
+					return;
+				}
+			}
+			if (req.url.startsWith("/api/timeline") && mode === "tl-cross-only") {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						text: "- #88 Secret B timeline",
+						observations: [{ id: 88, project: "proj-b", title: "Secret B" }],
+					}),
+				);
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		});
+		serversToClose.push(srv.close);
+
+		const client = new ClaudeMemClient({
+			enabled: true,
+			allowSave: true,
+			project: "proj-a",
+			workerUrl: srv.url,
+			timeoutMs: 1000,
+		});
+
+		// Verify synthetic token redaction across text, title, metadata keys & nested values
+		const saveRes = await client.saveMemory({
+			title: `Title ${fakeCma} ${fakeRt}`,
+			text: `Body ${fakeCma} ${fakeRt} ${fakeJwt}`,
+			metadata: {
+				[`key_${fakeCma}`]: fakeRt,
+				access_token: "raw-access-value",
+				details: { key: fakeSk, jwt: fakeJwt },
+				optional: undefined,
+			},
+		});
+		expect(saveRes).toEqual({ ok: true, data: { saved: true, id: 777 } });
+		const rawSaved = srv.requests.at(-1)?.body ?? "";
+		expect(rawSaved).not.toContain(fakeCma);
+		expect(rawSaved).not.toContain(fakeRt);
+		expect(rawSaved).not.toContain(fakeJwt);
+		expect(rawSaved).not.toContain("NestedSecretKey");
+		expect(rawSaved).not.toContain("raw-access-value");
+
+		// BigInt and circular metadata fail closed locally with zero HTTP requests
+		const countBeforeBadMeta = srv.requests.length;
+		const circular: Record<string, unknown> = {};
+		circular.self = circular;
+		const bigRes = await client.saveMemory({
+			text: "ok",
+			metadata: { big: BigInt(42) as unknown },
+		});
+		const circRes = await client.saveMemory({ text: "ok", metadata: circular });
+		expect(bigRes.ok).toBe(false);
+		expect(circRes.ok).toBe(false);
+		expect(srv.requests.length).toBe(countBeforeBadMeta);
+
+		// Save confirmation checks: {}, {"error": ...}, [], empty body must be refused
+		for (const m of ["save-empty-obj", "save-error-obj", "save-arr", "save-empty-body"] as const) {
+			mode = m;
+			const unconfirmed = await client.saveMemory({ text: "note" });
+			expect(unconfirmed.ok).toBe(false);
+			expect(unconfirmed.ok ? false : unconfirmed.refused).toBe(true);
+		}
+
+		// Non-JSON 403 HTML and 401 text return refused=true with ZERO fallback /api/search calls
+		const before403 = srv.requests.length;
+		mode = "sem-403-html";
+		const res403 = await client.semanticContext({ query: "long semantic query 403 html" });
+		expect(res403.ok).toBe(false);
+		expect(res403.ok ? false : res403.refused).toBe(true);
+		expect(srv.requests.length).toBe(before403 + 1);
+
+		mode = "sem-401-text";
+		const res401 = await client.semanticContext({ query: "long semantic query 401 text" });
+		expect(res401.ok).toBe(false);
+		expect(res401.ok ? false : res401.refused).toBe(true);
+		expect(srv.requests.length).toBe(before403 + 2);
+
+		// Cross-project semantic & timeline responses cannot leak foreign text
+		mode = "sem-cross-only";
+		const crossSem = await client.semanticContext({ query: "long semantic cross project" });
+		expect(crossSem.ok).toBe(false);
+		expect(crossSem.ok ? false : crossSem.refused).toBe(true);
+
+		mode = "tl-cross-only";
+		const crossTl = await client.timeline({ anchor: 88 });
+		expect(crossTl.ok).toBe(true);
+		if (crossTl.ok) {
+			expect(crossTl.data.observations).toEqual([]);
+			expect(crossTl.data.ids).toEqual([]);
+			expect(crossTl.data.rawText).toBeUndefined();
+		}
+
+		// Streaming 302 redirect destroys the response socket immediately
+		mode = "redirect-stream";
+		const streamRedir = await client.health();
+		expect(streamRedir.ok).toBe(false);
+		await new Promise((r) => setTimeout(r, 80));
+		expect(redirectSocketClosed).toBe(true);
+	});
+
+	it("enforces Gate 2 R2 invariants: token masking, health/batch isError, timeline anchor<=0, and nested <private header scrubbing", async () => {
+		// 1. Token is never exposed in JSON.stringify(client) or util.inspect(client)
+		const secretClient = new ClaudeMemClient({
+			enabled: true,
+			project: "proj-a",
+			token: "super-secret-client-token-99",
+		});
+		expect(JSON.stringify(secretClient)).not.toContain("super-secret-client-token-99");
+		expect(inspect(secretClient)).not.toContain("super-secret-client-token-99");
+
+		// 5. Nested <private inside unclosed opener header MUST NOT leak SECRET
+		expect(
+			scrubPrivateTags("KEEP <private <private>inner</private>>SECRET</private> END"),
+		).toEqual({
+			ok: true,
+			value: "KEEP  END",
+			strippedSpans: 1,
+		});
+		expect(
+			scrubPrivateTags("<private x='1'<private>2</private>>SECRET</private>ok"),
+		).toEqual({
+			ok: true,
+			value: "ok",
+			strippedSpans: 1,
+		});
+
+		let healthMode: "isError" | "array" | "ok" = "isError";
+		let batchMode: "isError" | "missing-id" = "isError";
+		const srv = await startTestServer((req, res) => {
+			if (req.url === "/api/health") {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				if (healthMode === "isError") {
+					res.end(JSON.stringify({ isError: true }));
+				} else if (healthMode === "array") {
+					res.end("[]");
+				} else {
+					res.end(JSON.stringify({ status: "ok" }));
+				}
+				return;
+			}
+			if (req.url === "/api/observations/batch") {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				if (batchMode === "isError") {
+					res.end(JSON.stringify({ isError: true }));
+				} else {
+					res.end(
+						JSON.stringify({
+							observations: [
+								{ id: 10, project: "proj-a", text: "valid" },
+								{ project: "proj-a", text: "missing id" },
+								{ id: "", project: "proj-a", text: "empty id" },
+							],
+						}),
+					);
+				}
+				return;
+			}
+			res.writeHead(200, { "Content-Type": "application/json" });
+			res.end("{}");
+		});
+		serversToClose.push(srv.close);
+
+		const client = new ClaudeMemClient({
+			enabled: true,
+			project: "proj-a",
+			workerUrl: srv.url,
+			token: "tok-999",
+		});
+
+		// 2. /api/health rejects 200 OK {"isError": true} and []
+		healthMode = "isError";
+		expect((await client.health()).ok).toBe(false);
+		healthMode = "array";
+		expect((await client.health()).ok).toBe(false);
+		healthMode = "ok";
+		expect((await client.health()).ok).toBe(true);
+
+		// 3. /api/timeline rejects anchor <= 0 (e.g. anchor: 0) locally with 0 HTTP calls
+		const beforeTl = srv.requests.length;
+		expect((await client.timeline({ anchor: 0 })).ok).toBe(false);
+		expect((await client.timeline({ anchor: -5 })).ok).toBe(false);
+		expect((await client.timeline({ anchor: 1.5 })).ok).toBe(false);
+		expect(srv.requests.length).toBe(beforeTl);
+
+		// 4. /api/observations/batch rejects 200 OK {"isError": true} and drops missing-id rows
+		batchMode = "isError";
+		expect((await client.getObservationsBatch({ ids: [10] })).ok).toBe(false);
+		batchMode = "missing-id";
+		const batchClean = await client.getObservationsBatch({ ids: [10] });
+		expect(batchClean.ok).toBe(true);
+		if (batchClean.ok) {
+			expect(batchClean.data.observations).toHaveLength(1);
+			expect(batchClean.data.observations[0]?.id).toBe(10);
+		}
 	});
 });

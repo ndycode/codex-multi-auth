@@ -53,7 +53,7 @@ url = "https://cmem.ai/api/mcp"
 
 ## Companion TypeScript Helper (Disabled by Default)
 
-For Node tooling that pairs with `codex-multi-auth` (`dist/lib/claude-mem.js`), the optional loopback client stays disabled unless `CLAUDE_MEM_ENABLED=true` and `CLAUDE_MEM_PROJECT` are explicitly set:
+For Node tooling that pairs with `codex-multi-auth` (`codex-multi-auth/claude-mem`), the optional loopback client stays disabled unless `CLAUDE_MEM_ENABLED=true` and `CLAUDE_MEM_PROJECT` are explicitly set:
 
 - Writes (`POST /api/memory/save`) remain disabled (`allowSave: false`) unless explicitly opted in.
 - `<private>` scopes and common credentials (`Bearer`, API keys, PEM keys) are scrubbed locally before any write, failing closed on oversized or un-scrubbable payloads.
