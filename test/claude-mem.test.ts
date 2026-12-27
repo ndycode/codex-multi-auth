@@ -750,6 +750,9 @@ describe("claude-mem companion integration", () => {
 			expect(deriveClaudeMemProject("C:/Users/dev/repo")).toBe(
 				deriveClaudeMemProject("C:\\Users\\dev\\repo"),
 			);
+			expect(deriveClaudeMemProject("\\\\server\\share\\repo")).not.toBe(
+				deriveClaudeMemProject("\\server\\share\\repo"),
+			);
 		} finally {
 			await removeWithRetry(sandbox, { recursive: true, force: true });
 		}
@@ -962,12 +965,20 @@ describe("claude-mem companion integration", () => {
 		mode = "redirect-stream";
 		const streamRedir = await client.health();
 		expect(streamRedir.ok).toBe(false);
-		await Promise.race([
-			redirectClosedPromise,
-			new Promise<never>((_, reject) =>
-				setTimeout(() => reject(new Error("Timed out waiting for redirect socket close")), 2000),
-			),
-		]);
+		let redirectTimeout: ReturnType<typeof setTimeout> | null = null;
+		try {
+			await Promise.race([
+				redirectClosedPromise,
+				new Promise<never>((_, reject) => {
+					redirectTimeout = setTimeout(
+						() => reject(new Error("Timed out waiting for redirect socket close")),
+						2000,
+					);
+				}),
+			]);
+		} finally {
+			if (redirectTimeout !== null) clearTimeout(redirectTimeout);
+		}
 		expect(redirectSocketClosed).toBe(true);
 
 		// Trickling 2xx response must still hit the end-to-end wall-clock deadline
@@ -1016,6 +1027,24 @@ describe("claude-mem companion integration", () => {
 		expect(inspect(secretClient)).not.toContain("super-secret-url-pass");
 		expect(JSON.stringify(secretClient)).not.toContain("alice:");
 		expect(inspect(secretClient)).not.toContain("alice:");
+
+		const querySecretClient = new ClaudeMemClient({
+			enabled: true,
+			project: "proj-a",
+			workerUrl: "http://127.0.0.1:37777/?token=query-secret-99#frag-secret",
+		});
+		expect(JSON.stringify(querySecretClient)).not.toContain("query-secret-99");
+		expect(inspect(querySecretClient)).not.toContain("query-secret-99");
+		expect(JSON.stringify(querySecretClient)).not.toContain("frag-secret");
+
+		const schemelessCredClient = new ClaudeMemClient({
+			enabled: true,
+			project: "proj-a",
+			workerUrl: "alice:schemeless-pass-99@127.0.0.1:37777",
+		});
+		expect(JSON.stringify(schemelessCredClient)).not.toContain("schemeless-pass-99");
+		expect(inspect(schemelessCredClient)).not.toContain("schemeless-pass-99");
+		expect(schemelessCredClient.toJSON().workerUrl).toBe("[REDACTED]");
 
 		// 5. Nested <private inside unclosed opener header MUST NOT leak SECRET
 		expect(

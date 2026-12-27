@@ -108,7 +108,7 @@ export function deriveClaudeMemProject(directory: string): string | null {
 		/^[A-Za-z]:[\\/]/.test(rawIdentityRoot) ||
 		rawIdentityRoot.startsWith("\\\\");
 	const identityRoot = isWindowsPath
-		? rawIdentityRoot.replace(/\\+/g, "/").replace(/\/+$/, "")
+		? rawIdentityRoot.replace(/\\/g, "/").replace(/\/+$/, "")
 		: rawIdentityRoot;
 	const lastSegment = isWindowsPath
 		? (identityRoot.split("/").pop() ?? "")
@@ -861,13 +861,16 @@ function exceedsJsonNestingDepth(
 function sanitizeWorkerUrlForDisplay(rawUrl: string): string {
 	try {
 		const parsed = new URL(rawUrl);
-		if (parsed.username || parsed.password) {
-			parsed.username = "";
-			parsed.password = "";
+		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+			return "[REDACTED]";
 		}
+		parsed.username = "";
+		parsed.password = "";
+		parsed.search = "";
+		parsed.hash = "";
 		return parsed.toString().replace(/\/$/, "");
 	} catch {
-		return rawUrl.replace(/(\/\/)[^/@\s]+@/, "$1[REDACTED]@");
+		return "[REDACTED]";
 	}
 }
 
