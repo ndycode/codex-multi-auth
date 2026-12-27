@@ -70,7 +70,14 @@ interface TimingHistory {
 	item: Item;
 }
 
+interface WindowReplacement {
+	bytes: number;
+	end: number;
+	output: Item[];
+}
+
 interface Turn {
+	window?: WindowReplacement;
 	expires: number;
 	inputLength: number;
 	prefix: string;
@@ -83,9 +90,18 @@ function fingerprint(items: unknown[]): string {
 }
 
 /** Native clients can drop timing items before sending tool results. Keep only those
- * items in memory, scoped to one provider credential, model, thread and turn. */
+ * items and any refreshed compact window in memory, scoped to one provider credential, model, thread and turn. */
 export class PersistentTurns {
 	private readonly turns = new Map<string, Turn>();
+
+	// Bound retained compact windows across all active turns, including user
+	// messages returned alongside the encrypted summary.
+	private trimWindows() {
+		let bytes = 0;
+		for (const [key, turn] of [...this.turns.entries()].reverse()) {
+			if (turn.window && (bytes += turn.window.bytes) > 32 * 1024 * 1024) this.turns.delete(key);
+		}
+	}
 
 	constructor(private readonly now: () => number) {}
 
@@ -107,8 +123,25 @@ export class PersistentTurns {
 		const history = hasDeadline ? [] : prior?.history ?? [];
 		// When switching an existing chat, the clock and Persistent must be
 		// activated together after the old outputs, never retroactively.
-		const switching = !prior && !hasDeadline && input.some(item => isRecord(item) &&
-			(item.role === "assistant" || item.type === "reasoning" || item.type === "function_call" || item.type === "custom_tool_call"));
+		let compactAt = -1;
+		let lastOutput = -1;
+		for (const [index, item] of input.entries()) {
+			if (!isRecord(item)) continue;
+			if (item.type === "compaction") compactAt = index;
+			if (item.role === "assistant" || item.type === "reasoning" || item.type === "function_call" ||
+				item.type === "custom_tool_call" || item.type === "web_search_call" ||
+				item.type === "function_call_output" || item.type === "custom_tool_call_output") lastOutput = index;
+		}
+		const switching = !prior && !hasDeadline && compactAt < 0 && lastOutput >= 0;
+		// Tool updates require full tool history. A compacted chat must start with
+		// the hosted clock at request level. Refresh completed output only, never
+		// compact the new user request or a pending tool continuation.
+		let window = prior?.window;
+		const end = lastOutput + 1;
+		const compactInput = !prior && !hasDeadline && compactAt >= 0 && lastOutput > compactAt &&
+			input.slice(end).some(item => isRecord(item) && item.role === "user") && body.generate !== false
+			? input.slice(0, end).filter(item => !isRecord(item) || item.type !== "configuration_update")
+			: undefined;
 		const updateAt = switching ? input.length : prior?.updateAt;
 		const reasoning = isRecord(payload.reasoning) ? { ...payload.reasoning } : {};
 		delete reasoning.effort;
@@ -141,6 +174,13 @@ export class PersistentTurns {
 			while (index < input.length) restored.push(input[index++]);
 			payload.input = restored;
 		}
+		// Timing offsets are in native input coordinates. Apply the replacement last.
+		if (window && Array.isArray(payload.input))
+			payload.input = [...window.output, ...payload.input.slice(window.end)];
+		const applyWindow = (output: Item[]) => {
+			window = { end, output, bytes: Buffer.byteLength(JSON.stringify(output)) };
+			payload.input = [...output, ...input.slice(end)];
+		};
 		const include = payload.include ?? [];
 		if (Array.isArray(include) && !include.includes("reasoning.encrypted_content"))
 			payload.include = [...include, "reasoning.encrypted_content"];
@@ -152,9 +192,10 @@ export class PersistentTurns {
 			const next = [...history, ...added];
 			if (next.length > maxTimingItems || Buffer.byteLength(JSON.stringify(next)) > maxTimingBytes) return;
 			if (this.turns.size >= 128 && !this.turns.has(key)) this.turns.delete(this.turns.keys().next().value ?? "");
-			this.turns.set(key, { inputLength, prefix, updateAt, history: next, expires: prior?.expires ?? now + 86_400_000 });
+			this.turns.set(key, { inputLength, prefix, updateAt, window, history: next, expires: prior?.expires ?? now + 86_400_000 });
+			if (window) this.trimWindows();
 		};
-		return { payload, response: (res: Response) => nativeResponse(res, alias, inputLength, remember) };
+		return { payload, compactInput, applyWindow, response: (res: Response) => nativeResponse(res, alias, inputLength, remember) };
 	}
 }
 

@@ -200,8 +200,12 @@ with the hosted clock, a 24-hour deadline and `store: false`. An explicit
 `persistent` effort also selects this mode. A bare `disabled` without a
 Persistent selection in Codex turn metadata does not activate it. Long runs
 can consume more tokens. No additional automatic probes are required.
-The router retains API clock and deadline items in memory for tool
-continuations. Restarting the router clears this history.
+Switching a previously compacted chat to Persistent after more model output
+requires a fresh summary. The router sends the completed prefix to the same
+credential's `/responses/compact` endpoint before generating. This can incur
+additional charges. The router keeps the returned window (which may include
+messages), clock and deadline items in bounded memory for tool continuations.
+Restarting the router clears this history.
 
 While a CLI/app router is running, enabled API/ZDR routes with
 `probeCapabilities: true` also receive a daily capability check of their visible

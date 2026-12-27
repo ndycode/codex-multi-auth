@@ -211,3 +211,84 @@ it("reserves the hosted clock when a restored chat introduced local tools increm
 	]);
 	expect(local.name).toBe("clock");
 });
+
+it("refreshes a compacted prefix once before Persistent and keeps the new user turn and tool continuation", async () => {
+	const compact = { type: "compaction", encrypted_content: "old" };
+	const prefix = [compact, { type: "function_call", call_id: "old" }, { type: "function_call_output", call_id: "old" },
+		{ role: "assistant", content: "finished" }];
+	const current = [{ role: "developer", content: "new" }, { role: "user", content: "start" }];
+	const window = [{ role: "user", content: "retained" }, { ...compact, encrypted_content: "fresh" }];
+	const timing = { type: "reasoning_deadline", id: "rd_fixture" };
+	const call = { type: "function_call", call_id: "new" };
+	const sent: Record<string, unknown>[] = [];
+	const runtime = new ApiModelRuntime(async (url, init) => {
+		if (String(url).endsWith("/models")) return Response.json({ data: [{ id: "example" }] });
+		expect(new Headers(init?.headers).get("authorization")).toBe("Bearer fixture");
+		const body = JSON.parse(String(init?.body));
+		if (String(url).endsWith("/compact")) {
+			expect(String(url)).toBe("https://us.api.openai.com/v1/responses/compact");
+			expect(body.input).toEqual(prefix);
+			sent.push(body);
+			return Response.json({ output: window });
+		}
+		sent.push(body);
+		return Response.json({ status: "completed", output: [timing, call] });
+	});
+	const input = [...prefix, ...current];
+	const request = { ...native, input, client_metadata: {
+		"x-codex-turn-metadata": JSON.stringify({ reasoning_effort: "persistent", thread_id: "chat", turn_id: "one" }),
+	} };
+	const routes = [{ ...route, region: "us" as const }];
+	const first = await runtime.request("zdr/example", request, routes);
+	await first.text();
+	runtime.completeRequest(first, true);
+	const result = { type: "function_call_output", call_id: "new", output: "OK" };
+	const next = await runtime.request("zdr/example", { ...request, input: [...input, call, result] }, routes);
+	await next.text();
+	expect(sent).toHaveLength(3);
+	expect(sent[1]).toMatchObject({ store: false, tools: [{ type: "clock" }], reasoning: { experimental: { persistent: { deadline: "24h" } } } });
+	expect(sent[1]?.input).toEqual([...window, ...current]);
+	expect(sent[2]?.input).toEqual([...window, ...current, timing, call, result]);
+});
+
+it("never generates on an invalid compact response or silently discards the original history", async () => {
+	const paths: string[] = [];
+	const runtime = new ApiModelRuntime(async (url) => {
+		if (String(url).endsWith("/models")) return Response.json({ data: [{ id: "example" }] });
+		paths.push(new URL(String(url)).pathname);
+		return Response.json({ output: [] });
+	});
+	const res = await runtime.request("zdr/example", { ...native, input: [
+		{ type: "compaction", encrypted_content: "old" }, { role: "assistant" }, { role: "user" },
+	] }, [route]);
+	expect(paths).toEqual(["/v1/responses/compact"]);
+	expect(res.status).toBe(502);
+});
+
+it("starts directly after fresh compaction and skips prewarm and unfinished turns", () => {
+	const turns = new PersistentTurns(Date.now);
+	const compact = { type: "compaction", encrypted_content: "opaque" };
+	const user = { role: "user", content: "next" };
+	const fresh = turns.prepare({ ...native, input: [compact, user] }, {}, "key");
+	expect(fresh.compactInput).toBeUndefined();
+	expect(fresh.payload.input).toEqual([compact, user]);
+	expect(fresh.payload.tools).toEqual([{ type: "clock" }]);
+	const input = [compact, { role: "assistant" }, user];
+	expect(turns.prepare({ ...native, input, generate: false }, {}, "key").compactInput).toBeUndefined();
+	expect(turns.prepare({ ...native, input: input.slice(0, 2) }, {}, "key").compactInput).toBeUndefined();
+});
+
+it("does not compact fixed effort requests or generate after a failed summary", async () => {
+	const paths: string[] = [];
+	const runtime = new ApiModelRuntime(async (url) => {
+		if (String(url).endsWith("/models")) return Response.json({ data: [{ id: "example" }] });
+		paths.push(new URL(String(url)).pathname);
+		return String(url).endsWith("/compact") ? new Response(null, { status: 429 }) : Response.json({});
+	});
+	const input = [{ type: "compaction" }, { role: "assistant" }, { role: "user" }];
+	const fixed = await runtime.request("zdr/example", { input, reasoning: { effort: "max" } }, [route]);
+	runtime.completeRequest(fixed, true);
+	const result = await runtime.request("zdr/example", { input, ...native }, [route]);
+	expect(result.status).toBe(429);
+	expect(paths).toEqual(["/v1/responses", "/v1/responses/compact"]);
+});

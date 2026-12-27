@@ -497,12 +497,38 @@ export class ApiModelRuntime {
 			const controller = new AbortController();
 			const abort = () => controller.abort();
 			signal?.addEventListener("abort", abort, { once: true });
-			const timer = setTimeout(abort, 60000);
+			let timer = setTimeout(abort, 60000);
 			try {
 				const turn = persistent
 					? this.persistentTurns.prepare(payload, persistent, this.key(credential))
 					: undefined;
 				onAttempt?.(routes.indexOf(credential));
+				if (turn?.compactInput) {
+					clearTimeout(timer);
+					timer = setTimeout(abort, 300_000);
+					const compactBody = applyModelDaybreakProgram({
+						model: route.upstreamModel, input: turn.compactInput,
+						...(payload.access_programs ? { access_programs: payload.access_programs } : {}),
+					}, credential, route.upstreamModel);
+					const compact = await this.fetchImpl(`${apiBaseUrl(credential)}/responses/compact`, {
+						method: "POST", redirect: "error", signal: controller.signal,
+						headers: { authorization: `Bearer ${credential.apiKey}`, "content-type": "application/json" },
+						body: JSON.stringify(compactBody),
+					});
+					if (!compact.ok) {
+						await compact.body?.cancel();
+						return this.failure(compact.status, "persistent_compaction_failed");
+					}
+					const data = await boundedJson(compact);
+					if (!isRecord(data) || !Array.isArray(data.output) || !data.output.every(isRecord) ||
+						!data.output.some(item => item.type === "compaction" && typeof item.encrypted_content === "string" && item.encrypted_content))
+						return this.failure(502, "invalid_persistent_compaction");
+					turn.applyWindow(data.output);
+					if (signal?.aborted) throw new ClientCancellationError();
+					if (controller.signal.aborted) return this.failure(504, "persistent_compaction_timeout");
+					clearTimeout(timer);
+					timer = setTimeout(abort, 60000);
+				}
 				const response = await this.fetchImpl(
 					`${apiBaseUrl(credential)}/responses`,
 					{
