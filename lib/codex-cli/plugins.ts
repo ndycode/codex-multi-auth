@@ -1,0 +1,434 @@
+import { execFile } from "node:child_process";
+import { normalizePluginId } from "../plugin-sync-store.js";
+import { isRecord } from "../utils.js";
+import { resolveInstalledCodexBin, type ResolvedCodexBin } from "./bin.js";
+
+export type CodexPluginAuthPolicy =
+	| "ON_INSTALL"
+	| "ON_USE"
+	| "NONE"
+	| (string & {});
+
+export type CodexPluginInstallPolicy =
+	| "AVAILABLE"
+	| "INSTALLED_BY_DEFAULT"
+	| "NOT_AVAILABLE"
+	| (string & {});
+
+export interface CodexPluginEntry {
+	pluginId: string;
+	name: string;
+	marketplaceName: string;
+	version?: string;
+	installed: boolean;
+	enabled?: boolean;
+	installPolicy?: CodexPluginInstallPolicy;
+	authPolicy?: CodexPluginAuthPolicy;
+}
+
+export interface CodexPluginCatalog {
+	installed: CodexPluginEntry[];
+	available: CodexPluginEntry[];
+}
+
+export interface CodexPluginConnectionAuth {
+	id?: string;
+	name: string;
+	authUrl?: string;
+}
+
+export interface CodexPluginAuthRequirement {
+	pluginId: string;
+	authPolicy?: CodexPluginAuthPolicy;
+	connections: CodexPluginConnectionAuth[];
+	reason: string;
+}
+
+export interface CodexPluginInstallResult {
+	ok: boolean;
+	pluginId: string;
+	version?: string;
+	installedPath?: string;
+	authRequirement?: CodexPluginAuthRequirement;
+	error?: string;
+}
+
+export type PluginSyncPlanItem =
+	| {
+			pluginId: string;
+			status: "already_installed";
+			entry: CodexPluginEntry;
+	  }
+	| {
+			pluginId: string;
+			status: "installable";
+			entry: CodexPluginEntry;
+	  }
+	| {
+			pluginId: string;
+			status: "unavailable";
+			reason: "not_in_marketplace" | "install_policy_not_available";
+			entry?: CodexPluginEntry;
+	  };
+
+export interface PluginSyncPlan {
+	desired: string[];
+	alreadyInstalled: Extract<PluginSyncPlanItem, { status: "already_installed" }>[];
+	installable: Extract<PluginSyncPlanItem, { status: "installable" }>[];
+	unavailable: Extract<PluginSyncPlanItem, { status: "unavailable" }>[];
+	preservedExisting: CodexPluginEntry[];
+}
+
+export interface CodexCliPluginsDeps {
+	resolveBin?: () => Promise<ResolvedCodexBin | null>;
+	execFile?: (
+		file: string,
+		args: readonly string[],
+		options: { timeout: number },
+	) => Promise<{ stdout: string; stderr: string }>;
+}
+
+const LIST_TIMEOUT_MS = 30_000;
+const INSTALL_TIMEOUT_MS = 120_000;
+
+const defaultExecFile: NonNullable<CodexCliPluginsDeps["execFile"]> = (
+	file,
+	args,
+	options,
+) =>
+	new Promise((resolve, reject) => {
+		execFile(
+			file,
+			[...args],
+			{
+				...options,
+				encoding: "utf8",
+				windowsHide: true,
+				maxBuffer: 8 * 1024 * 1024,
+			},
+			(error, stdout, stderr) => {
+				if (error) {
+					const err = error as Error & { stdout?: string; stderr?: string };
+					err.stdout = String(stdout ?? "");
+					err.stderr = String(stderr ?? "");
+					reject(err);
+				} else {
+					resolve({
+						stdout: String(stdout ?? ""),
+						stderr: String(stderr ?? ""),
+					});
+				}
+			},
+		);
+	});
+
+function asNonEmptyString(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const trimmed = value.trim();
+	return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function parsePluginEntry(
+	raw: unknown,
+	defaultInstalled: boolean,
+): CodexPluginEntry | null {
+	if (!isRecord(raw)) return null;
+	const rawId = asNonEmptyString(raw.pluginId);
+	const rawName = asNonEmptyString(raw.name);
+	const rawMarketplace = asNonEmptyString(raw.marketplaceName);
+	const candidateId =
+		rawId ?? (rawName && rawMarketplace ? `${rawName}@${rawMarketplace}` : null);
+	if (!candidateId) return null;
+	const pluginId = normalizePluginId(candidateId);
+	if (!pluginId) return null;
+	const atIndex = pluginId.indexOf("@");
+	const name = rawName ?? pluginId.slice(0, atIndex);
+	const marketplaceName = rawMarketplace ?? pluginId.slice(atIndex + 1);
+	return {
+		pluginId,
+		name,
+		marketplaceName,
+		version: asNonEmptyString(raw.version),
+		installed:
+			typeof raw.installed === "boolean" ? raw.installed : defaultInstalled,
+		enabled: typeof raw.enabled === "boolean" ? raw.enabled : undefined,
+		installPolicy: asNonEmptyString(raw.installPolicy),
+		authPolicy: asNonEmptyString(raw.authPolicy),
+	};
+}
+
+function dedupePluginEntries(
+	entries: readonly CodexPluginEntry[],
+): CodexPluginEntry[] {
+	const byId = new Map<string, CodexPluginEntry>();
+	for (const entry of entries) {
+		if (!byId.has(entry.pluginId)) {
+			byId.set(entry.pluginId, entry);
+		}
+	}
+	return [...byId.values()].sort((a, b) => a.pluginId.localeCompare(b.pluginId));
+}
+
+export function parseCodexPluginCatalog(stdout: string): CodexPluginCatalog {
+	const parsed: unknown = JSON.parse(stdout);
+	if (!isRecord(parsed)) {
+		throw new Error("Official Codex CLI returned an invalid plugin catalog.");
+	}
+	const rawInstalled = Array.isArray(parsed.installed) ? parsed.installed : [];
+	const rawAvailable = Array.isArray(parsed.available) ? parsed.available : [];
+	const installed = dedupePluginEntries(
+		rawInstalled
+			.map((item) => parsePluginEntry(item, true))
+			.filter((item): item is CodexPluginEntry => item !== null),
+	);
+	const available = dedupePluginEntries(
+		rawAvailable
+			.map((item) => parsePluginEntry(item, false))
+			.filter((item): item is CodexPluginEntry => item !== null),
+	);
+	return { installed, available };
+}
+
+function parseConnections(raw: unknown): CodexPluginConnectionAuth[] {
+	if (!Array.isArray(raw)) return [];
+	const connections: CodexPluginConnectionAuth[] = [];
+	for (const item of raw) {
+		if (typeof item === "string") {
+			const name = item.trim();
+			if (name.length > 0) connections.push({ name });
+			continue;
+		}
+		if (!isRecord(item)) continue;
+		const name =
+			asNonEmptyString(item.name) ??
+			asNonEmptyString(item.title) ??
+			asNonEmptyString(item.id);
+		if (!name) continue;
+		connections.push({
+			id: asNonEmptyString(item.id),
+			name,
+			authUrl:
+				asNonEmptyString(item.installUrl) ??
+				asNonEmptyString(item.authUrl) ??
+				asNonEmptyString(item.url),
+		});
+	}
+	return connections;
+}
+
+export function extractPluginAuthRequirement(
+	pluginId: string,
+	rawPayload: unknown,
+	fallbackEntry?: CodexPluginEntry,
+): CodexPluginAuthRequirement | undefined {
+	const record = isRecord(rawPayload) ? rawPayload : {};
+	const authPolicy =
+		asNonEmptyString(record.authPolicy) ?? fallbackEntry?.authPolicy;
+	const connections = [
+		...parseConnections(record.appsNeedingAuth),
+		...parseConnections(record.connectionsRequiringAuth),
+		...parseConnections(record.authRequiredConnections),
+	];
+	const normalizedPolicy = authPolicy?.toUpperCase();
+	if (normalizedPolicy === "ON_INSTALL") {
+		return {
+			pluginId,
+			authPolicy,
+			connections,
+			reason:
+				connections.length > 0
+					? "Requires separate authorization for connected apps"
+					: "Requires separate authorization to finish connecting",
+		};
+	}
+	if (normalizedPolicy === "ON_USE") {
+		return {
+			pluginId,
+			authPolicy,
+			connections,
+			reason:
+				connections.length > 0
+					? "Requires separate authorization for connected apps when used"
+					: "Requires separate authorization when first used",
+		};
+	}
+	if (connections.length > 0) {
+		return {
+			pluginId,
+			authPolicy,
+			connections,
+			reason: "Requires separate authorization for connected apps",
+		};
+	}
+	return undefined;
+}
+
+/**
+ * Pure domain planner that compares a user-selected plugin list against the
+ * current account's official Codex CLI catalog.
+ *
+ * - Existing plugins on the account are never scheduled for removal.
+ * - Marketplace access and `installPolicy: NOT_AVAILABLE` are respected.
+ */
+export function planPluginSync(
+	desiredPluginIds: readonly string[],
+	catalog: CodexPluginCatalog,
+): PluginSyncPlan {
+	const desired: string[] = [];
+	const desiredSet = new Set<string>();
+	for (const rawId of desiredPluginIds) {
+		const normalized = normalizePluginId(rawId);
+		if (!normalized || desiredSet.has(normalized)) continue;
+		desiredSet.add(normalized);
+		desired.push(normalized);
+	}
+
+	const installedById = new Map(
+		catalog.installed.map((entry) => [entry.pluginId, entry]),
+	);
+	const availableById = new Map(
+		catalog.available.map((entry) => [entry.pluginId, entry]),
+	);
+
+	const alreadyInstalled: PluginSyncPlan["alreadyInstalled"] = [];
+	const installable: PluginSyncPlan["installable"] = [];
+	const unavailable: PluginSyncPlan["unavailable"] = [];
+
+	for (const pluginId of desired) {
+		const installedEntry = installedById.get(pluginId);
+		if (installedEntry) {
+			alreadyInstalled.push({
+				pluginId,
+				status: "already_installed",
+				entry: installedEntry,
+			});
+			continue;
+		}
+		const availableEntry = availableById.get(pluginId);
+		if (!availableEntry) {
+			unavailable.push({
+				pluginId,
+				status: "unavailable",
+				reason: "not_in_marketplace",
+			});
+			continue;
+		}
+		if (availableEntry.installPolicy?.toUpperCase() === "NOT_AVAILABLE") {
+			unavailable.push({
+				pluginId,
+				status: "unavailable",
+				reason: "install_policy_not_available",
+				entry: availableEntry,
+			});
+			continue;
+		}
+		installable.push({
+			pluginId,
+			status: "installable",
+			entry: availableEntry,
+		});
+	}
+
+	const preservedExisting = catalog.installed.filter(
+		(entry) => !desiredSet.has(entry.pluginId),
+	);
+
+	return {
+		desired,
+		alreadyInstalled,
+		installable,
+		unavailable,
+		preservedExisting,
+	};
+}
+
+function formatExecError(error: unknown): string {
+	if (error && typeof error === "object") {
+		const stderr =
+			"stderr" in error && typeof error.stderr === "string"
+				? error.stderr.trim()
+				: "";
+		if (stderr.length > 0) return stderr;
+		const stdout =
+			"stdout" in error && typeof error.stdout === "string"
+				? error.stdout.trim()
+				: "";
+		if (stdout.length > 0) return stdout;
+	}
+	return error instanceof Error ? error.message : String(error);
+}
+
+async function runOfficialCodexPluginCli(
+	codexArgs: readonly string[],
+	timeout: number,
+	deps: CodexCliPluginsDeps,
+): Promise<{ stdout: string; stderr: string }> {
+	const bin = await (deps.resolveBin ?? resolveInstalledCodexBin)();
+	if (!bin || typeof bin.path !== "string" || bin.path.length === 0) {
+		throw new Error(
+			"Official Codex CLI binary was not found. Install @openai/codex or set CODEX_MULTI_AUTH_REAL_CODEX_BIN.",
+		);
+	}
+	const exec = deps.execFile ?? defaultExecFile;
+	const file = bin.launchWithNode ? process.execPath : bin.path;
+	const args = bin.launchWithNode ? [bin.path, ...codexArgs] : [...codexArgs];
+	return exec(file, args, { timeout });
+}
+
+export async function listCodexCliPlugins(
+	deps: CodexCliPluginsDeps = {},
+): Promise<CodexPluginCatalog> {
+	const { stdout } = await runOfficialCodexPluginCli(
+		["plugin", "list", "--available", "--json"],
+		LIST_TIMEOUT_MS,
+		deps,
+	);
+	return parseCodexPluginCatalog(stdout);
+}
+
+export async function installCodexCliPlugin(
+	pluginId: string,
+	fallbackEntry?: CodexPluginEntry,
+	deps: CodexCliPluginsDeps = {},
+): Promise<CodexPluginInstallResult> {
+	const normalizedId = normalizePluginId(pluginId);
+	if (!normalizedId) {
+		return {
+			ok: false,
+			pluginId,
+			error: `Invalid plugin selector: ${pluginId}`,
+		};
+	}
+	try {
+		const { stdout } = await runOfficialCodexPluginCli(
+			["plugin", "add", normalizedId, "--json"],
+			INSTALL_TIMEOUT_MS,
+			deps,
+		);
+		let parsed: unknown = null;
+		try {
+			parsed = JSON.parse(stdout);
+		} catch {
+			parsed = null;
+		}
+		const record = isRecord(parsed) ? parsed : {};
+		const authRequirement = extractPluginAuthRequirement(
+			normalizedId,
+			record,
+			fallbackEntry,
+		);
+		return {
+			ok: true,
+			pluginId: asNonEmptyString(record.pluginId) ?? normalizedId,
+			version: asNonEmptyString(record.version) ?? fallbackEntry?.version,
+			installedPath: asNonEmptyString(record.installedPath),
+			authRequirement,
+		};
+	} catch (error) {
+		return {
+			ok: false,
+			pluginId: normalizedId,
+			error: formatExecError(error),
+		};
+	}
+}

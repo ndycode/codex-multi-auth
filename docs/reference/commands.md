@@ -40,7 +40,13 @@ per-project pools are a runtime-proxy routing concern, not a CLI one.
 
 ---
 
-## Subcommand inventory (32 commands)
+## Subcommand inventory (33 commands)
+
+### Plugins (opt-in sync)
+
+| Command | Description |
+| --- | --- |
+| `codex-multi-auth plugins` | Opt-in plugin sync across Codex accounts through the official Codex CLI (`codex plugin list` / `codex plugin add`): `capture [--replace]`, `list`, `add <plugin@marketplace...>`, `remove <plugin@marketplace...>`, `sync [--dry-run\|-n] [--yes\|-y] [--plugin <plugin@marketplace>]`, all with `--json`. Respects each account's marketplace access, leaves existing plugins in place, and reports connections requiring separate authorization |
 
 ### Accounts and access
 
@@ -159,7 +165,7 @@ equivalent short alias.
 | `--remove` / `--dry-run` | `codex-multi-auth-app-launcher` | Remove managed launcher routing, or preview without writing |
 
 `--json` is also accepted by `list`/`status`, `bridge token *`, `uninstall`,
-`account policy list`, `resets`, and `rotation reset-rate-limits` /
+`account policy list`, `resets`, `plugins`, and `rotation reset-rate-limits` /
 `rotation reset-runtime`; the row above is the documentation-test anchor list.
 
 Default live-probe model when `--model` is omitted is `gpt-5.6-sol`
