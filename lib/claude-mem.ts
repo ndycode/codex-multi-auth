@@ -70,7 +70,10 @@ export interface ClaudeMemScrubOptions {
 
 export type ClaudeMemScrubResult =
 	| { ok: true; value: string; strippedSpans: number }
-	| { ok: false; reason: "scan_cap_exceeded" | "pass_exhausted" };
+	| {
+			ok: false;
+			reason: "scan_cap_exceeded" | "pass_exhausted" | "malformed_private_tag";
+	  };
 
 export interface ClaudeMemMcpPreset {
 	mode: "local" | "hosted";
@@ -98,9 +101,20 @@ export function deriveClaudeMemProject(directory: string): string | null {
 	if (typeof directory !== "string" || hasControlChars(directory)) return null;
 	const trimmed = directory.trim().replace(/[\\/]+$/, "");
 	if (!trimmed) return null;
-	const identityRoot = resolveProjectStorageIdentityRoot(trimmed).replace(/[\\/]+$/, "") || trimmed;
+	const rawIdentityRoot =
+		resolveProjectStorageIdentityRoot(trimmed).replace(/[\\/]+$/, "") || trimmed;
+	const isWindowsPath =
+		process.platform === "win32" ||
+		/^[A-Za-z]:[\\/]/.test(rawIdentityRoot) ||
+		rawIdentityRoot.startsWith("\\\\");
+	const identityRoot = isWindowsPath
+		? rawIdentityRoot.replace(/\\+/g, "/").replace(/\/+$/, "")
+		: rawIdentityRoot;
+	const lastSegment = isWindowsPath
+		? (identityRoot.split("/").pop() ?? "")
+		: basename(identityRoot);
 	const base =
-		basename(identityRoot)
+		lastSegment
 			.toLowerCase()
 			.replace(/[^a-z0-9._-]+/g, "-")
 			.replace(/^-+|-+$/g, "") || "workspace";
@@ -344,7 +358,8 @@ export function scrubPrivateTags(
 				let j = i + 8;
 				let quote: number | null = null;
 				let foundClose = false;
-				let hitNestedTag = false;
+				let hitNestedOpen = false;
+				let hitNestedClose = false;
 				let lastNonWsBeforeClose = 0;
 
 				while (j < len) {
@@ -375,8 +390,12 @@ export function scrubPrivateTags(
 							j + 9 <= len &&
 							current.slice(j, j + 9).toLowerCase() === "</private" &&
 							isTagNameBoundary(current.charCodeAt(j + 9));
-						if (isNestedOpen || isNestedClose) {
-							hitNestedTag = true;
+						if (isNestedClose) {
+							hitNestedClose = true;
+							break;
+						}
+						if (isNestedOpen) {
+							hitNestedOpen = true;
 							break;
 						}
 					}
@@ -396,7 +415,10 @@ export function scrubPrivateTags(
 				}
 
 				if (!foundClose) {
-					if (hitNestedTag) {
+					if (hitNestedClose) {
+						return { ok: false, reason: "malformed_private_tag" };
+					}
+					if (hitNestedOpen) {
 						stack.push({ start: i, frameReconstructed: tokenReconstructed });
 						i = j;
 						continue;
@@ -523,16 +545,26 @@ type SanitizeMetaOutcome =
 	| { ok: true; value: unknown }
 	| { ok: false; error: string };
 
+const MAX_METADATA_NODES = 20_000;
+
+function chargeMetadataBudget(
+	state: { totalChars: number; maxChars: number; nodes: number; maxNodes: number },
+	chars: number,
+): boolean {
+	state.nodes += 1;
+	state.totalChars += chars;
+	return state.nodes <= state.maxNodes && state.totalChars <= state.maxChars;
+}
+
 function sanitizeMetadataValue(
 	value: unknown,
-	state: { totalChars: number; maxChars: number },
+	state: { totalChars: number; maxChars: number; nodes: number; maxNodes: number },
 	scrubOptions: ClaudeMemScrubOptions | undefined,
 	depth: number,
 	active: Set<object>,
 ): SanitizeMetaOutcome {
 	if (typeof value === "string") {
-		state.totalChars += value.length;
-		if (state.totalChars > state.maxChars) {
+		if (!chargeMetadataBudget(state, value.length + 2)) {
 			return { ok: false, error: "Refused save locally (scan_cap_exceeded)" };
 		}
 		const valScrub = scrubPrivateTags(value, scrubOptions);
@@ -545,9 +577,21 @@ function sanitizeMetadataValue(
 		if (!Number.isFinite(value)) {
 			return { ok: false, error: "Refused save locally (non_serializable_metadata)" };
 		}
+		if (!chargeMetadataBudget(state, String(value).length)) {
+			return { ok: false, error: "Refused save locally (scan_cap_exceeded)" };
+		}
 		return { ok: true, value };
 	}
-	if (typeof value === "boolean" || value === null) {
+	if (typeof value === "boolean") {
+		if (!chargeMetadataBudget(state, value ? 4 : 5)) {
+			return { ok: false, error: "Refused save locally (scan_cap_exceeded)" };
+		}
+		return { ok: true, value };
+	}
+	if (value === null) {
+		if (!chargeMetadataBudget(state, 4)) {
+			return { ok: false, error: "Refused save locally (scan_cap_exceeded)" };
+		}
 		return { ok: true, value };
 	}
 	if (typeof value === "undefined") {
@@ -560,11 +604,24 @@ function sanitizeMetadataValue(
 		return { ok: false, error: "Refused save locally (non_serializable_metadata)" };
 	}
 	if (Array.isArray(value)) {
+		if (!chargeMetadataBudget(state, 2)) {
+			return { ok: false, error: "Refused save locally (scan_cap_exceeded)" };
+		}
 		active.add(value);
 		try {
 			const out: unknown[] = [];
-			for (const item of value) {
+			for (let idx = 0; idx < value.length; idx += 1) {
+				const item = value[idx];
+				if (idx > 0) {
+					state.totalChars += 1;
+					if (state.totalChars > state.maxChars) {
+						return { ok: false, error: "Refused save locally (scan_cap_exceeded)" };
+					}
+				}
 				if (item === undefined) {
+					if (!chargeMetadataBudget(state, 4)) {
+						return { ok: false, error: "Refused save locally (scan_cap_exceeded)" };
+					}
 					out.push(null);
 					continue;
 				}
@@ -582,13 +639,15 @@ function sanitizeMetadataValue(
 		if (proto !== Object.prototype && proto !== null) {
 			return { ok: false, error: "Refused save locally (non_serializable_metadata)" };
 		}
+		if (!chargeMetadataBudget(state, 2)) {
+			return { ok: false, error: "Refused save locally (scan_cap_exceeded)" };
+		}
 		active.add(value);
 		try {
 			const out: Record<string, unknown> = {};
 			for (const [rawKey, rawVal] of Object.entries(value)) {
 				if (rawVal === undefined) continue;
-				state.totalChars += rawKey.length;
-				if (state.totalChars > state.maxChars) {
+				if (!chargeMetadataBudget(state, rawKey.length + 4)) {
 					return { ok: false, error: "Refused save locally (scan_cap_exceeded)" };
 				}
 				const keyScrub = scrubPrivateTags(rawKey, scrubOptions);
@@ -641,7 +700,12 @@ function sanitizeSavePayload(input: {
 
 	let cleanMetadata: Record<string, unknown> | undefined;
 	if (input.metadata !== undefined) {
-		const metaState = { totalChars: 0, maxChars };
+		const metaState = {
+			totalChars: 0,
+			maxChars,
+			nodes: 0,
+			maxNodes: Math.min(maxChars, MAX_METADATA_NODES),
+		};
 		const sanitizedMeta = sanitizeMetadataValue(
 			input.metadata,
 			metaState,
@@ -797,6 +861,19 @@ function exceedsJsonNestingDepth(
 	return false;
 }
 
+function sanitizeWorkerUrlForDisplay(rawUrl: string): string {
+	try {
+		const parsed = new URL(rawUrl);
+		if (parsed.username || parsed.password) {
+			parsed.username = "";
+			parsed.password = "";
+		}
+		return parsed.toString().replace(/\/$/, "");
+	} catch {
+		return rawUrl.replace(/(\/\/)[^/@\s]+@/, "$1[REDACTED]@");
+	}
+}
+
 export class ClaudeMemClient {
 	private readonly config!: ClaudeMemClientConfig;
 
@@ -813,7 +890,9 @@ export class ClaudeMemClient {
 		return {
 			enabled: this.isEnabled(),
 			project: this.config.project ?? null,
-			workerUrl: this.config.workerUrl ?? CLAUDE_MEM_DEFAULT_WORKER_URL,
+			workerUrl: sanitizeWorkerUrlForDisplay(
+				this.config.workerUrl ?? CLAUDE_MEM_DEFAULT_WORKER_URL,
+			),
 			allowSave: this.config.allowSave === true,
 			allowRemote: this.config.allowRemote === true,
 			hasToken: typeof this.config.token === "string" && this.config.token.trim().length > 0,
@@ -1319,10 +1398,17 @@ export class ClaudeMemClient {
 			.filter((row): row is ClaudeMemObservation => row !== null);
 
 		const excludedIds = new Set<number>();
+		let droppedForeignRow = false;
+		let droppedUnidentifiedForeignRow = false;
 		for (const row of rawObs) {
-			if (!isRecord(row)) continue;
+			if (!isRecord(row)) {
+				droppedForeignRow = true;
+				droppedUnidentifiedForeignRow = true;
+				continue;
+			}
 			const rowProject = validateClaudeMemProject(row.project);
 			if (rowProject === projectCheck.project) continue;
+			droppedForeignRow = true;
 			const numericId =
 				typeof row.id === "number"
 					? row.id
@@ -1331,6 +1417,8 @@ export class ClaudeMemClient {
 						: Number.NaN;
 			if (Number.isSafeInteger(numericId) && numericId > 0) {
 				excludedIds.add(numericId);
+			} else {
+				droppedUnidentifiedForeignRow = true;
 			}
 		}
 
@@ -1346,13 +1434,18 @@ export class ClaudeMemClient {
 		}
 
 		const allCrossProject = rawObs.length > 0 && observations.length === 0;
+		const verifiedLocalIds = observations
+			.map((obs) => obs.id)
+			.filter((id): id is number => typeof id === "number" && Number.isSafeInteger(id) && id > 0);
 		const ids = allCrossProject
 			? []
-			: rawText
-				? extractTimelineObservationIds(rawText).filter((id) => !excludedIds.has(id))
-				: [];
+			: droppedUnidentifiedForeignRow
+				? verifiedLocalIds
+				: rawText
+					? extractTimelineObservationIds(rawText).filter((id) => !excludedIds.has(id))
+					: [];
 		const safeRawText =
-			!allCrossProject && excludedIds.size === 0 ? rawText : undefined;
+			!allCrossProject && !droppedForeignRow ? rawText : undefined;
 		return {
 			ok: true,
 			data: {

@@ -1,10 +1,11 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import * as http from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { inspect } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
+import { removeWithRetry } from "./helpers/remove-with-retry.js";
 import {
 	CLAUDE_MEM_HOMEPAGE_URL,
 	CLAUDE_MEM_HOSTED_MCP_URL,
@@ -364,6 +365,30 @@ describe("claude-mem companion integration", () => {
 		expect(
 			(await writeClient.saveMemory({ text: "ok", metadata: { m: "z".repeat(250_000) } })).ok,
 		).toBe(false);
+		expect(
+			(
+				await writeClient.saveMemory({
+					text: "ok",
+					metadata: { samples: Array<number>(100_001).fill(0) },
+				})
+			).ok,
+		).toBe(false);
+		// Shared-reference DAG of small arrays must also trip the aggregate budget.
+		let dagNode: unknown[] = [0, 1, 2, 3, 4, 5, 6, 7];
+		for (let level = 0; level < 16; level += 1) {
+			dagNode = [dagNode, dagNode];
+		}
+		expect(
+			(await writeClient.saveMemory({ text: "ok", metadata: { dag: dagNode } })).ok,
+		).toBe(false);
+		// Nested </private inside unfinished opener header must be refused with 0 HTTP calls.
+		expect(
+			(
+				await writeClient.saveMemory({
+					text: "KEEP <private </private>>SECRET</private> END",
+				})
+			).ok,
+		).toBe(false);
 		expect(srv.requests).toHaveLength(0);
 
 		// Reconstructed closer guard & empty post-redaction refusal
@@ -712,8 +737,16 @@ describe("claude-mem companion integration", () => {
 				`gitdir: ${path.join(mainRepo, ".git", "worktrees", "feature-wt")}\n`,
 			);
 			expect(deriveClaudeMemProject(wtDir)).toBe(deriveClaudeMemProject(mainRepo));
+			if (process.platform === "win32") {
+				expect(deriveClaudeMemProject(mainRepo.replace(/\\/g, "/"))).toBe(
+					deriveClaudeMemProject(wtDir),
+				);
+			}
+			expect(deriveClaudeMemProject("C:/Users/dev/repo")).toBe(
+				deriveClaudeMemProject("C:\\Users\\dev\\repo"),
+			);
 		} finally {
-			rmSync(sandbox, { recursive: true, force: true });
+			await removeWithRetry(sandbox, { recursive: true, force: true });
 		}
 
 		// 2. Repo tokens (cma_local_*, RT_ch_*, JWT) + nested newline sk- + non-serializable metadata
@@ -732,8 +765,13 @@ describe("claude-mem companion integration", () => {
 			| "sem-403-html"
 			| "sem-401-text"
 			| "tl-cross-only"
+			| "tl-mixed-idless-foreign"
 			| "redirect-stream" = "save-ok";
 		let redirectSocketClosed = false;
+		let resolveRedirectClosed: (() => void) | null = null;
+		const redirectClosedPromise = new Promise<void>((resolve) => {
+			resolveRedirectClosed = resolve;
+		});
 
 		const srv = await startTestServer((req, res) => {
 			if (req.url === "/api/health" && mode === "redirect-stream") {
@@ -749,6 +787,7 @@ describe("claude-mem companion integration", () => {
 				res.on("close", () => {
 					redirectSocketClosed = true;
 					clearInterval(timer);
+					resolveRedirectClosed?.();
 				});
 				return;
 			}
@@ -806,6 +845,19 @@ describe("claude-mem companion integration", () => {
 					JSON.stringify({
 						text: "- #88 Secret B timeline",
 						observations: [{ id: 88, project: "proj-b", title: "Secret B" }],
+					}),
+				);
+				return;
+			}
+			if (req.url.startsWith("/api/timeline") && mode === "tl-mixed-idless-foreign") {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						text: "- #101 Local A\n- #999 FOREIGN_SECRET",
+						observations: [
+							{ id: 101, project: "proj-a", title: "Local A" },
+							{ project: "proj-b", title: "FOREIGN_SECRET" },
+						],
 					}),
 				);
 				return;
@@ -892,11 +944,25 @@ describe("claude-mem companion integration", () => {
 			expect(crossTl.data.rawText).toBeUndefined();
 		}
 
+		mode = "tl-mixed-idless-foreign";
+		const mixedTl = await client.timeline({ anchor: 101 });
+		expect(mixedTl.ok).toBe(true);
+		if (mixedTl.ok) {
+			expect(mixedTl.data.observations.map((obs) => obs.id)).toEqual([101]);
+			expect(mixedTl.data.ids).toEqual([101]);
+			expect(mixedTl.data.rawText).toBeUndefined();
+		}
+
 		// Streaming 302 redirect destroys the response socket immediately
 		mode = "redirect-stream";
 		const streamRedir = await client.health();
 		expect(streamRedir.ok).toBe(false);
-		await new Promise((r) => setTimeout(r, 80));
+		await Promise.race([
+			redirectClosedPromise,
+			new Promise<never>((_, reject) =>
+				setTimeout(() => reject(new Error("Timed out waiting for redirect socket close")), 2000),
+			),
+		]);
 		expect(redirectSocketClosed).toBe(true);
 	});
 
@@ -906,9 +972,14 @@ describe("claude-mem companion integration", () => {
 			enabled: true,
 			project: "proj-a",
 			token: "super-secret-client-token-99",
+			workerUrl: "http://alice:super-secret-url-pass@127.0.0.1:37777",
 		});
 		expect(JSON.stringify(secretClient)).not.toContain("super-secret-client-token-99");
 		expect(inspect(secretClient)).not.toContain("super-secret-client-token-99");
+		expect(JSON.stringify(secretClient)).not.toContain("super-secret-url-pass");
+		expect(inspect(secretClient)).not.toContain("super-secret-url-pass");
+		expect(JSON.stringify(secretClient)).not.toContain("alice:");
+		expect(inspect(secretClient)).not.toContain("alice:");
 
 		// 5. Nested <private inside unclosed opener header MUST NOT leak SECRET
 		expect(
@@ -924,6 +995,13 @@ describe("claude-mem companion integration", () => {
 			ok: true,
 			value: "ok",
 			strippedSpans: 1,
+		});
+		// Nested </private inside unfinished opener header must be refused, never leaking SECRET
+		expect(
+			scrubPrivateTags("KEEP <private </private>>SECRET</private> END"),
+		).toEqual({
+			ok: false,
+			reason: "malformed_private_tag",
 		});
 
 		let healthMode: "isError" | "array" | "ok" = "isError";
