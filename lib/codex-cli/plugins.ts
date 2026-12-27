@@ -212,20 +212,115 @@ export function parseCodexPluginCatalog(stdout: string): CodexPluginCatalog {
 }
 
 /**
+ * Extracts unsigned JWT payload claims for local identity comparison only.
+ */
+function decodeJwtPayloadClaims(token: unknown): Record<string, unknown> | null {
+	if (typeof token !== "string") return null;
+	const parts = token.split(".");
+	if (parts.length < 2 || !parts[1]) return null;
+	try {
+		const decoded = Buffer.from(parts[1], "base64url").toString("utf8");
+		const parsed: unknown = JSON.parse(decoded);
+		return isRecord(parsed) ? parsed : null;
+	} catch {
+		return null;
+	}
+}
+
+function extractAuthFileIdentity(rawBytes: Buffer): {
+	authMode: string | null;
+	accountId: string | null;
+	email: string | null;
+	subject: string | null;
+	apiKeyHash: string | null;
+	unknownDigest: string | null;
+} {
+	try {
+		const parsed: unknown = JSON.parse(rawBytes.toString("utf8"));
+		if (isRecord(parsed)) {
+			const authMode = asNonEmptyString(parsed.auth_mode) ?? null;
+			const tokens = isRecord(parsed.tokens) ? parsed.tokens : null;
+			const idClaims = decodeJwtPayloadClaims(tokens?.id_token);
+			const accessClaims = decodeJwtPayloadClaims(tokens?.access_token);
+			const idAuthClaim = isRecord(idClaims?.["https://api.openai.com/auth"])
+				? idClaims["https://api.openai.com/auth"]
+				: null;
+			const accessAuthClaim = isRecord(
+				accessClaims?.["https://api.openai.com/auth"],
+			)
+				? accessClaims["https://api.openai.com/auth"]
+				: null;
+			const idProfileClaim = isRecord(
+				idClaims?.["https://api.openai.com/profile"],
+			)
+				? idClaims["https://api.openai.com/profile"]
+				: null;
+
+			const accountId =
+				asNonEmptyString(tokens?.account_id) ??
+				asNonEmptyString(idAuthClaim?.chatgpt_account_id) ??
+				asNonEmptyString(accessAuthClaim?.chatgpt_account_id) ??
+				asNonEmptyString(idClaims?.account_id) ??
+				asNonEmptyString(accessClaims?.account_id) ??
+				null;
+			const emailRaw =
+				asNonEmptyString(idClaims?.email) ??
+				asNonEmptyString(idProfileClaim?.email) ??
+				asNonEmptyString(accessClaims?.email) ??
+				null;
+			const email = emailRaw ? emailRaw.toLowerCase() : null;
+			const subject =
+				asNonEmptyString(idClaims?.sub) ??
+				asNonEmptyString(accessClaims?.sub) ??
+				null;
+			const apiKey = asNonEmptyString(parsed.OPENAI_API_KEY);
+			const apiKeyHash = apiKey
+				? createHash("sha256").update(apiKey).digest("hex")
+				: null;
+
+			const hasStableIdentity = Boolean(
+				accountId || email || subject || apiKeyHash,
+			);
+			return {
+				authMode,
+				accountId,
+				email,
+				subject,
+				apiKeyHash,
+				unknownDigest: hasStableIdentity
+					? null
+					: createHash("sha256").update(rawBytes).digest("hex"),
+			};
+		}
+	} catch {
+		// Fall back to raw digest when auth.json is not valid JSON.
+	}
+	return {
+		authMode: null,
+		accountId: null,
+		email: null,
+		subject: null,
+		apiKeyHash: null,
+		unknownDigest: createHash("sha256").update(rawBytes).digest("hex"),
+	};
+}
+
+/**
  * Computes an opaque fingerprint of the active official Codex CLI account so
  * multi-step operations like `plugins sync` can detect a concurrent `switch`
- * before installing plugins onto the wrong account.
+ * without false positives from same-account token refreshes.
  */
 export async function getActiveCodexAccountFingerprint(): Promise<string> {
 	const authPath = join(getCodexHomeDir(), "auth.json");
-	let authDigest = "missing";
+	let authIdentity: ReturnType<typeof extractAuthFileIdentity> | "missing" =
+		"missing";
 	try {
 		const raw = await withRetry(() => fs.readFile(authPath), {
 			maxAttempts: 5,
 			backoffMs: (attempt) => 10 * 2 ** (attempt - 1),
 			retryableCodes: ["EBUSY", "EPERM"],
 		});
-		authDigest = createHash("sha256").update(raw).digest("hex");
+		authIdentity = extractAuthFileIdentity(raw);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
 			throw error;
@@ -234,11 +329,28 @@ export async function getActiveCodexAccountFingerprint(): Promise<string> {
 	const state = await loadCodexCliState({ forceRefresh: true }).catch(
 		() => null,
 	);
+	const stateAccountId = state?.activeAccountId ?? null;
+	const stateEmail = state?.activeEmail?.toLowerCase() ?? null;
+	const stateAuthFileAccountId = state?.authFileAccountId ?? null;
+	const unknownDigest =
+		authIdentity !== "missing" &&
+		!stateAccountId &&
+		!stateEmail &&
+		!stateAuthFileAccountId
+			? authIdentity.unknownDigest
+			: null;
 	return JSON.stringify({
-		authDigest,
-		activeAccountId: state?.activeAccountId ?? null,
-		activeEmail: state?.activeEmail ?? null,
-		authFileAccountId: state?.authFileAccountId ?? null,
+		present: authIdentity !== "missing",
+		authMode: authIdentity === "missing" ? null : authIdentity.authMode,
+		accountId:
+			(authIdentity === "missing" ? null : authIdentity.accountId) ??
+			stateAccountId,
+		email:
+			(authIdentity === "missing" ? null : authIdentity.email) ?? stateEmail,
+		subject: authIdentity === "missing" ? null : authIdentity.subject,
+		apiKeyHash: authIdentity === "missing" ? null : authIdentity.apiKeyHash,
+		authFileAccountId: stateAuthFileAccountId,
+		unknownDigest,
 	});
 }
 

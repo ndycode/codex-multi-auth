@@ -1,6 +1,10 @@
-import { describe, expect, it, vi } from "vitest";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	extractPluginAuthRequirement,
+	getActiveCodexAccountFingerprint,
 	installCodexCliPlugin,
 	listCodexCliPlugins,
 	parseCodexPluginCatalog,
@@ -12,6 +16,25 @@ import {
 	type PluginsCommandDeps,
 } from "../lib/codex-manager/commands/plugins.js";
 import type { PluginSyncStore } from "../lib/plugin-sync-store.js";
+import { removeWithRetry } from "./helpers/remove-with-retry.js";
+
+const tempCodexHomes: string[] = [];
+
+afterEach(async () => {
+	delete process.env.CODEX_HOME;
+	while (tempCodexHomes.length > 0) {
+		const dir = tempCodexHomes.pop();
+		if (dir) {
+			await removeWithRetry(dir, { recursive: true, force: true });
+		}
+	}
+});
+
+function makeJwt(payload: Record<string, unknown>): string {
+	const header = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url");
+	const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
+	return `${header}.${body}.sig`;
+}
 
 function makeCatalog(): CodexPluginCatalog {
 	return {
@@ -228,6 +251,75 @@ describe("codex-cli plugins boundary and planner", () => {
 				JSON.stringify({ installed: [], available: ["not-an-object"] }),
 			),
 		).toThrow(/malformed entry in `available`/i);
+	});
+
+	it("keeps the same account fingerprint across same-account token refreshes and changes on account switch", async () => {
+		const codexHome = mkdtempSync(join(tmpdir(), "codex-plugin-fp-"));
+		tempCodexHomes.push(codexHome);
+		process.env.CODEX_HOME = codexHome;
+		const authPath = join(codexHome, "auth.json");
+
+		writeFileSync(
+			authPath,
+			JSON.stringify({
+				auth_mode: "chatgpt",
+				last_refresh: "2026-12-27T08:00:00Z",
+				codexMultiAuthSyncVersion: 1,
+				tokens: {
+					account_id: "acct-alpha",
+					access_token: "access-token-v1",
+					refresh_token: "refresh-token-v1",
+					id_token: makeJwt({
+						sub: "user-1",
+						email: "alpha@example.com",
+					}),
+				},
+			}),
+			"utf8",
+		);
+		const initialFp = await getActiveCodexAccountFingerprint();
+
+		// Same account after concurrent token refresh + syncVersion bump.
+		writeFileSync(
+			authPath,
+			JSON.stringify({
+				auth_mode: "chatgpt",
+				last_refresh: "2026-12-27T08:05:00Z",
+				codexMultiAuthSyncVersion: 2,
+				tokens: {
+					account_id: "acct-alpha",
+					access_token: "access-token-v2",
+					refresh_token: "refresh-token-v2",
+					id_token: makeJwt({
+						sub: "user-1",
+						email: "alpha@example.com",
+					}),
+				},
+			}),
+			"utf8",
+		);
+		expect(await getActiveCodexAccountFingerprint()).toBe(initialFp);
+
+		// Switched to a different account.
+		writeFileSync(
+			authPath,
+			JSON.stringify({
+				auth_mode: "chatgpt",
+				last_refresh: "2026-12-27T08:06:00Z",
+				codexMultiAuthSyncVersion: 3,
+				tokens: {
+					account_id: "acct-beta",
+					access_token: "access-token-beta",
+					refresh_token: "refresh-token-beta",
+					id_token: makeJwt({
+						sub: "user-2",
+						email: "beta@example.com",
+					}),
+				},
+			}),
+			"utf8",
+		);
+		expect(await getActiveCodexAccountFingerprint()).not.toBe(initialFp);
 	});
 });
 
@@ -584,5 +676,56 @@ describe("runPluginsCommand", () => {
 		});
 		expect(await runPluginsCommand(["sync", "--yes"], syncRun.deps)).toBe(1);
 		expect(syncRun.errors.join("\n")).toContain("Failed to read plugin sync list");
+	});
+
+	it("preserves partial install results and auth notices when a mid-sync account recheck rejects", async () => {
+		let checks = 0;
+		const installedCalls: string[] = [];
+		const { deps, infos } = createMemoryCommandDeps(
+			["figma@openai-curated", "github@openai-curated"],
+			{
+				getAccountFingerprint: async () => {
+					checks += 1;
+					if (checks >= 4) {
+						throw Object.assign(new Error("auth.json locked"), {
+							code: "EBUSY",
+						});
+					}
+					return "acct-1";
+				},
+				installCliPlugin: async (pluginId, entry) => {
+					installedCalls.push(pluginId);
+					return {
+						ok: true,
+						pluginId,
+						version: entry?.version,
+						authRequirement: {
+							pluginId,
+							authPolicy: "ON_INSTALL",
+							connections: [{ name: "Figma" }],
+							reason: "Requires separate authorization for connected apps",
+						},
+					};
+				},
+			},
+		);
+
+		const exitCode = await runPluginsCommand(["sync", "--yes", "--json"], deps);
+		expect(exitCode).toBe(1);
+		expect(installedCalls).toEqual(["figma@openai-curated"]);
+		const payload = JSON.parse(infos[0] ?? "{}") as {
+			applied: boolean;
+			accountCheckError?: string;
+			installed: Array<{ pluginId: string }>;
+			authRequired: Array<{ pluginId: string }>;
+		};
+		expect(payload.applied).toBe(true);
+		expect(payload.accountCheckError).toContain("auth.json locked");
+		expect(payload.installed.map((item) => item.pluginId)).toEqual([
+			"figma@openai-curated",
+		]);
+		expect(payload.authRequired.map((item) => item.pluginId)).toEqual([
+			"figma@openai-curated",
+		]);
 	});
 });

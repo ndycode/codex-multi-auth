@@ -530,6 +530,7 @@ async function handleSyncSubcommand(
 		applied: boolean;
 		cancelled?: boolean;
 		accountChanged?: boolean;
+		accountCheckError?: string;
 		actionRequired?: string;
 		installed: CodexPluginInstallResult[];
 		failed: CodexPluginInstallResult[];
@@ -546,6 +547,9 @@ async function handleSyncSubcommand(
 					applied: extra.applied,
 					...(extra.cancelled ? { cancelled: true } : {}),
 					...(extra.accountChanged ? { accountChanged: true } : {}),
+					...(extra.accountCheckError
+						? { accountCheckError: extra.accountCheckError }
+						: {}),
 					...(extra.actionRequired
 						? { actionRequired: extra.actionRequired }
 						: {}),
@@ -684,18 +688,26 @@ async function handleSyncSubcommand(
 	const failed: CodexPluginInstallResult[] = [];
 	const authRequired: CodexPluginAuthRequirement[] = [];
 	let accountChanged = false;
+	let accountCheckError: string | undefined;
 
-	const hasAccountChanged = async (): Promise<boolean> => {
-		const currentFingerprint = await deps.getAccountFingerprint();
-		return currentFingerprint !== initialAccountFingerprint;
+	const checkAccountUnchanged = async (): Promise<boolean> => {
+		try {
+			const currentFingerprint = await deps.getAccountFingerprint();
+			if (currentFingerprint !== initialAccountFingerprint) {
+				accountChanged = true;
+				return false;
+			}
+			return true;
+		} catch (error) {
+			accountCheckError =
+				error instanceof Error ? error.message : String(error);
+			return false;
+		}
 	};
 
-	if (await hasAccountChanged()) {
-		accountChanged = true;
-	} else {
+	if (await checkAccountUnchanged()) {
 		for (const item of plan.installable) {
-			if (await hasAccountChanged()) {
-				accountChanged = true;
+			if (!(await checkAccountUnchanged())) {
 				break;
 			}
 			const result = await deps.installCliPlugin(item.pluginId, item.entry);
@@ -714,21 +726,42 @@ async function handleSyncSubcommand(
 		emitJson({
 			applied: installed.length > 0 || failed.length > 0,
 			accountChanged,
+			accountCheckError,
 			installed,
 			failed,
 			authRequired,
 		});
-		return accountChanged || failed.length > 0 ? 1 : 0;
+		return accountChanged || accountCheckError || failed.length > 0 ? 1 : 0;
 	}
 
-	if (accountChanged) {
-		deps.logError(
-			`Active Codex account changed during plugin sync (${installed.length} installed before aborting). Re-run \`codex-multi-auth plugins sync\` to plan against the new account.`,
-		);
+	if (accountChanged || accountCheckError) {
+		if (accountChanged) {
+			deps.logError(
+				`Active Codex account changed during plugin sync (${installed.length} installed before aborting). Re-run \`codex-multi-auth plugins sync\` to plan against the new account.`,
+			);
+		} else {
+			deps.logError(
+				`Failed to verify active Codex account during plugin sync (${installed.length} installed before aborting): ${accountCheckError}`,
+			);
+		}
+		if (installed.length > 0) {
+			deps.logInfo("Installed before aborting:");
+			for (const item of installed) {
+				deps.logInfo(`  + ${item.pluginId}`);
+			}
+		}
 		if (authRequired.length > 0) {
 			deps.logInfo("Connections requiring separate authorization:");
 			for (const req of authRequired) {
 				deps.logInfo(formatAuthRequirementLine(req));
+			}
+		}
+		if (failed.length > 0) {
+			deps.logError("Failed to install:");
+			for (const item of failed) {
+				deps.logError(
+					`  x ${item.pluginId}: ${item.error ?? "Install failed"}`,
+				);
 			}
 		}
 		return 1;
