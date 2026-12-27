@@ -51,3 +51,4 @@ export * from "./local-bridge.js";
 export * from "./local-client-tokens.js";
 export * from "./integration-generators.js";
 export * from "./temp-path.js";
+export * from "./claude-mem.js";

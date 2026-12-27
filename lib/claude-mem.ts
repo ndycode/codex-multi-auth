@@ -1,0 +1,1230 @@
+import { createHash } from "node:crypto";
+import * as http from "node:http";
+import * as https from "node:https";
+import { basename } from "node:path";
+
+export const CLAUDE_MEM_HOMEPAGE_URL = "https://github.com/thedotmack/claude-mem";
+export const CLAUDE_MEM_LOCAL_STDIO_COMMAND = [
+	"npx",
+	"-y",
+	"claude-mem@17.18.1",
+	"mcp",
+] as const;
+export const CLAUDE_MEM_HOSTED_MCP_URL = "https://cmem.ai/api/mcp";
+export const CLAUDE_MEM_OAUTH_REGISTER_URL = "https://cmem.ai/oauth/register";
+export const CLAUDE_MEM_DEFAULT_WORKER_URL = "http://127.0.0.1:37777";
+export const CLAUDE_MEM_USER_AGENT = "claude-mem-codex-multi-auth/0.1.0";
+
+export const CLAUDE_MEM_MAX_RESPONSE_BYTES = 1_048_576; // 1 MiB
+export const CLAUDE_MEM_MAX_JSON_DEPTH = 64;
+export const CLAUDE_MEM_DEFAULT_TIMEOUT_MS = 5_000;
+export const CLAUDE_MEM_SEMANTIC_MIN_QUERY_LEN = 20;
+
+export const CLAUDE_MEM_DEFAULT_MAX_SCAN_CHARS = 200_000;
+export const CLAUDE_MEM_DEFAULT_MAX_SCAN_OPS = 400_000;
+export const CLAUDE_MEM_DEFAULT_MAX_SCAN_PASSES = 4;
+
+function hasControlChars(value: string): boolean {
+	for (let i = 0; i < value.length; i += 1) {
+		const code = value.charCodeAt(i);
+		if (code <= 0x1f || code === 0x7f) return true;
+	}
+	return false;
+}
+
+export interface ClaudeMemClientConfig {
+	enabled?: boolean;
+	project?: string;
+	workerUrl?: string;
+	token?: string;
+	allowSave?: boolean;
+	allowRemote?: boolean;
+	timeoutMs?: number;
+	maxResponseBytes?: number;
+	getWorkerUrl?: () => string | undefined;
+	getToken?: () => string | undefined;
+	getProject?: () => string | undefined;
+}
+
+export interface ClaudeMemObservation {
+	id?: number | string;
+	project: string;
+	title?: string;
+	text?: string;
+	obs_type?: string;
+	type?: string;
+	created_at?: string;
+	metadata?: Record<string, unknown>;
+}
+
+export type ClaudeMemResult<T> =
+	| { ok: true; data: T }
+	| { ok: false; error: string; offline?: boolean; refused?: boolean };
+
+export interface ClaudeMemScrubOptions {
+	maxChars?: number;
+	maxOps?: number;
+	maxPasses?: number;
+}
+
+export type ClaudeMemScrubResult =
+	| { ok: true; value: string; strippedSpans: number }
+	| { ok: false; reason: "scan_cap_exceeded" | "pass_exhausted" };
+
+export interface ClaudeMemMcpPreset {
+	mode: "local" | "hosted";
+	serverName: string;
+	command?: readonly string[];
+	url?: string;
+	oauthRegisterUrl?: string;
+	env?: Record<string, string>;
+}
+
+function parseBoolEnv(value: string | undefined): boolean {
+	if (!value) return false;
+	const normalized = value.trim().toLowerCase();
+	return normalized === "1" || normalized === "true" || normalized === "yes";
+}
+
+export function validateClaudeMemProject(project: unknown): string | null {
+	if (typeof project !== "string") return null;
+	if (hasControlChars(project)) return null;
+	const trimmed = project.trim();
+	return trimmed.length > 0 ? trimmed : null;
+}
+
+export function deriveClaudeMemProject(directory: string): string | null {
+	if (typeof directory !== "string" || hasControlChars(directory)) return null;
+	const trimmed = directory.trim().replace(/[\\/]+$/, "");
+	if (!trimmed) return null;
+	const base =
+		basename(trimmed)
+			.toLowerCase()
+			.replace(/[^a-z0-9._-]+/g, "-")
+			.replace(/^-+|-+$/g, "") || "workspace";
+	const hash = createHash("sha256").update(trimmed).digest("hex").slice(0, 8);
+	return `${base}-${hash}`;
+}
+
+export function loadClaudeMemConfigFromEnv(
+	env: NodeJS.ProcessEnv = process.env,
+): ClaudeMemClientConfig {
+	const enabled = parseBoolEnv(env.CLAUDE_MEM_ENABLED);
+	const project = validateClaudeMemProject(env.CLAUDE_MEM_PROJECT) ?? undefined;
+	const workerUrl = env.CLAUDE_MEM_WORKER_URL?.trim() || CLAUDE_MEM_DEFAULT_WORKER_URL;
+	const token = env.CLAUDE_MEM_TOKEN?.trim() || undefined;
+	const allowSave = parseBoolEnv(env.CLAUDE_MEM_ALLOW_SAVE);
+	const allowRemote = parseBoolEnv(env.CLAUDE_MEM_ALLOW_REMOTE);
+	return {
+		enabled,
+		project,
+		workerUrl,
+		token,
+		allowSave,
+		allowRemote,
+	};
+}
+
+export function getClaudeMemMcpPresets(options: { project?: string } = {}): {
+	local: ClaudeMemMcpPreset;
+	hosted: ClaudeMemMcpPreset;
+} {
+	let validatedProject: string | undefined;
+	if (options.project !== undefined) {
+		const valid = validateClaudeMemProject(options.project);
+		if (!valid) {
+			throw new Error("Claude-Mem project must be non-empty without control characters");
+		}
+		validatedProject = valid;
+	}
+	return {
+		local: {
+			mode: "local",
+			serverName: "claude_mem",
+			command: [...CLAUDE_MEM_LOCAL_STDIO_COMMAND],
+			...(validatedProject ? { env: { CLAUDE_MEM_PROJECT: validatedProject } } : {}),
+		},
+		hosted: {
+			mode: "hosted",
+			serverName: "claude_mem_hosted",
+			url: CLAUDE_MEM_HOSTED_MCP_URL,
+			oauthRegisterUrl: CLAUDE_MEM_OAUTH_REGISTER_URL,
+		},
+	};
+}
+
+export function formatCodexClaudeMemToml(options: {
+	mode?: "local" | "hosted";
+	project?: string;
+	enabled?: boolean;
+} = {}): string {
+	const mode = options.mode ?? "local";
+	const enabled = options.enabled === true;
+	if (mode === "hosted") {
+		return [
+			"[mcp_servers.claude_mem]",
+			`url = "${CLAUDE_MEM_HOSTED_MCP_URL}"`,
+			`enabled = ${enabled ? "true" : "false"}`,
+			"",
+		].join("\n");
+	}
+	const project = validateClaudeMemProject(options.project);
+	if (!project) {
+		throw new Error("Claude-Mem project must be non-empty without control characters");
+	}
+	const lines = [
+		"[mcp_servers.claude_mem]",
+		'command = "npx"',
+		'args = ["-y", "claude-mem@17.18.1", "mcp"]',
+		`enabled = ${enabled ? "true" : "false"}`,
+		"",
+		"[mcp_servers.claude_mem.env]",
+		`CLAUDE_MEM_PROJECT = "${project.replace(/["\\]/g, "\\$&")}"`,
+		"",
+	];
+	return lines.join("\n");
+}
+
+function isLoopbackIpv4(host: string): boolean {
+	const parts = host.split(".");
+	if (parts.length !== 4) return false;
+	const nums = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : -1));
+	if (nums.some((n) => n < 0 || n > 255)) return false;
+	return nums[0] === 127;
+}
+
+export function isLoopbackHost(hostname: string): boolean {
+	const unwrapped = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+	if (unwrapped === "localhost" || unwrapped === "::1") return true;
+	if (isLoopbackIpv4(unwrapped)) return true;
+	if (unwrapped.startsWith("::ffff:")) {
+		const mapped = unwrapped.slice("::ffff:".length);
+		if (isLoopbackIpv4(mapped)) return true;
+		const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(mapped);
+		if (hexMatch) {
+			const hi = Number.parseInt(hexMatch[1] ?? "", 16);
+			return (hi >> 8) === 127;
+		}
+	}
+	return false;
+}
+
+export function validateClaudeMemWorkerUrl(
+	rawUrl: string | undefined,
+	allowRemote = false,
+): { ok: true; url: URL } | { ok: false; error: string } {
+	if (typeof rawUrl !== "string" || hasControlChars(rawUrl)) {
+		return { ok: false, error: "Invalid workerUrl: missing or contains control characters" };
+	}
+	const trimmed = rawUrl.trim();
+	if (!trimmed) {
+		return { ok: false, error: "Invalid workerUrl: empty" };
+	}
+	let parsed: URL;
+	try {
+		parsed = new URL(trimmed);
+	} catch {
+		return { ok: false, error: "Invalid workerUrl: malformed URL" };
+	}
+	if (parsed.username || parsed.password) {
+		return { ok: false, error: "Invalid workerUrl: embedded credentials rejected" };
+	}
+	if (parsed.search || parsed.hash) {
+		return { ok: false, error: "Invalid workerUrl: unexpected query or fragment rejected" };
+	}
+	if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+		return { ok: false, error: "Invalid workerUrl: unsupported protocol" };
+	}
+	const loopback = isLoopbackHost(parsed.hostname);
+	if (!loopback) {
+		if (!allowRemote) {
+			return { ok: false, error: "Invalid workerUrl: non-loopback host requires allowRemote" };
+		}
+		if (parsed.protocol !== "https:") {
+			return { ok: false, error: "Invalid workerUrl: non-loopback remote requires https://" };
+		}
+	}
+	return { ok: true, url: parsed };
+}
+
+function isAsciiWhitespace(code: number): boolean {
+	return code === 32 || code === 9 || code === 10 || code === 13 || code === 12;
+}
+
+function isTagNameBoundary(code: number | undefined): boolean {
+	return code === undefined || isAsciiWhitespace(code) || code === 62 || code === 47;
+}
+
+interface PrivateFrame {
+	start: number;
+	frameReconstructed: boolean;
+}
+
+export function scrubPrivateTags(
+	input: string,
+	options: ClaudeMemScrubOptions = {},
+): ClaudeMemScrubResult {
+	const maxChars = options.maxChars ?? CLAUDE_MEM_DEFAULT_MAX_SCAN_CHARS;
+	const maxOps = options.maxOps ?? CLAUDE_MEM_DEFAULT_MAX_SCAN_OPS;
+	const maxPasses = options.maxPasses ?? CLAUDE_MEM_DEFAULT_MAX_SCAN_PASSES;
+
+	if (input.length > maxChars || maxChars < 0 || maxOps < 0 || maxPasses < 1) {
+		return { ok: false, reason: "scan_cap_exceeded" };
+	}
+
+	let current = input;
+	let splicedBoundary = new Uint8Array(current.length + 1);
+	let totalStripped = 0;
+	let ops = 0;
+
+	for (let pass = 0; pass <= maxPasses; pass += 1) {
+		if (current.length > maxChars) {
+			return { ok: false, reason: "scan_cap_exceeded" };
+		}
+
+		const stack: PrivateFrame[] = [];
+		const removeRanges: Array<[number, number]> = [];
+		const len = current.length;
+		let i = 0;
+
+		while (i < len) {
+			ops += 1;
+			if (ops > maxOps) return { ok: false, reason: "scan_cap_exceeded" };
+
+			if (current.charCodeAt(i) !== 60) {
+				i += 1;
+				continue;
+			}
+
+			if (
+				i + 9 <= len &&
+				current.slice(i, i + 9).toLowerCase() === "</private" &&
+				isTagNameBoundary(current.charCodeAt(i + 9))
+			) {
+				let j = i + 9;
+				while (j < len && isAsciiWhitespace(current.charCodeAt(j))) {
+					j += 1;
+					ops += 1;
+					if (ops > maxOps) return { ok: false, reason: "scan_cap_exceeded" };
+				}
+				if (j < len && current.charCodeAt(j) === 62) {
+					let tokenReconstructed = false;
+					for (let k = i + 1; k <= j; k += 1) {
+						if (splicedBoundary[k] === 1) {
+							tokenReconstructed = true;
+							break;
+						}
+					}
+
+					const top = stack[stack.length - 1];
+					if (top) {
+						if (tokenReconstructed && !top.frameReconstructed) {
+							i = j + 1;
+							continue;
+						}
+						stack.pop();
+						if (stack.length === 0) {
+							removeRanges.push([top.start, j + 1]);
+						}
+					} else {
+						removeRanges.push([i, j + 1]);
+					}
+					i = j + 1;
+					continue;
+				}
+			}
+
+			if (
+				i + 8 <= len &&
+				current.slice(i, i + 8).toLowerCase() === "<private" &&
+				isTagNameBoundary(current.charCodeAt(i + 8))
+			) {
+				let j = i + 8;
+				let quote: number | null = null;
+				let foundClose = false;
+				let lastNonWsBeforeClose = 0;
+
+				while (j < len) {
+					ops += 1;
+					if (ops > maxOps) return { ok: false, reason: "scan_cap_exceeded" };
+					const ch = current.charCodeAt(j);
+					if (quote !== null) {
+						if (ch === quote) quote = null;
+						j += 1;
+						continue;
+					}
+					if (ch === 34 || ch === 39) {
+						quote = ch;
+						lastNonWsBeforeClose = ch;
+						j += 1;
+						continue;
+					}
+					if (ch === 62) {
+						foundClose = true;
+						break;
+					}
+					if (!isAsciiWhitespace(ch)) {
+						lastNonWsBeforeClose = ch;
+					}
+					j += 1;
+				}
+
+				if (!foundClose) {
+					if (stack.length === 0) {
+						removeRanges.push([i, len]);
+					}
+					break;
+				}
+
+				let tokenReconstructed = false;
+				for (let k = i + 1; k <= j; k += 1) {
+					if (splicedBoundary[k] === 1) {
+						tokenReconstructed = true;
+						break;
+					}
+				}
+
+				if (lastNonWsBeforeClose === 47) {
+					if (stack.length === 0) {
+						removeRanges.push([i, j + 1]);
+					}
+				} else {
+					stack.push({ start: i, frameReconstructed: tokenReconstructed });
+				}
+				i = j + 1;
+				continue;
+			}
+
+			i += 1;
+		}
+
+		const outermost = stack[0];
+		if (outermost) {
+			removeRanges.push([outermost.start, len]);
+		}
+
+		if (removeRanges.length === 0) {
+			return { ok: true, value: current, strippedSpans: totalStripped };
+		}
+
+		if (pass === maxPasses) {
+			return { ok: false, reason: "pass_exhausted" };
+		}
+
+		totalStripped += removeRanges.length;
+
+		const chunks: string[] = [];
+		let keptLength = 0;
+		let cursor = 0;
+		for (const [start, end] of removeRanges) {
+			if (start > cursor) {
+				chunks.push(current.slice(cursor, start));
+				keptLength += start - cursor;
+			}
+			cursor = end;
+		}
+		if (cursor < len) {
+			chunks.push(current.slice(cursor));
+			keptLength += len - cursor;
+		}
+
+		const nextSpliced = new Uint8Array(keptLength + 1);
+		let outIdx = 0;
+		cursor = 0;
+		for (const [start, end] of removeRanges) {
+			if (start > cursor) {
+				for (let k = cursor; k < start; k += 1) {
+					if (splicedBoundary[k] === 1 && outIdx > 0) {
+						nextSpliced[outIdx] = 1;
+					}
+					outIdx += 1;
+				}
+			}
+			nextSpliced[outIdx] = 1;
+			cursor = end;
+		}
+		if (cursor < len) {
+			for (let k = cursor; k < len; k += 1) {
+				if (splicedBoundary[k] === 1 && outIdx > 0) {
+					nextSpliced[outIdx] = 1;
+				}
+				outIdx += 1;
+			}
+		}
+
+		current = chunks.join("");
+		splicedBoundary = nextSpliced;
+	}
+
+	return { ok: false, reason: "pass_exhausted" };
+}
+
+const PEM_PRIVATE_KEY_RE =
+	/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi;
+const BEARER_TOKEN_RE = /\b(bearer)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+const API_KEY_TOKEN_RE =
+	/(?<![A-Za-z0-9])(?:sk-(?:proj-|ant-[a-z0-9_-]*-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|A(?:KIA|SIA)[0-9A-Z]{16})(?![A-Za-z0-9_])/gi;
+
+export function redactClaudeMemSecrets(input: string): string {
+	return input
+		.replace(PEM_PRIVATE_KEY_RE, "[REDACTED_PRIVATE_KEY]")
+		.replace(BEARER_TOKEN_RE, "$1 [REDACTED]")
+		.replace(API_KEY_TOKEN_RE, "[REDACTED_KEY]");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function sanitizeSavePayload(input: {
+	text: string;
+	title?: string;
+	metadata?: Record<string, unknown>;
+	scrubOptions?: ClaudeMemScrubOptions;
+}):
+	| { ok: true; text: string; title?: string; metadata?: Record<string, unknown> }
+	| { ok: false; error: string } {
+	const maxChars = input.scrubOptions?.maxChars ?? CLAUDE_MEM_DEFAULT_MAX_SCAN_CHARS;
+	const textScrub = scrubPrivateTags(input.text, input.scrubOptions);
+	if (!textScrub.ok) {
+		return { ok: false, error: `Refused save locally (${textScrub.reason})` };
+	}
+
+	let cleanTitle: string | undefined;
+	if (input.title !== undefined) {
+		const titleScrub = scrubPrivateTags(input.title, input.scrubOptions);
+		if (!titleScrub.ok) {
+			return { ok: false, error: `Refused save locally (${titleScrub.reason})` };
+		}
+		const redactedTitle = redactClaudeMemSecrets(titleScrub.value).trim();
+		if (redactedTitle.length > 0) cleanTitle = redactedTitle;
+	}
+
+	let cleanMetadata: Record<string, unknown> | undefined;
+	if (input.metadata !== undefined) {
+		let totalMetaChars = 0;
+		cleanMetadata = {};
+		for (const [rawKey, rawVal] of Object.entries(input.metadata)) {
+			totalMetaChars += rawKey.length;
+			if (totalMetaChars > maxChars) {
+				return { ok: false, error: "Refused save locally (scan_cap_exceeded)" };
+			}
+			const keyScrub = scrubPrivateTags(rawKey, input.scrubOptions);
+			if (!keyScrub.ok) {
+				return { ok: false, error: `Refused save locally (${keyScrub.reason})` };
+			}
+			const safeKey = redactClaudeMemSecrets(keyScrub.value).trim();
+			if (!safeKey) continue;
+
+			if (typeof rawVal === "string") {
+				totalMetaChars += rawVal.length;
+				if (totalMetaChars > maxChars) {
+					return { ok: false, error: "Refused save locally (scan_cap_exceeded)" };
+				}
+				const valScrub = scrubPrivateTags(rawVal, input.scrubOptions);
+				if (!valScrub.ok) {
+					return { ok: false, error: `Refused save locally (${valScrub.reason})` };
+				}
+				cleanMetadata[safeKey] = redactClaudeMemSecrets(valScrub.value);
+			} else if (typeof rawVal === "number" || typeof rawVal === "boolean" || rawVal === null) {
+				cleanMetadata[safeKey] = rawVal;
+			} else {
+				const serialized = JSON.stringify(rawVal);
+				totalMetaChars += serialized.length;
+				if (totalMetaChars > maxChars) {
+					return { ok: false, error: "Refused save locally (scan_cap_exceeded)" };
+				}
+				const valScrub = scrubPrivateTags(serialized, input.scrubOptions);
+				if (!valScrub.ok) {
+					return { ok: false, error: `Refused save locally (${valScrub.reason})` };
+				}
+				cleanMetadata[safeKey] = redactClaudeMemSecrets(valScrub.value);
+			}
+		}
+	}
+
+	const cleanText = redactClaudeMemSecrets(textScrub.value).trim();
+	if (!cleanText) {
+		return { ok: false, error: "Refused empty payload after redaction" };
+	}
+
+	return {
+		ok: true,
+		text: cleanText,
+		...(cleanTitle !== undefined ? { title: cleanTitle } : {}),
+		...(cleanMetadata && Object.keys(cleanMetadata).length > 0 ? { metadata: cleanMetadata } : {}),
+	};
+}
+
+function normalizeObservationRow(
+	raw: unknown,
+	expectedProject: string,
+): ClaudeMemObservation | null {
+	if (!isRecord(raw)) return null;
+	const rowProject = validateClaudeMemProject(raw.project);
+	if (!rowProject || rowProject !== expectedProject) return null;
+
+	const obsType = typeof raw.obs_type === "string" ? raw.obs_type : undefined;
+	const rowType = typeof raw.type === "string" ? raw.type : undefined;
+	return {
+		...(typeof raw.id === "number" || typeof raw.id === "string" ? { id: raw.id } : {}),
+		project: rowProject,
+		...(typeof raw.title === "string" ? { title: raw.title } : {}),
+		...(typeof raw.text === "string" ? { text: raw.text } : {}),
+		...(obsType !== undefined ? { obs_type: obsType } : {}),
+		...(rowType !== undefined ? { type: rowType } : {}),
+		...(typeof raw.created_at === "string" ? { created_at: raw.created_at } : {}),
+		...(isRecord(raw.metadata) ? { metadata: raw.metadata } : {}),
+	};
+}
+
+function isUserPromptHeading(trimmedLine: string): boolean {
+	const normalized = trimmedLine
+		.replace(/^(?:>\s*)+/, "")
+		.replace(/^#{1,6}\s+/, "")
+		.replace(/^[*_`]+|[*_`]+$/g, "")
+		.trim();
+	return /^User\s+Prompt\s*#\d+\b/i.test(normalized);
+}
+
+export function extractTimelineObservationIds(text: string): number[] {
+	const ids: number[] = [];
+	const seen = new Set<number>();
+	const pushId = (raw: string | undefined) => {
+		if (!raw) return;
+		const parsed = Number.parseInt(raw, 10);
+		if (Number.isSafeInteger(parsed) && parsed > 0 && !seen.has(parsed)) {
+			seen.add(parsed);
+			ids.push(parsed);
+		}
+	};
+
+	let skippingPromptBlock = false;
+	for (const line of text.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (isUserPromptHeading(trimmed)) {
+			skippingPromptBlock = true;
+			continue;
+		}
+		if (skippingPromptBlock) {
+			const isNonPromptHeading = /^#{1,6}\s+/.test(trimmed);
+			const isTableStart = /^\|/.test(trimmed);
+			const isListItem = /^(?:[-*+]|\d+\.)\s+(?:Observation\s+)?#\d+/i.test(trimmed);
+			const isExplicitLine = /^Observation\s*#\d+/i.test(trimmed);
+			if (isNonPromptHeading || isTableStart || isListItem || isExplicitLine) {
+				skippingPromptBlock = false;
+			} else {
+				continue;
+			}
+		}
+
+		if (trimmed.startsWith("|")) {
+			const cells = trimmed.split("|").map((cell) => cell.trim());
+			const firstCell = cells[1] ?? "";
+			if (/^[-:]+$/.test(firstCell) || /^(?:id|obs_id)$/i.test(firstCell)) {
+				continue;
+			}
+			const tableMatch = /^#?(\d+)$/.exec(firstCell);
+			if (tableMatch) {
+				pushId(tableMatch[1]);
+				continue;
+			}
+		}
+
+		const listMatch = /^(?:[-*+]|\d+\.)\s+(?:Observation\s+)?#(\d+)\b/i.exec(trimmed);
+		if (listMatch) {
+			pushId(listMatch[1]);
+			continue;
+		}
+
+		const explicitMatch = /\b(?:Observation\s*#|obs_id\s*[:=]\s*)(\d+)\b/i.exec(trimmed);
+		if (explicitMatch) {
+			pushId(explicitMatch[1]);
+		}
+	}
+
+	return ids;
+}
+
+function exceedsJsonNestingDepth(
+	raw: string,
+	maxDepth = CLAUDE_MEM_MAX_JSON_DEPTH,
+): boolean {
+	let depth = 0;
+	let inString = false;
+	let escaped = false;
+	for (let i = 0; i < raw.length; i += 1) {
+		const ch = raw.charCodeAt(i);
+		if (inString) {
+			if (escaped) {
+				escaped = false;
+			} else if (ch === 92 /* '\\' */) {
+				escaped = true;
+			} else if (ch === 34 /* '"' */) {
+				inString = false;
+			}
+			continue;
+		}
+		if (ch === 34 /* '"' */) {
+			inString = true;
+			continue;
+		}
+		if (ch === 91 /* '[' */ || ch === 123 /* '{' */) {
+			depth += 1;
+			if (depth > maxDepth) {
+				return true;
+			}
+		} else if (ch === 93 /* ']' */ || ch === 125 /* '}' */) {
+			if (depth > 0) {
+				depth -= 1;
+			}
+		}
+	}
+	return false;
+}
+
+export class ClaudeMemClient {
+	private readonly config: ClaudeMemClientConfig;
+
+	constructor(config: ClaudeMemClientConfig = {}) {
+		this.config = config;
+	}
+
+	public isEnabled(): boolean {
+		return this.config.enabled === true;
+	}
+
+	private resolveProject(override?: string): { ok: true; project: string } | { ok: false; error: string } {
+		const configured = validateClaudeMemProject(
+			this.config.getProject ? this.config.getProject() : this.config.project,
+		);
+		if (configured) {
+			if (override !== undefined) {
+				const parsedOverride = validateClaudeMemProject(override);
+				if (!parsedOverride || parsedOverride !== configured) {
+					return { ok: false, error: "Cross-project override rejected by project lock" };
+				}
+			}
+			return { ok: true, project: configured };
+		}
+		if (override !== undefined) {
+			const parsedOverride = validateClaudeMemProject(override);
+			if (parsedOverride) return { ok: true, project: parsedOverride };
+		}
+		return { ok: false, error: "Claude-Mem project is required and must be non-empty" };
+	}
+
+	private resolveToken(): string | undefined {
+		const raw = this.config.getToken ? this.config.getToken() : this.config.token;
+		if (typeof raw !== "string" || hasControlChars(raw)) return undefined;
+		const trimmed = raw.trim();
+		return trimmed.length > 0 ? trimmed : undefined;
+	}
+
+	private resolveWorkerUrl(): { ok: true; url: URL } | { ok: false; error: string } {
+		const raw = this.config.getWorkerUrl
+			? this.config.getWorkerUrl()
+			: (this.config.workerUrl ?? CLAUDE_MEM_DEFAULT_WORKER_URL);
+		return validateClaudeMemWorkerUrl(raw, this.config.allowRemote === true);
+	}
+
+	private async requestJson(params: {
+		method: "GET" | "POST";
+		pathWithQuery: string;
+		body?: unknown;
+		sendAuth: boolean;
+	}): Promise<
+		| { ok: true; status: number; data: unknown }
+		| { ok: false; error: string; status?: number; offline?: boolean; refused?: boolean }
+	> {
+		if (!this.isEnabled()) {
+			return { ok: false, error: "Claude-Mem integration is disabled", refused: true };
+		}
+		const urlCheck = this.resolveWorkerUrl();
+		if (!urlCheck.ok) {
+			return { ok: false, error: urlCheck.error, refused: true };
+		}
+
+		const targetUrl = new URL(params.pathWithQuery, urlCheck.url);
+		const headers: Record<string, string> = {
+			"User-Agent": CLAUDE_MEM_USER_AGENT,
+			Accept: "application/json",
+		};
+		let payloadStr: string | undefined;
+		if (params.body !== undefined) {
+			payloadStr = JSON.stringify(params.body);
+			headers["Content-Type"] = "application/json";
+			headers["Content-Length"] = String(Buffer.byteLength(payloadStr, "utf8"));
+		}
+
+		if (params.sendAuth) {
+			const token = this.resolveToken();
+			if (token) {
+				headers["X-Claude-Mem-Token"] = token;
+				headers.Authorization = `Bearer ${token}`;
+			}
+		}
+
+		const maxBytes = this.config.maxResponseBytes ?? CLAUDE_MEM_MAX_RESPONSE_BYTES;
+		const timeoutMs = this.config.timeoutMs ?? CLAUDE_MEM_DEFAULT_TIMEOUT_MS;
+		const transport = targetUrl.protocol === "https:" ? https : http;
+
+		return await new Promise((resolve) => {
+			let settled = false;
+			const finish = (
+				outcome:
+					| { ok: true; status: number; data: unknown }
+					| { ok: false; error: string; status?: number; offline?: boolean; refused?: boolean },
+			) => {
+				if (settled) return;
+				settled = true;
+				resolve(outcome);
+			};
+
+			const req = transport.request(
+				targetUrl,
+				{
+					method: params.method,
+					headers,
+					agent: false,
+					timeout: timeoutMs,
+				},
+				(res) => {
+					const status = res.statusCode ?? 0;
+					if (status >= 300 && status < 400) {
+						res.resume();
+						finish({
+							ok: false,
+							error: `HTTP redirect (${status}) refused`,
+							status,
+							refused: true,
+						});
+						return;
+					}
+
+					const contentLengthHeader = res.headers["content-length"];
+					const declaredLength =
+						typeof contentLengthHeader === "string" && /^\d+$/.test(contentLengthHeader.trim())
+							? Number.parseInt(contentLengthHeader.trim(), 10)
+							: null;
+					if (declaredLength !== null && declaredLength > maxBytes) {
+						finish({
+							ok: false,
+							error: `Response Content-Length exceeds cap (${maxBytes} bytes)`,
+							refused: true,
+						});
+						res.destroy();
+						return;
+					}
+
+					const chunks: Buffer[] = [];
+					let totalBytes = 0;
+
+					res.on("data", (chunk: Buffer) => {
+						totalBytes += chunk.length;
+						if (totalBytes > maxBytes) {
+							finish({
+								ok: false,
+								error: `Response body exceeds ${maxBytes} bytes`,
+								refused: true,
+							});
+							res.destroy();
+							return;
+						}
+						chunks.push(chunk);
+					});
+
+					res.on("aborted", () => {
+						finish({ ok: false, error: "Response stream aborted", offline: true });
+					});
+
+					res.on("error", (err) => {
+						finish({ ok: false, error: err.message, offline: true });
+					});
+
+					res.on("end", () => {
+						if (!res.complete) {
+							finish({ ok: false, error: "Truncated HTTP response stream", offline: true });
+							return;
+						}
+						if (declaredLength !== null && totalBytes !== declaredLength) {
+							finish({
+								ok: false,
+								error: "Response byte count mismatch against Content-Length",
+								refused: true,
+							});
+							return;
+						}
+						const rawBody = Buffer.concat(chunks).toString("utf8");
+						let parsed: unknown = null;
+						if (rawBody.trim().length > 0) {
+							if (exceedsJsonNestingDepth(rawBody, CLAUDE_MEM_MAX_JSON_DEPTH)) {
+								finish({
+									ok: false,
+									error: `Response JSON exceeds maximum nesting depth (${CLAUDE_MEM_MAX_JSON_DEPTH})`,
+									status,
+									refused: true,
+								});
+								return;
+							}
+							try {
+								parsed = JSON.parse(rawBody);
+							} catch {
+								finish({ ok: false, error: "Malformed or unsafe JSON response", status });
+								return;
+							}
+						}
+						if (status === 401 || status === 403) {
+							finish({
+								ok: false,
+								error: `Worker returned HTTP ${status}`,
+								status,
+								refused: true,
+							});
+							return;
+						}
+						if (status < 200 || status >= 300) {
+							finish({ ok: false, error: `Worker returned HTTP ${status}`, status });
+							return;
+						}
+						finish({ ok: true, status, data: parsed });
+					});
+				},
+			);
+
+			req.on("timeout", () => {
+				req.destroy();
+				finish({ ok: false, error: "Worker request timed out", offline: true });
+			});
+
+			req.on("error", (err) => {
+				finish({ ok: false, error: err.message, offline: true });
+			});
+
+			if (payloadStr !== undefined) {
+				req.write(payloadStr);
+			}
+			req.end();
+		});
+	}
+
+	public async health(): Promise<ClaudeMemResult<{ healthy: boolean; raw: unknown }>> {
+		const res = await this.requestJson({
+			method: "GET",
+			pathWithQuery: "/api/health",
+			sendAuth: false,
+		});
+		if (!res.ok) return res;
+		return { ok: true, data: { healthy: true, raw: res.data } };
+	}
+
+	public async search(params: {
+		query: string;
+		project?: string;
+		obsType?: string;
+		limit?: number;
+	}): Promise<ClaudeMemResult<{ observations: ClaudeMemObservation[] }>> {
+		if (!this.isEnabled()) {
+			return { ok: false, error: "Claude-Mem integration is disabled" };
+		}
+		const projectCheck = this.resolveProject(params.project);
+		if (!projectCheck.ok) return projectCheck;
+		const trimmed = params.query.trim();
+		if (!trimmed) return { ok: true, data: { observations: [] } };
+
+		const searchParams = new URLSearchParams({
+			format: "json",
+			query: trimmed,
+			project: projectCheck.project,
+		});
+		if (params.obsType) searchParams.set("obs_type", params.obsType);
+		if (params.limit !== undefined && params.limit > 0) {
+			searchParams.set("limit", String(Math.floor(params.limit)));
+		}
+
+		const res = await this.requestJson({
+			method: "GET",
+			pathWithQuery: `/api/search?${searchParams.toString()}`,
+			sendAuth: true,
+		});
+		if (!res.ok) return res;
+
+		const rawList = Array.isArray(res.data)
+			? res.data
+			: isRecord(res.data) && Array.isArray(res.data.observations)
+				? res.data.observations
+				: isRecord(res.data) && Array.isArray(res.data.results)
+					? res.data.results
+					: [];
+
+		const observations = rawList
+			.map((row) => normalizeObservationRow(row, projectCheck.project))
+			.filter((row): row is ClaudeMemObservation => row !== null);
+
+		return { ok: true, data: { observations } };
+	}
+
+	public async semanticContext(params: {
+		query: string;
+		project?: string;
+		limit?: number;
+	}): Promise<
+		ClaudeMemResult<{
+			mode: "semantic" | "search-fallback" | "empty";
+			context?: string;
+			count?: number;
+			observations: ClaudeMemObservation[];
+		}>
+	> {
+		if (!this.isEnabled()) {
+			return { ok: false, error: "Claude-Mem integration is disabled" };
+		}
+		const projectCheck = this.resolveProject(params.project);
+		if (!projectCheck.ok) return projectCheck;
+
+		const trimmed = params.query.trim();
+		if (!trimmed) {
+			return { ok: true, data: { mode: "empty", observations: [] } };
+		}
+
+		if ([...trimmed].length < CLAUDE_MEM_SEMANTIC_MIN_QUERY_LEN) {
+			const fallback = await this.search({
+				query: trimmed,
+				project: projectCheck.project,
+				limit: params.limit,
+			});
+			if (!fallback.ok) return fallback;
+			return {
+				ok: true,
+				data: {
+					mode: "search-fallback",
+					observations: fallback.data.observations,
+				},
+			};
+		}
+
+		const res = await this.requestJson({
+			method: "POST",
+			pathWithQuery: "/api/context/semantic",
+			body: {
+				q: trimmed,
+				project: projectCheck.project,
+				...(params.limit !== undefined && params.limit > 0
+					? { limit: Math.floor(params.limit) }
+					: {}),
+			},
+			sendAuth: true,
+		});
+
+		if (!res.ok) {
+			if (res.refused) {
+				return res;
+			}
+			const fallback = await this.search({
+				query: trimmed,
+				project: projectCheck.project,
+				limit: params.limit,
+			});
+			if (!fallback.ok) return fallback;
+			return {
+				ok: true,
+				data: {
+					mode: "search-fallback",
+					observations: fallback.data.observations,
+				},
+			};
+		}
+
+		const record = isRecord(res.data) ? res.data : {};
+		const context = typeof record.context === "string" ? record.context : undefined;
+		const count = typeof record.count === "number" ? record.count : undefined;
+		const rawObs = Array.isArray(record.observations) ? record.observations : [];
+		const observations = rawObs
+			.map((row) => normalizeObservationRow(row, projectCheck.project))
+			.filter((row): row is ClaudeMemObservation => row !== null);
+
+		return {
+			ok: true,
+			data: {
+				mode: "semantic",
+				...(context !== undefined ? { context } : {}),
+				...(count !== undefined ? { count } : {}),
+				observations,
+			},
+		};
+	}
+
+	public async timeline(params: {
+		anchor?: number;
+		query?: string;
+		project?: string;
+		depthBefore?: number;
+		depthAfter?: number;
+	}): Promise<ClaudeMemResult<{ ids: number[]; observations: ClaudeMemObservation[]; rawText?: string }>> {
+		if (!this.isEnabled()) {
+			return { ok: false, error: "Claude-Mem integration is disabled" };
+		}
+		const projectCheck = this.resolveProject(params.project);
+		if (!projectCheck.ok) return projectCheck;
+
+		const hasAnchor = params.anchor !== undefined;
+		const trimmedQuery = params.query?.trim() ?? "";
+		const hasQuery = trimmedQuery.length > 0;
+		if (hasAnchor === hasQuery) {
+			return { ok: false, error: "Timeline requires exactly one of anchor or query" };
+		}
+
+		const queryParams = new URLSearchParams({
+			project: projectCheck.project,
+		});
+		if (hasAnchor && params.anchor !== undefined) {
+			queryParams.set("anchor", String(params.anchor));
+		} else {
+			queryParams.set("query", trimmedQuery);
+		}
+		if (params.depthBefore !== undefined) {
+			queryParams.set("depth_before", String(params.depthBefore));
+		}
+		if (params.depthAfter !== undefined) {
+			queryParams.set("depth_after", String(params.depthAfter));
+		}
+
+		const res = await this.requestJson({
+			method: "GET",
+			pathWithQuery: `/api/timeline?${queryParams.toString()}`,
+			sendAuth: true,
+		});
+		if (!res.ok) return res;
+
+		const record = isRecord(res.data) ? res.data : {};
+		if (record.isError === true) {
+			return { ok: false, error: "Worker timeline returned isError: true" };
+		}
+
+		const rawObs = Array.isArray(record.observations) ? record.observations : [];
+		const observations = rawObs
+			.map((row) => normalizeObservationRow(row, projectCheck.project))
+			.filter((row): row is ClaudeMemObservation => row !== null);
+
+		let rawText: string | undefined;
+		if (typeof record.text === "string") {
+			rawText = record.text;
+		} else if (Array.isArray(record.content)) {
+			const textPart = record.content.find(
+				(part): part is { type?: string; text?: string } =>
+					isRecord(part) && typeof part.text === "string",
+			);
+			rawText = textPart?.text;
+		}
+
+		const ids = rawText ? extractTimelineObservationIds(rawText) : [];
+		return {
+			ok: true,
+			data: {
+				ids,
+				observations,
+				...(rawText !== undefined ? { rawText } : {}),
+			},
+		};
+	}
+
+	public async getObservationsBatch(params: {
+		ids: readonly (number | string)[];
+		project?: string;
+	}): Promise<ClaudeMemResult<{ observations: ClaudeMemObservation[] }>> {
+		if (!this.isEnabled()) {
+			return { ok: false, error: "Claude-Mem integration is disabled" };
+		}
+		const projectCheck = this.resolveProject(params.project);
+		if (!projectCheck.ok) return projectCheck;
+		if (params.ids.length === 0) {
+			return { ok: true, data: { observations: [] } };
+		}
+
+		const res = await this.requestJson({
+			method: "POST",
+			pathWithQuery: "/api/observations/batch",
+			body: {
+				ids: [...params.ids],
+				project: projectCheck.project,
+				countAccess: false,
+			},
+			sendAuth: true,
+		});
+		if (!res.ok) return res;
+
+		const rawList = Array.isArray(res.data)
+			? res.data
+			: isRecord(res.data) && Array.isArray(res.data.observations)
+				? res.data.observations
+				: [];
+
+		const observations = rawList
+			.map((row) => normalizeObservationRow(row, projectCheck.project))
+			.filter((row): row is ClaudeMemObservation => row !== null);
+
+		return { ok: true, data: { observations } };
+	}
+
+	public async saveMemory(params: {
+		text: string;
+		title?: string;
+		project?: string;
+		metadata?: Record<string, unknown>;
+		scrubOptions?: ClaudeMemScrubOptions;
+	}): Promise<ClaudeMemResult<{ saved: boolean; id?: number | string }>> {
+		if (!this.isEnabled()) {
+			return { ok: false, error: "Claude-Mem integration is disabled" };
+		}
+		if (this.config.allowSave !== true) {
+			return { ok: false, error: "Claude-Mem memory save is disabled (allowSave=false)", refused: true };
+		}
+		const projectCheck = this.resolveProject(params.project);
+		if (!projectCheck.ok) return projectCheck;
+
+		const sanitized = sanitizeSavePayload({
+			text: params.text,
+			title: params.title,
+			metadata: params.metadata,
+			scrubOptions: params.scrubOptions,
+		});
+		if (!sanitized.ok) {
+			return { ok: false, error: sanitized.error, refused: true };
+		}
+
+		const res = await this.requestJson({
+			method: "POST",
+			pathWithQuery: "/api/memory/save",
+			body: {
+				project: projectCheck.project,
+				text: sanitized.text,
+				...(sanitized.title !== undefined ? { title: sanitized.title } : {}),
+				...(sanitized.metadata ? { metadata: sanitized.metadata } : {}),
+			},
+			sendAuth: true,
+		});
+		if (!res.ok) return res;
+
+		if (isRecord(res.data)) {
+			if (
+				res.data.success === false ||
+				res.data.saved === false ||
+				res.data.ok === false ||
+				res.data.isError === true
+			) {
+				return {
+					ok: false,
+					error: "Worker refused memory save",
+					refused: true,
+				};
+			}
+			const id =
+				typeof res.data.id === "number" || typeof res.data.id === "string"
+					? res.data.id
+					: undefined;
+			return { ok: true, data: { saved: true, ...(id !== undefined ? { id } : {}) } };
+		}
+
+		return { ok: true, data: { saved: true } };
+	}
+}
