@@ -35,6 +35,11 @@
 			"import": "./dist/lib/codex-cli/index.js",
 			"default": "./dist/lib/codex-cli/index.js"
 		},
+		"./claude-mem": {
+			"types": "./dist/lib/claude-mem.d.ts",
+			"import": "./dist/lib/claude-mem.js",
+			"default": "./dist/lib/claude-mem.js"
+		},
 		"./package.json": "./package.json"
 	},
 	"type": "module",
