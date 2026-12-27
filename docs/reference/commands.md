@@ -194,6 +194,12 @@ Program expiry and changes to configured candidates invalidate the relevant
 cached result even inside the 15-minute general cache. A per-model program map
 replaces the entire route default map; omitted families do not inherit defaults.
 
+The picker allows image attachments by default for API, ZDR and PSP models
+when input capabilities are unknown. Provider support can vary. Exact model
+documentation, operator profiles and explicit input settings override this
+default. To keep a model text-only, uncheck **Image inputs** in its metadata
+under `login --api` and save.
+
 While a CLI/app router is running, enabled API/ZDR routes with
 `probeCapabilities: true` also receive a daily capability check of their visible
 models. These checks consume API usage, include small explicit access-program

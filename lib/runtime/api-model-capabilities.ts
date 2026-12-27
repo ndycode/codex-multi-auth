@@ -76,7 +76,7 @@ function probeKey(route: ApiRouteCredential, id: string): string {
 	return createHash("sha256").update(route.id).update("\0").update(route.apiKey + (route.region === "us" ? "\0" + apiBaseUrl(route) : "")).update("\0").update(id).digest("hex");
 }
 
-/** Only the exact model's input declaration can enable native image attachments. */
+/** Only an exact model's documented inputs can override the picker default. */
 function parseInputModalities(id: string, text: string): string[] | undefined {
 	if (text.match(/^Model ID:\s*`([^`]+)`/m)?.[1] !== id) return undefined;
 	const details = text.split(/^## Model details[ \t]*\r?\n/m)[1]?.split(/^## /m)[0];
