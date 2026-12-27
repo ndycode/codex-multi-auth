@@ -1,5 +1,20 @@
 # Upgrade Guide
 
+## Opt-in plugin sync (`plugins`)
+
+`codex-multi-auth plugins` adds an opt-in command family (`capture`, `list`,
+`add`, `remove`, `sync`) for keeping a user-selected list of Codex plugins
+aligned across accounts through the official Codex CLI (`codex plugin list` and
+`codex plugin add`).
+
+- Selected plugin selectors (`<plugin>@<marketplace>`) are stored locally in
+  `~/.codex/multi-auth/plugin-sync.json` (no migration needed).
+- Sync is strictly opt-in: `codex-multi-auth switch` does not trigger plugin
+  sync automatically, and `plugins sync` never removes existing plugins on an
+  account.
+- Interactive terminals prompt before installing missing plugins. Non-interactive
+  and `--json` runs preview without installing unless `--yes` (`-y`) is passed.
+
 ## Per-account quota floors (`account min-remaining`)
 
 `codex-multi-auth account min-remaining <index> <off|0..100> [--weekly <off|0..100>]`

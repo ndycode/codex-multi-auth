@@ -35,6 +35,7 @@ for existing pools.
 | Usage ledger | `~/.codex/multi-auth/usage/usage-ledger.jsonl` |
 | Usage ledger archives | `~/.codex/multi-auth/usage/usage-ledger.<timestamp>.jsonl` |
 | Account policies | `~/.codex/multi-auth/account-policies.json` |
+| Plugin sync list | `~/.codex/multi-auth/plugin-sync.json` |
 | Routing profiles | `~/.codex/multi-auth/routing-profiles.json` |
 | Budget guards | `~/.codex/multi-auth/budget-guards.json` |
 | Local bridge client tokens | `~/.codex/multi-auth/local-client-tokens.json` |
@@ -209,6 +210,7 @@ preserving, with a warning, records whose PID is still live.
 | `~/.codex/multi-auth/usage/usage-ledger.jsonl` | Append-only local usage metadata ledger |
 | `~/.codex/multi-auth/usage/usage-ledger.<timestamp>.jsonl` | Archives produced by `codex-multi-auth usage rotate` |
 | `~/.codex/multi-auth/account-policies.json` | Hashed-account policy metadata: tags, weights, pause, drain, notes (`codex-multi-auth account ...`) |
+| `~/.codex/multi-auth/plugin-sync.json` | User-selected plugin selectors (`<plugin>@<marketplace>`) for opt-in `codex-multi-auth plugins sync` |
 | `~/.codex/multi-auth/routing-profiles.json` | Project-aware profile preferences keyed by `getProjectStorageKey` (file-only; no write command) |
 | `~/.codex/multi-auth/budget-guards.json` | Local budget limits evaluated from usage summaries (`codex-multi-auth budget ...`) |
 | `~/.codex/multi-auth/local-client-tokens.json` | Local bridge token hashes and prefixes only (`codex-multi-auth bridge token ...`) |

@@ -23,6 +23,7 @@ const AUTH_SUBCOMMANDS = new Set([
 	"budget",
 	"bridge",
 	"integrations",
+	"plugins",
 	"models",
 	"monitor",
 	"rotation",

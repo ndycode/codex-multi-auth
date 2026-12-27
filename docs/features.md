@@ -142,6 +142,7 @@ An optional loopback-only HTTP surface (`/health`, `/v1/models`, `/v1/responses`
 ```bash
 codex-multi-auth bridge token create --label my-tool
 codex-multi-auth integrations          # ready-made client snippets
+codex-multi-auth plugins sync          # opt-in plugin sync via official Codex CLI
 ```
 
 ---
