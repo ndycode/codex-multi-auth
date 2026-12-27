@@ -125,9 +125,17 @@ export class PersistentTurns {
 		// activated together after the old outputs, never retroactively.
 		let compactAt = -1;
 		let lastOutput = -1;
+		const pendingCalls = new Set<string>();
 		for (const [index, item] of input.entries()) {
 			if (!isRecord(item)) continue;
-			if (item.type === "compaction") compactAt = index;
+			if (item.type === "compaction") {
+				compactAt = index;
+				pendingCalls.clear();
+			}
+			if (compactAt >= 0 && typeof item.call_id === "string") {
+				if (item.type === "function_call" || item.type === "custom_tool_call") pendingCalls.add(item.call_id);
+				if (item.type === "function_call_output" || item.type === "custom_tool_call_output") pendingCalls.delete(item.call_id);
+			}
 			if (item.role === "assistant" || item.type === "reasoning" || item.type === "function_call" ||
 				item.type === "custom_tool_call" || item.type === "web_search_call" ||
 				item.type === "function_call_output" || item.type === "custom_tool_call_output") lastOutput = index;
@@ -138,8 +146,11 @@ export class PersistentTurns {
 		// compact the new user request or a pending tool continuation.
 		let window = prior?.window;
 		const end = lastOutput + 1;
+		const tail = input[lastOutput];
+		const toolReturn = isRecord(tail) && (tail.type === "function_call_output" || tail.type === "custom_tool_call_output");
 		const compactInput = !prior && !hasDeadline && compactAt >= 0 && lastOutput > compactAt &&
-			input.slice(end).some(item => isRecord(item) && item.role === "user") && body.generate !== false
+			pendingCalls.size === 0 && (toolReturn || input.slice(end).some(item => isRecord(item) && item.role === "user")) &&
+			body.generate !== false
 			? input.slice(0, end).filter(item => !isRecord(item) || item.type !== "configuration_update")
 			: undefined;
 		const updateAt = switching ? input.length : prior?.updateAt;

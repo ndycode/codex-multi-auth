@@ -292,3 +292,24 @@ it("does not compact fixed effort requests or generate after a failed summary", 
 	expect(result.status).toBe(429);
 	expect(paths).toEqual(["/v1/responses", "/v1/responses/compact"]);
 });
+
+it("recovers completed tool results after restart without a new user message or rerunning tools", () => {
+	const turns = new PersistentTurns(Date.now);
+	const prefix = [
+		{ type: "compaction", encrypted_content: "opaque" },
+		{ role: "user", content: "task" },
+		{ type: "function_call", call_id: "a" },
+		{ type: "function_call", call_id: "b" },
+		{ type: "function_call_output", call_id: "b", output: "done" },
+	];
+	const incomplete = turns.prepare({ ...native, input: prefix }, {}, "key");
+	expect(incomplete.compactInput).toBeUndefined();
+	const result = { type: "function_call_output", call_id: "a", output: "done" };
+	const note = { role: "developer", content: "next" };
+	const recovered = turns.prepare({ ...native, input: [...prefix, result, note] }, {}, "key");
+	expect(recovered.compactInput).toEqual([...prefix, result]);
+	const window = [{ type: "compaction", encrypted_content: "updated" }];
+	recovered.applyWindow(window);
+	expect(recovered.payload.input).toEqual([...window, note]);
+	expect(recovered.payload.tools).toEqual([{ type: "clock" }]);
+});
