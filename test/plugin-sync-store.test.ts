@@ -137,4 +137,41 @@ describe("plugin sync store persistence", () => {
 
 		expect(readFileSync(storePath, "utf8")).toBe(originalContents);
 	});
+
+	it("preserves both selectors across concurrent addPluginsToSyncStore calls", async () => {
+		const storePath = makeTempStorePath();
+		await Promise.all([
+			addPluginsToSyncStore(["figma@openai-curated"], storePath),
+			addPluginsToSyncStore(["github@openai-curated"], storePath),
+		]);
+		expect((await loadPluginSyncStore(storePath, { strict: true })).plugins).toEqual([
+			"figma@openai-curated",
+			"github@openai-curated",
+		]);
+	});
+
+	it("retries transient EBUSY errors on atomic write rename and persists selectors", async () => {
+		const storePath = makeTempStorePath();
+		const realRename = fs.rename.bind(fs);
+		let injected = false;
+		vi.spyOn(fs, "rename").mockImplementation(async (oldPath, newPath) => {
+			if (!injected && String(newPath) === storePath) {
+				injected = true;
+				throw Object.assign(new Error("transient busy lock"), {
+					code: "EBUSY",
+				});
+			}
+			return realRename(oldPath, newPath);
+		});
+
+		const result = await addPluginsToSyncStore(
+			["linear@openai-curated"],
+			storePath,
+		);
+		expect(injected).toBe(true);
+		expect(result.store.plugins).toEqual(["linear@openai-curated"]);
+		expect((await loadPluginSyncStore(storePath, { strict: true })).plugins).toEqual([
+			"linear@openai-curated",
+		]);
+	});
 });

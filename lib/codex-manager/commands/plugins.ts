@@ -120,7 +120,17 @@ async function handleListSubcommand(
 		deps.logError(`Unexpected argument for plugins list: ${parsed.rest[0]}`);
 		return 1;
 	}
-	const store = await deps.loadStore();
+	let store: PluginSyncStore;
+	try {
+		store = await deps.loadStore();
+	} catch (error) {
+		deps.logError(
+			`Failed to read plugin sync list: ${
+				error instanceof Error ? error.message : String(error)
+			}`,
+		);
+		return 1;
+	}
 	if (parsed.json) {
 		deps.logInfo(
 			JSON.stringify(
@@ -194,13 +204,22 @@ async function handleCaptureSubcommand(
 	const installedIds = catalog.installed.map((entry) => entry.pluginId);
 	let store: PluginSyncStore;
 	let added: string[];
-	if (replace) {
-		store = await deps.replaceStore(installedIds);
-		added = store.plugins;
-	} else {
-		const result = await deps.addToStore(installedIds);
-		store = result.store;
-		added = result.added;
+	try {
+		if (replace) {
+			store = await deps.replaceStore(installedIds);
+			added = store.plugins;
+		} else {
+			const result = await deps.addToStore(installedIds);
+			store = result.store;
+			added = result.added;
+		}
+	} catch (error) {
+		deps.logError(
+			`Failed to update plugin sync list: ${
+				error instanceof Error ? error.message : String(error)
+			}`,
+		);
+		return 1;
 	}
 
 	if (json) {
@@ -263,7 +282,18 @@ async function handleAddSubcommand(
 		);
 		return 1;
 	}
-	const { store, added } = await deps.addToStore(valid);
+	let store: PluginSyncStore;
+	let added: string[];
+	try {
+		({ store, added } = await deps.addToStore(valid));
+	} catch (error) {
+		deps.logError(
+			`Failed to update plugin sync list: ${
+				error instanceof Error ? error.message : String(error)
+			}`,
+		);
+		return 1;
+	}
 	if (parsed.json) {
 		deps.logInfo(
 			JSON.stringify(
@@ -313,7 +343,18 @@ async function handleRemoveSubcommand(
 		);
 		return 1;
 	}
-	const { store, removed } = await deps.removeFromStore(valid);
+	let store: PluginSyncStore;
+	let removed: string[];
+	try {
+		({ store, removed } = await deps.removeFromStore(valid));
+	} catch (error) {
+		deps.logError(
+			`Failed to update plugin sync list: ${
+				error instanceof Error ? error.message : String(error)
+			}`,
+		);
+		return 1;
+	}
 	if (parsed.json) {
 		deps.logInfo(
 			JSON.stringify(
@@ -413,10 +454,21 @@ async function handleSyncSubcommand(
 	const { dryRun, yes, json, explicitPlugins } = parsed.options;
 	const desiredSource =
 		explicitPlugins.length > 0 ? "cli" : "store";
-	const desired =
-		explicitPlugins.length > 0
-			? explicitPlugins
-			: (await deps.loadStore()).plugins;
+	let desired: string[];
+	if (explicitPlugins.length > 0) {
+		desired = explicitPlugins;
+	} else {
+		try {
+			desired = (await deps.loadStore()).plugins;
+		} catch (error) {
+			deps.logError(
+				`Failed to read plugin sync list: ${
+					error instanceof Error ? error.message : String(error)
+				}`,
+			);
+			return 1;
+		}
+	}
 
 	if (desired.length === 0) {
 		if (json) {
@@ -600,6 +652,12 @@ async function handleSyncSubcommand(
 			for (const item of plan.installable) {
 				deps.logInfo(`  + ${item.pluginId}`);
 			}
+			if (plan.unavailable.length > 0) {
+				deps.logInfo("Skipped (unavailable on this account):");
+				for (const item of plan.unavailable) {
+					deps.logInfo(`  - ${item.pluginId}`);
+				}
+			}
 			return 0;
 		}
 		deps.logInfo(
@@ -716,7 +774,9 @@ export async function runPluginsCommand(
 ): Promise<number> {
 	const resolvedDeps = {
 		getStorePath: deps.getStorePath ?? getPluginSyncStorePath,
-		loadStore: deps.loadStore ?? (() => loadPluginSyncStore()),
+		loadStore:
+			deps.loadStore ??
+			(() => loadPluginSyncStore(undefined, { strict: true })),
 		addToStore: deps.addToStore ?? ((ids: readonly string[]) => addPluginsToSyncStore(ids)),
 		removeFromStore:
 			deps.removeFromStore ?? ((ids: readonly string[]) => removePluginsFromSyncStore(ids)),

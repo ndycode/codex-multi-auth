@@ -405,13 +405,19 @@ describe("runPluginsCommand", () => {
 
 	it("requires confirmation in interactive mode and does not silently install in non-TTY mode", async () => {
 		const installCliPlugin = vi.fn();
-		const nonTty = createMemoryCommandDeps(["figma@openai-curated"], {
-			isInteractive: () => false,
-			installCliPlugin,
-		});
+		const nonTty = createMemoryCommandDeps(
+			["figma@openai-curated", "private@other-mkt"],
+			{
+				isInteractive: () => false,
+				installCliPlugin,
+			},
+		);
 		expect(await runPluginsCommand(["sync"], nonTty.deps)).toBe(0);
 		expect(installCliPlugin).not.toHaveBeenCalled();
-		expect(nonTty.infos.join("\n")).toContain("Re-run with --yes");
+		const nonTtyOut = nonTty.infos.join("\n");
+		expect(nonTtyOut).toContain("Re-run with --yes");
+		expect(nonTtyOut).toContain("Skipped (unavailable on this account):");
+		expect(nonTtyOut).toContain("private@other-mkt");
 
 		const nonTtyJson = createMemoryCommandDeps(["figma@openai-curated"], {
 			isInteractive: () => false,
@@ -557,5 +563,26 @@ describe("runPluginsCommand", () => {
 		expect(payload.installed.map((item) => item.pluginId)).toEqual([
 			"figma@openai-curated",
 		]);
+	});
+
+	it("fails visibly when the saved plugin sync store cannot be read", async () => {
+		const loadError = Object.assign(new Error("corrupt plugin-sync.json"), {
+			code: "EBUSY",
+		});
+		const listRun = createMemoryCommandDeps([], {
+			loadStore: async () => {
+				throw loadError;
+			},
+		});
+		expect(await runPluginsCommand(["list"], listRun.deps)).toBe(1);
+		expect(listRun.errors.join("\n")).toContain("Failed to read plugin sync list");
+
+		const syncRun = createMemoryCommandDeps([], {
+			loadStore: async () => {
+				throw loadError;
+			},
+		});
+		expect(await runPluginsCommand(["sync", "--yes"], syncRun.deps)).toBe(1);
+		expect(syncRun.errors.join("\n")).toContain("Failed to read plugin sync list");
 	});
 });
