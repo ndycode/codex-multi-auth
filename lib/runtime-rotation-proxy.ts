@@ -1951,6 +1951,13 @@ async function handleRequestInner(
 							snapshot.lastAccountUpdatedAt = state.now();
 						});
 					},
+					async (auxUsage, auxStatusCode) => {
+						await usageRecorder?.record({
+							outcome: "success",
+							statusCode: auxStatusCode,
+							...auxUsage,
+						});
+					},
 				);
 				apiResponse = upstream;
 				const scanner = createUsageStreamScanner({

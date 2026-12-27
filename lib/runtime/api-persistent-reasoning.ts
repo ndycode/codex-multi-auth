@@ -250,6 +250,7 @@ function nativeResponse(
 			if (Array.isArray(response.output)) {
 				response.output = response.output.map(item => {
 					observe(item);
+					if (!sse && isRecord(item) && !isTimingItem(item)) offset++;
 					const mapped = restore(item);
 					if (mapped !== item) changed = true;
 					return mapped;

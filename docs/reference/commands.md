@@ -1,6 +1,6 @@
 # Command Reference
 
-Complete command, flag, and hotkey reference for `codex-multi-auth` (package `2.28.0`).
+Complete command, flag, and hotkey reference for `codex-multi-auth` (package `2.30.0`).
 
 ---
 
@@ -40,7 +40,13 @@ per-project pools are a runtime-proxy routing concern, not a CLI one.
 
 ---
 
-## Subcommand inventory (32 commands)
+## Subcommand inventory (33 commands)
+
+### Plugins (opt-in sync)
+
+| Command | Description |
+| --- | --- |
+| `codex-multi-auth plugins` | Opt-in plugin sync across Codex accounts through the official Codex CLI (`codex plugin list` / `codex plugin add`): `capture [--replace]`, `list`, `add <plugin@marketplace...>`, `remove <plugin@marketplace...>`, `sync [--dry-run\|-n] [--yes\|-y] [--plugin <plugin@marketplace>]`, all with `--json`. Respects each account's marketplace access, leaves existing plugins in place, and reports connections requiring separate authorization |
 
 ### Accounts and access
 
@@ -159,7 +165,7 @@ equivalent short alias.
 | `--remove` / `--dry-run` | `codex-multi-auth-app-launcher` | Remove managed launcher routing, or preview without writing |
 
 `--json` is also accepted by `list`/`status`, `bridge token *`, `uninstall`,
-`account policy list`, `resets`, and `rotation reset-rate-limits` /
+`account policy list`, `resets`, `plugins`, and `rotation reset-rate-limits` /
 `rotation reset-runtime`; the row above is the documentation-test anchor list.
 
 Default live-probe model when `--model` is omitted is `gpt-5.6-sol`
@@ -207,6 +213,12 @@ additional charges. The router keeps the returned window (which may include
 messages), clock and deadline items in bounded memory for tool continuations.
 Restarting the router clears this history. A continuation with completed tool
 results may then need another summary and a new deadline. Tools are not rerun.
+
+The picker allows image attachments by default for API, ZDR and PSP models
+when input capabilities are unknown. Provider support can vary. Exact model
+documentation, operator profiles and explicit input settings override this
+default. To keep a model text-only, uncheck **Image inputs** in its metadata
+under `login --api` and save.
 
 While a CLI/app router is running, enabled API/ZDR routes with
 `probeCapabilities: true` also receive a daily capability check of their visible

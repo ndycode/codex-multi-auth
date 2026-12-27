@@ -41,6 +41,7 @@ const lightweightCommandSpecifiers = new Map([
 	["features", "../dist/lib/codex-manager/commands/features.js"],
 	["history", "../dist/lib/codex-manager/commands/history.js"],
 	["integrations", "../dist/lib/codex-manager/commands/integrations.js"],
+	["plugins", "../dist/lib/codex-manager/commands/plugins.js"],
 	["init-config", "../dist/lib/codex-manager/commands/init-config.js"],
 	["usage", "../dist/lib/codex-manager/commands/usage.js"],
 	["budget", "../dist/lib/codex-manager/commands/budget.js"],
@@ -92,6 +93,8 @@ async function tryRunLightweightCommand(args) {
 		exitCode = await commandModule.runHistoryCommand(rest);
 	} else if (command === "integrations" && typeof commandModule.runIntegrationsCommand === "function") {
 		exitCode = commandModule.runIntegrationsCommand(rest);
+	} else if (command === "plugins" && typeof commandModule.runPluginsCommand === "function") {
+		exitCode = await commandModule.runPluginsCommand(rest);
 	} else if ((command === "init-config" || isConfigTemplate) && typeof commandModule.runInitConfigCommand === "function") {
 		exitCode = await commandModule.runInitConfigCommand(rest);
 	} else if (command === "usage" && typeof commandModule.runUsageCommand === "function") {

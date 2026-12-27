@@ -283,7 +283,9 @@ it("does not compact fixed effort requests or generate after a failed summary", 
 	const runtime = new ApiModelRuntime(async (url) => {
 		if (String(url).endsWith("/models")) return Response.json({ data: [{ id: "example" }] });
 		paths.push(new URL(String(url)).pathname);
-		return String(url).endsWith("/compact") ? new Response(null, { status: 429 }) : Response.json({});
+		return String(url).endsWith("/compact")
+			? new Response(null, { status: 429, headers: { "retry-after": "120" } })
+			: Response.json({});
 	});
 	const input = [{ type: "compaction" }, { role: "assistant" }, { role: "user" }];
 	const fixed = await runtime.request("zdr/example", { input, reasoning: { effort: "max" } }, [route]);
@@ -312,4 +314,88 @@ it("recovers completed tool results after restart without a new user message or 
 	recovered.applyWindow(window);
 	expect(recovered.payload.input).toEqual([...window, note]);
 	expect(recovered.payload.tools).toEqual([{ type: "clock" }]);
+});
+
+it("fails over to a healthy backup credential on compact auth failure and maps exhausted auth failures to 503", async () => {
+	const backup: ApiRouteCredential = { ...route, id: "backup", label: "backup", apiKey: "backup-key", priority: 2 };
+	const seenKeys: string[] = [];
+	const runtime = new ApiModelRuntime(async (url, init) => {
+		if (String(url).endsWith("/models")) return Response.json({ data: [{ id: "example" }] });
+		const auth = new Headers(init?.headers).get("authorization") ?? "";
+		seenKeys.push(`${auth}:${new URL(String(url)).pathname}`);
+		if (String(url).endsWith("/compact") && auth === `Bearer ${route.apiKey}`) {
+			return new Response(JSON.stringify({ error: { code: "invalid_api_key" } }), { status: 401 });
+		}
+		if (String(url).endsWith("/compact")) {
+			return Response.json({
+				output: [{ type: "compaction", encrypted_content: "window-ok" }],
+				usage: { input_tokens: 120, output_tokens: 30, total_tokens: 150 },
+			});
+		}
+		return Response.json({ status: "completed", output: [] });
+	});
+	const input = [{ type: "compaction" }, { role: "assistant" }, { role: "user" }];
+	const auxUsages: Array<{ inputTokens: number | null; outputTokens: number | null; statusCode: number }> = [];
+	const ok = await runtime.request("zdr/example", { input, ...native }, [route, backup], undefined, undefined, (usage, statusCode) => {
+		auxUsages.push({ inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, statusCode });
+	});
+	expect(ok.status).toBe(200);
+	runtime.completeRequest(ok, true);
+	expect(seenKeys).toEqual([
+		`Bearer ${route.apiKey}:/v1/responses/compact`,
+		"Bearer backup-key:/v1/responses/compact",
+		"Bearer backup-key:/v1/responses",
+	]);
+	expect(auxUsages).toEqual([{ inputTokens: 120, outputTokens: 30, statusCode: 200 }]);
+
+	const exhaustedRuntime = new ApiModelRuntime(async (url) => {
+		if (String(url).endsWith("/models")) return Response.json({ data: [{ id: "example" }] });
+		return new Response(JSON.stringify({ error: { code: "invalid_api_key" } }), { status: 401 });
+	});
+	const exhausted = await exhaustedRuntime.request("zdr/example", { input, ...native }, [route]);
+	expect(exhausted.status).toBe(503);
+});
+
+it("preserves timing item offsets across non-SSE JSON outputs containing reasoning and tool calls", async () => {
+	const turns = new PersistentTurns(Date.now);
+	const firstInput = [{ type: "message", role: "user", content: "start" }];
+	const firstTurn = turns.prepare(
+		{ ...native, model: "example", prompt_cache_key: "thread-json", input: firstInput },
+		{ thread_id: "thread-json", turn_id: "turn-1" },
+		"key",
+	);
+	const jsonResponse = Response.json({
+		status: "completed",
+		output: [
+			{ type: "reasoning", id: "rs_1" },
+			{ type: "clock_call", id: "ck_1" },
+			{ type: "clock_call_output", id: "cko_1" },
+			{ type: "function_call", id: "fc_1", call_id: "c1", name: "lookup" },
+			{ type: "clock_call", id: "ck_2" },
+		],
+	});
+	const stream = firstTurn.response(jsonResponse);
+	expect(stream).not.toBeNull();
+	await new Response(stream).text();
+
+	const continuationInput = [
+		...firstInput,
+		{ type: "reasoning", id: "rs_1" },
+		{ type: "function_call", id: "fc_1", call_id: "c1", name: "lookup" },
+		{ type: "function_call_output", call_id: "c1", output: "ok" },
+	];
+	const secondTurn = turns.prepare(
+		{ ...native, model: "example", prompt_cache_key: "thread-json", input: continuationInput },
+		{ thread_id: "thread-json", turn_id: "turn-1" },
+		"key",
+	);
+	expect((secondTurn.payload.input as Array<{ type?: string; id?: string }>).map(i => i.id ?? i.type)).toEqual([
+		"message",
+		"rs_1",
+		"ck_1",
+		"cko_1",
+		"fc_1",
+		"ck_2",
+		"function_call_output",
+	]);
 });

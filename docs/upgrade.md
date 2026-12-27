@@ -1,5 +1,20 @@
 # Upgrade Guide
 
+## Opt-in plugin sync (`plugins`)
+
+`codex-multi-auth plugins` adds an opt-in command family (`capture`, `list`,
+`add`, `remove`, `sync`) for keeping a user-selected list of Codex plugins
+aligned across accounts through the official Codex CLI (`codex plugin list` and
+`codex plugin add`).
+
+- Selected plugin selectors (`<plugin>@<marketplace>`) are stored locally in
+  `~/.codex/multi-auth/plugin-sync.json` (no migration needed).
+- Sync is strictly opt-in: `codex-multi-auth switch` does not trigger plugin
+  sync automatically, and `plugins sync` never removes existing plugins on an
+  account.
+- Interactive terminals prompt before installing missing plugins. Non-interactive
+  and `--json` runs preview without installing unless `--yes` (`-y`) is passed.
+
 ## Per-account quota floors (`account min-remaining`)
 
 `codex-multi-auth account min-remaining <index> <off|0..100> [--weekly <off|0..100>]`
@@ -23,6 +38,15 @@ Floors are stored as optional `minRemainingPercent5h` / `minRemainingPercent7d`
 fields on account policy rows; no migration is needed. Older binaries do not
 know these fields and can drop them when they rewrite the policy store, so
 upgrade the CLI and router together.
+
+## Default image inputs on API routes
+
+Newly discovered API, ZDR, and PSP models without explicit input metadata now
+default to text and image inputs (`["text", "image"]`) instead of text-only so
+image attachments stay available in the picker. Explicit operator overrides,
+model profiles, and documented capabilities remain authoritative. To mark a
+model text-only, uncheck **Image inputs** in `codex-multi-auth login --api`
+(no migration or new command is required).
 
 ## After 2.25.0: manual reset propagation
 

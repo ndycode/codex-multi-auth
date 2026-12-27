@@ -27,6 +27,7 @@ For live re-login behavior and interrupted-refresh recovery, see the
 - **PSP API pool** — `login --api` offers Regular API, ZDR, and PSP (Private Safety Processing). ZDR approval and PSP project enrollment are operator-confirmed, never inferred from a key or successful discovery. Select `api/<model>`, `zdr/<model>`, or `psp/<model>` explicitly; failover stays within that pool and the selected region on HTTP and WebSocket connections. Global/US region selection remains separate. Choosing PSP does not enroll a project or modify provider privacy settings.
 - **API model metadata** — `login --api` can attach operator-declared Daybreak Red access and reasoning efforts to a selected model when discovery omits them. These declarations enable matching routes without claiming probe verification. Reasoning declarations use store version 3, so older builds cannot silently strip them.
 - **Persistent reasoning** — After confirming support, add `persistent` alongside the model's existing [API reasoning levels](docs/reference/commands.md#codex-multi-auth-check). Selecting Persistent in Codex requests a stateless run with a hosted clock and a 24-hour deadline. Long runs can use more tokens.
+- **Image attachments** — API, ZDR and PSP models allow images by default when capabilities are unknown. Disable **Image inputs** for text-only models in `login --api`.
 - **API capability evidence** — opted-in API/ZDR routes receive daily billable checks while the router runs; status distinguishes configured access programs from verified responses. See [check behavior and controls](docs/reference/commands.md#codex-multi-auth-check).
 - **Diagnostics and repair** — status, live health checks, quota forecasts, JSON reports, and `fix`/`doctor`/`verify` commands that recover stale or damaged local state.
 - **Luna Reserve fallback** — treats `gpt-reserve` as a separately metered Luna allowance, automatically falls back after a genuine Luna quota 429, and exposes the Reserve percentage through `limits --json --refresh`.
@@ -161,7 +162,7 @@ After signing in again, a running native or custom-provider router adopts the sa
 
 ## Release notes
 
-- Current stable: [v2.28.0](docs/releases/v2.28.0.md) — `npm i -g codex-multi-auth`
+- Current stable: [v2.29.0](docs/releases/v2.29.0.md) — `npm i -g codex-multi-auth`
 - Earlier stable lines: [v2.6.0](docs/releases/v2.6.0.md), [v2.5.0](docs/releases/v2.5.0.md)
 - Full release archive: [docs/README.md#release-history](docs/README.md#release-history)
 

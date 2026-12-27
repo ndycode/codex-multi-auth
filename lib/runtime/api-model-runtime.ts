@@ -21,6 +21,8 @@ import {
 } from "../model-route-policy.js";
 import { isRecord } from "../utils.js";
 import { isPersistentReasoningEffort, toCatalogReasoningEffort } from "../constants.js";
+import { extractResponsesUsage } from "../usage/usage-extraction.js";
+import type { UsageTokenCounts } from "../usage/types.js";
 
 /** Endpoint-family exclusions, not a fixed allowlist of text model releases.
  * Model ID discovery alone does not prove Responses/tool compatibility. */
@@ -43,7 +45,7 @@ function requestCatalogEffort(body: Record<string, unknown>): string | undefined
 	);
 }
 
-/** Conservative native-picker metadata: discovery proves an ID, not optional tool capabilities. */
+/** Allow attachments by default until documentation or operator metadata overrides the picker. */
 export function apiPickerModel(id: string): RouteModel {
 	return {
 		slug: id,
@@ -68,7 +70,7 @@ export function apiPickerModel(id: string): RouteModel {
 		apply_patch_tool_type: null,
 		truncation_policy: { mode: "bytes", limit: 10000 },
 		experimental_supported_tools: [],
-		input_modalities: ["text"],
+		input_modalities: ["text", "image"],
 		supports_reasoning_summary_parameter: false,
 		use_responses_lite: false,
 	};
@@ -406,6 +408,7 @@ export class ApiModelRuntime {
 		routes: ApiRouteCredential[],
 		signal?: AbortSignal,
 		onAttempt?: (credentialIndex: number) => void,
+		onAuxUsage?: (usage: UsageTokenCounts, statusCode: number) => void | Promise<void>,
 	): Promise<Response> {
 		await Promise.resolve();
         if (signal?.aborted) throw new ClientCancellationError();
@@ -503,6 +506,7 @@ export class ApiModelRuntime {
 					? this.persistentTurns.prepare(payload, persistent, this.key(credential))
 					: undefined;
 				onAttempt?.(routes.indexOf(credential));
+				let response: Response | undefined;
 				if (turn?.compactInput) {
 					clearTimeout(timer);
 					timer = setTimeout(abort, 300_000);
@@ -516,20 +520,22 @@ export class ApiModelRuntime {
 						body: JSON.stringify(compactBody),
 					});
 					if (!compact.ok) {
-						await compact.body?.cancel();
-						return this.failure(compact.status, "persistent_compaction_failed");
+						response = compact;
+					} else {
+						const data = await boundedJson(compact);
+						const compactUsage = extractResponsesUsage(data);
+						if (compactUsage) await onAuxUsage?.(compactUsage, compact.status);
+						if (!isRecord(data) || !Array.isArray(data.output) || !data.output.every(isRecord) ||
+							!data.output.some(item => item.type === "compaction" && typeof item.encrypted_content === "string" && item.encrypted_content))
+							return this.failure(502, "invalid_persistent_compaction");
+						turn.applyWindow(data.output);
+						if (signal?.aborted) throw new ClientCancellationError();
+						if (controller.signal.aborted) return this.failure(504, "persistent_compaction_timeout");
+						clearTimeout(timer);
+						timer = setTimeout(abort, 60000);
 					}
-					const data = await boundedJson(compact);
-					if (!isRecord(data) || !Array.isArray(data.output) || !data.output.every(isRecord) ||
-						!data.output.some(item => item.type === "compaction" && typeof item.encrypted_content === "string" && item.encrypted_content))
-						return this.failure(502, "invalid_persistent_compaction");
-					turn.applyWindow(data.output);
-					if (signal?.aborted) throw new ClientCancellationError();
-					if (controller.signal.aborted) return this.failure(504, "persistent_compaction_timeout");
-					clearTimeout(timer);
-					timer = setTimeout(abort, 60000);
 				}
-				const response = await this.fetchImpl(
+				response ??= await this.fetchImpl(
 					`${apiBaseUrl(credential)}/responses`,
 					{
 						method: "POST",

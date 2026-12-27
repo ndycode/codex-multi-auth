@@ -44,6 +44,7 @@ import { runBudgetCommand } from "./codex-manager/commands/budget.js";
 import { runBridgeCommand } from "./codex-manager/commands/bridge.js";
 import { runCheckCommand } from "./codex-manager/commands/check.js";
 import { runIntegrationsCommand } from "./codex-manager/commands/integrations.js";
+import { runPluginsCommand } from "./codex-manager/commands/plugins.js";
 import { runLimitsCommand } from "./codex-manager/commands/limits.js";
 import { runModelsCommand } from "./codex-manager/commands/models.js";
 import { runMonitorCommand } from "./codex-manager/commands/monitor.js";
@@ -492,6 +493,7 @@ const CLI_COMMAND_HANDLERS: ReadonlyMap<string, CliCommandHandler> = new Map<
 	["budget", (rest) => runBudgetCommand(rest)],
 	["bridge", (rest) => runBridgeCommand(rest)],
 	["integrations", (rest) => runIntegrationsCommand(rest)],
+	["plugins", (rest) => runPluginsCommand(rest)],
 	[
 		"models",
 		(rest) =>

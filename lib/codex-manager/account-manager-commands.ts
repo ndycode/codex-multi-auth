@@ -35,6 +35,7 @@ export const ACCOUNT_MANAGER_COMMANDS = new Set([
 	"budget",
 	"bridge",
 	"integrations",
+	"plugins",
 	"models",
 	"monitor",
 	"rotation",
