@@ -208,6 +208,7 @@ describe("claude-mem companion integration", () => {
 						text: [
 							"### User Prompt #9001",
 							"See issue #42 and PR #77 in prose.",
+							"### Observations",
 							"| ID | Title |",
 							"| --- | --- |",
 							"| #101 | Table row |",
@@ -312,7 +313,11 @@ describe("claude-mem companion integration", () => {
 			expect(tlRes.data.ids).toEqual([101, 102, 103]);
 			expect(tlRes.data.observations).toHaveLength(1);
 		}
-		expect(extractTimelineObservationIds("User Prompt #55\nInline #77\n- #88 item")).toEqual([88]);
+		expect(
+			extractTimelineObservationIds(
+				"User Prompt #55\nInline #77\n- #99 prompt bullet\n### Observations\n- #88 item",
+			),
+		).toEqual([88]);
 
 		// 5. Batch endpoint sends countAccess: false and filters project
 		const batchRes = await client.getObservationsBatch({ ids: [101, 104] });
@@ -619,9 +624,9 @@ describe("claude-mem companion integration", () => {
 	});
 
 	it("enforces Gate 2 fixes: refusal no-fallback, code-point >=20 length, JSON depth <=64, and bold prompt block filtering", async () => {
-		// 4. Multiline bold User Prompt heading must not leak inner Observation #<n>
+		// 4. Multiline User Prompt block must not leak inner Observation #<n>, bullets, or tables
 		const boldPromptTimeline =
-			"**User Prompt #12**\nmultiline prompt line mentioning #99 and Observation #77\n\nSee inline prose #123 for details.\n- #21 Verified list item\n| #22 | Table row |\n";
+			"**User Prompt #12**\nmultiline prompt line mentioning #99 and Observation #77\nObservation #777\n- #888 prompt bullet\n| #889 | prompt table |\n### Observations\n- #21 Verified list item\n| #22 | Table row |\n";
 		expect(extractTimelineObservationIds(boldPromptTimeline)).toEqual([21, 22]);
 
 		let semanticBehavior: "redirect" | "oversize" | "deep-json" | "ok" = "redirect";
@@ -964,6 +969,37 @@ describe("claude-mem companion integration", () => {
 			),
 		]);
 		expect(redirectSocketClosed).toBe(true);
+
+		// Trickling 2xx response must still hit the end-to-end wall-clock deadline
+		const trickleTimers: Array<ReturnType<typeof setInterval>> = [];
+		const trickleSrv = await startTestServer((_req, res) => {
+			res.writeHead(200, { "Content-Type": "application/json" });
+			res.write('{"status":"ok"');
+			const timer = setInterval(() => {
+				if (!res.destroyed && !res.writableEnded) {
+					res.write(" ");
+				} else {
+					clearInterval(timer);
+				}
+			}, 10);
+			trickleTimers.push(timer);
+			res.on("close", () => clearInterval(timer));
+		});
+		serversToClose.push(trickleSrv.close);
+		try {
+			const fastTimeoutClient = new ClaudeMemClient({
+				enabled: true,
+				project: "proj-a",
+				workerUrl: trickleSrv.url,
+				timeoutMs: 60,
+			});
+			const startedAt = Date.now();
+			const trickleRes = await fastTimeoutClient.health();
+			expect(trickleRes.ok).toBe(false);
+			expect(Date.now() - startedAt).toBeLessThan(500);
+		} finally {
+			for (const timer of trickleTimers) clearInterval(timer);
+		}
 	});
 
 	it("enforces Gate 2 R2 invariants: token masking, health/batch isError, timeline anchor<=0, and nested <private header scrubbing", async () => {

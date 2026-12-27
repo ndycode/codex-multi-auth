@@ -786,10 +786,7 @@ export function extractTimelineObservationIds(text: string): number[] {
 		}
 		if (skippingPromptBlock) {
 			const isNonPromptHeading = /^#{1,6}\s+/.test(trimmed);
-			const isTableStart = /^\|/.test(trimmed);
-			const isListItem = /^(?:[-*+]|\d+\.)\s+(?:Observation\s+)?#\d+/i.test(trimmed);
-			const isExplicitLine = /^Observation\s*#\d+/i.test(trimmed);
-			if (isNonPromptHeading || isTableStart || isListItem || isExplicitLine) {
+			if (isNonPromptHeading) {
 				skippingPromptBlock = false;
 			} else {
 				continue;
@@ -984,6 +981,8 @@ export class ClaudeMemClient {
 
 		return await new Promise((resolve) => {
 			let settled = false;
+			let activeRes: http.IncomingMessage | null = null;
+			let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
 			const finish = (
 				outcome:
 					| { ok: true; status: number; data: unknown }
@@ -991,6 +990,10 @@ export class ClaudeMemClient {
 			) => {
 				if (settled) return;
 				settled = true;
+				if (deadlineTimer !== null) {
+					clearTimeout(deadlineTimer);
+					deadlineTimer = null;
+				}
 				resolve(outcome);
 			};
 
@@ -1003,6 +1006,7 @@ export class ClaudeMemClient {
 					timeout: timeoutMs,
 				},
 				(res) => {
+					activeRes = res;
 					const status = res.statusCode ?? 0;
 					if (status >= 300 && status < 400) {
 						finish({
@@ -1109,9 +1113,17 @@ export class ClaudeMemClient {
 			);
 
 			req.on("timeout", () => {
+				activeRes?.destroy();
 				req.destroy();
 				finish({ ok: false, error: "Worker request timed out", offline: true });
 			});
+
+			deadlineTimer = setTimeout(() => {
+				activeRes?.destroy();
+				req.destroy();
+				finish({ ok: false, error: "Worker request timed out", offline: true });
+			}, timeoutMs);
+			deadlineTimer.unref?.();
 
 			req.on("error", (err) => {
 				finish({ ok: false, error: err.message, offline: true });
