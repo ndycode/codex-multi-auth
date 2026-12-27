@@ -56,6 +56,59 @@ it("starts with images enabled and saves a text-only opt-out", async () => {
 	});
 });
 
+it("honors modelProfiles text-only fallback and explicit modelInputModalities precedence in the metadata menu", async () => {
+	// 1. Profile-only text-only model starts unchecked and stays text-only on save without toggling.
+	const profileChoices = ["fixture", "metadata", "model:fixture", "save", "back"];
+	const profileSave = vi.fn(async (routes: ApiRouteCredential[]) => routes);
+	let profileLabel = "";
+	await runApiLoginMenu({
+		load: async () => [
+			{ ...route(), modelProfiles: { fixture: { input_modalities: ["text"] } } },
+		],
+		save: profileSave,
+		log: vi.fn(),
+		select: async (items) => {
+			const choice = profileChoices.shift();
+			if (choice === "save") {
+				profileLabel = items.find((item) => item.value === "image_input")?.label ?? "";
+			}
+			return items.some((item) => item.value === choice) ? (choice ?? null) : null;
+		},
+	});
+	expect(profileLabel).toContain("[ ]");
+	expect(profileSave.mock.calls[0]?.[0]?.[0]?.modelInputModalities).toBeUndefined();
+	expect(profileSave.mock.calls[0]?.[0]?.[0]?.modelProfiles).toEqual({
+		fixture: { input_modalities: ["text"] },
+	});
+
+	// 2. Explicit modelInputModalities takes precedence over a conflicting text-only modelProfiles entry.
+	const overrideChoices = ["fixture", "metadata", "model:fixture", "save", "back"];
+	const overrideSave = vi.fn(async (routes: ApiRouteCredential[]) => routes);
+	let overrideLabel = "";
+	await runApiLoginMenu({
+		load: async () => [
+			{
+				...route(),
+				modelProfiles: { fixture: { input_modalities: ["text"] } },
+				modelInputModalities: { fixture: ["text", "image"] },
+			},
+		],
+		save: overrideSave,
+		log: vi.fn(),
+		select: async (items) => {
+			const choice = overrideChoices.shift();
+			if (choice === "save") {
+				overrideLabel = items.find((item) => item.value === "image_input")?.label ?? "";
+			}
+			return items.some((item) => item.value === choice) ? (choice ?? null) : null;
+		},
+	});
+	expect(overrideLabel).toContain("[x]");
+	expect(overrideSave.mock.calls[0]?.[0]?.[0]).toMatchObject({
+		modelInputModalities: { fixture: ["text", "image"] },
+	});
+});
+
 it("uses the declared input capability when documentation is unavailable", async () => {
 	const root = await fs.mkdtemp(join(tmpdir(), "api-declared-image-"));
 	try {

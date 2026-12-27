@@ -24,6 +24,15 @@ fields on account policy rows; no migration is needed. Older binaries do not
 know these fields and can drop them when they rewrite the policy store, so
 upgrade the CLI and router together.
 
+## Default image inputs on API routes
+
+Newly discovered API, ZDR, and PSP models without explicit input metadata now
+default to text and image inputs (`["text", "image"]`) instead of text-only so
+image attachments stay available in the picker. Explicit operator overrides,
+model profiles, and documented capabilities remain authoritative. To mark a
+model text-only, uncheck **Image inputs** in `codex-multi-auth login --api`
+(no migration or new command is required).
+
 ## After 2.25.0: manual reset propagation
 
 Once the updated router is loaded, a successful `codex-multi-auth resets redeem`
