@@ -145,7 +145,8 @@ async function configureModelMetadata(
 	if (!modelChoice?.startsWith("model:")) return null;
 	const model = modelChoice.slice(6);
 	const selected = new Set(route.modelReasoningLevels?.[model] ?? []);
-	const initialImageInput = route.modelInputModalities?.[model]?.includes("image") ?? false;
+	const inputs = route.modelInputModalities?.[model] ?? route.modelProfiles?.[model]?.input_modalities;
+	const initialImageInput = !Array.isArray(inputs) || inputs.includes("image");
 	let imageInput = initialImageInput;
 	const inherited = route.modelAccessPrograms?.[model] ?? route.accessPrograms ?? {};
 	const initialDaybreakRed = inherited.cyber?.includes("daybreak_red") ?? false;

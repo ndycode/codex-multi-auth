@@ -42,7 +42,7 @@ function requestCatalogEffort(body: Record<string, unknown>): string | undefined
 	);
 }
 
-/** Conservative native-picker metadata: discovery proves an ID, not optional tool capabilities. */
+/** Allow attachments by default until documentation or operator metadata overrides the picker. */
 export function apiPickerModel(id: string): RouteModel {
 	return {
 		slug: id,
@@ -67,7 +67,7 @@ export function apiPickerModel(id: string): RouteModel {
 		apply_patch_tool_type: null,
 		truncation_policy: { mode: "bytes", limit: 10000 },
 		experimental_supported_tools: [],
-		input_modalities: ["text"],
+		input_modalities: ["text", "image"],
 		supports_reasoning_summary_parameter: false,
 		use_responses_lite: false,
 	};

@@ -77,6 +77,7 @@ All of this is file-backed under `~/.codex/multi-auth`. Nothing is a hosted or m
 | Budget limits per window | `codex-multi-auth budget limit <key> --window hour\|day\|week\|month` |
 | Pause/drain/tag/weight/note accounts — enforced at runtime | `codex-multi-auth account …` |
 | Reset-credit management | `codex-multi-auth resets list\|redeem\|auto` |
+| API image inputs | Unknown API, ZDR and PSP models allow attachments by default. Explicit text-only metadata takes precedence. |
 | API/ZDR capability checks | Enabled routes with `probeCapabilities: true` receive daily billable probes; configured programs and verified evidence appear separately |
 | WebSocket interruption diagnostics | `status`, `status --json`, and `rotation status` show the last recorded cause, stage, route kind, connection age, and event count, including after router exit |
 | Model capability matrix | `codex-multi-auth models` |

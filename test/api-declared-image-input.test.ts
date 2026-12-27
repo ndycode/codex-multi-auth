@@ -19,7 +19,18 @@ function route(id = "fixture"): ApiRouteCredential {
 	};
 }
 
-it("offers and saves a declared image input capability", async () => {
+it.each(["api", "zdr", "psp"] as const)("defaults new %s models to images and honors text-only overrides", async (kind) => {
+	const runtime = new ApiModelRuntime(async () => Response.json({ data: [{ id: "fixture" }] }));
+	const target = { ...route(), kind };
+	const [catalog] = await runtime.catalogs([target]);
+	expect(catalog?.models[0]?.input_modalities).toEqual(["text", "image"]);
+	const [restricted] = runtime.warmCatalogs([{ ...target, modelInputModalities: { fixture: ["text"] } }]);
+	expect(restricted?.models[0]?.input_modalities).toEqual(["text"]);
+	const [profile] = runtime.warmCatalogs([{ ...target, modelProfiles: { fixture: { input_modalities: ["text"] } } }]);
+	expect(profile?.models[0]?.input_modalities).toEqual(["text"]);
+});
+
+it("starts with images enabled and saves a text-only opt-out", async () => {
 	const choices = [
 		"fixture",
 		"metadata",
@@ -35,11 +46,13 @@ it("offers and saves a declared image input capability", async () => {
 		log: vi.fn(),
 		select: async (items) => {
 			const choice = choices.shift();
+			if (choice === "image_input")
+				expect(items.find(item => item.value === choice)?.label).toContain("[x]");
 			return items.some((item) => item.value === choice) ? (choice ?? null) : null;
 		},
 	});
 	expect(save.mock.calls[0]?.[0]?.[0]).toMatchObject({
-		modelInputModalities: { fixture: ["text", "image"] },
+		modelInputModalities: { fixture: ["text"] },
 	});
 });
 
