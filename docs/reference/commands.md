@@ -194,6 +194,26 @@ Program expiry and changes to configured candidates invalidate the relevant
 cached result even inside the 15-minute general cache. A per-model program map
 replaces the entire route default map; omitted families do not inherit defaults.
 
+Persistent reasoning is separate from fixed-effort probes. After confirming
+support for the model on a credential, use `login --api` to edit its model
+metadata. Select `persistent` **alongside** the existing fixed levels you want
+to keep. The declaration replaces the discovered effort list. Leave Ultra
+unchecked if you rely on Codex's automatic multi-agent mapping.
+
+When you select Persistent, the router translates Codex's selection into
+[Responses API persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning)
+with the hosted clock, a 24-hour deadline and `store: false`. An explicit
+`persistent` effort also selects this mode. A bare `disabled` without a
+Persistent selection in Codex turn metadata does not activate it. Long runs
+can consume more tokens. No additional automatic probes are required.
+Switching a previously compacted chat to Persistent after more model output
+requires a fresh summary. The router sends the completed prefix to the same
+credential's `/responses/compact` endpoint before generating. This can incur
+additional charges. The router keeps the returned window (which may include
+messages), clock and deadline items in bounded memory for tool continuations.
+Restarting the router clears this history. A continuation with completed tool
+results may then need another summary and a new deadline. Tools are not rerun.
+
 The picker allows image attachments by default for API, ZDR and PSP models
 when input capabilities are unknown. Provider support can vary. Exact model
 documentation, operator profiles and explicit input settings override this

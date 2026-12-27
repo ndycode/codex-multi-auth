@@ -339,8 +339,16 @@ class SocketSession {
 			socket &&
 			this.owners.get(context.previousId) === socket
 		) {
+			const configUpdates = Array.isArray(body.input)
+				? body.input.filter(
+						(item) => isRecord(item) && item.type === "configuration_update",
+					)
+				: [];
 			body.previous_response_id = context.previousId;
-			body.input = context.delta;
+			body.input =
+				configUpdates.length > 0 && Array.isArray(context.delta)
+					? [...configUpdates, ...context.delta]
+					: context.delta;
 		}
 		else if (context.previousId && hasOrphanToolResult(body.input)) {
 			return Response.json(wireError("previous_response_not_found"), {status: 400});

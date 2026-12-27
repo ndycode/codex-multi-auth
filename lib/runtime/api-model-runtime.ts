@@ -1,4 +1,5 @@
 import { applyModelDaybreakProgram } from "./model-daybreak-program.js";
+import { declaresPersistentMode, persistentSelection, PersistentTurns } from "./api-persistent-reasoning.js";
 import { apiBaseUrl } from "../api-region.js";
 import { ClientCancellationError } from "../request/client-cancellation.js";
 import { mapWithConcurrency } from "../concurrency.js";
@@ -20,6 +21,8 @@ import {
 } from "../model-route-policy.js";
 import { isRecord } from "../utils.js";
 import { isPersistentReasoningEffort, toCatalogReasoningEffort } from "../constants.js";
+import { extractResponsesUsage } from "../usage/usage-extraction.js";
+import type { UsageTokenCounts } from "../usage/types.js";
 
 /** Endpoint-family exclusions, not a fixed allowlist of text model releases.
  * Model ID discovery alone does not prove Responses/tool compatibility. */
@@ -166,6 +169,7 @@ export class ApiModelRuntime {
  private readonly discoveryUpdates = new Map<string, Promise<ApiRouteCredential>>();
 	lastPersistenceError: string | null = null;
 	private readonly failures = new RuntimeCapabilityFailures(() => this.now());
+	private readonly persistentTurns = new PersistentTurns(() => this.now());
 	private readonly rateBackoff = new ApiRateBackoff(() => this.now());
 	private readonly responseAdmissions = new WeakMap<Response, (success: boolean) => void>();
 	private readonly visibility = new Map<string, string[]>();
@@ -404,29 +408,36 @@ export class ApiModelRuntime {
 		routes: ApiRouteCredential[],
 		signal?: AbortSignal,
 		onAttempt?: (credentialIndex: number) => void,
+		onAuxUsage?: (usage: UsageTokenCounts, statusCode: number) => void | Promise<void>,
 	): Promise<Response> {
 		await Promise.resolve();
         if (signal?.aborted) throw new ClientCancellationError();
         this.activeKeys = new Set(routes.map(credential => this.key(credential)));
+		const persistent = persistentSelection(body);
+		let eligibleRoutes = routes;
 		let route;
 		try {
-			if (isNonResponsesModel(parseModelRoute(alias).upstreamModel))
+			const { upstreamModel, kind } = parseModelRoute(alias);
+			if (isNonResponsesModel(upstreamModel))
 				return this.failure(
 					400,
 					"model_requires_other_endpoint",
 					"This model uses a media, audio, embedding, or legacy endpoint and cannot serve a Codex Responses turn. Select a text/coding model.",
 				);
-            const settings = {
-				serviceTier:
-					typeof body.service_tier === "string" ? body.service_tier : undefined,
-				reasoningEffort:
-					requestCatalogEffort(body),
-            };
-            // Resolve against fresh evidence before waiting for unrelated cold catalogs.
-            route = resolveModelRoute(alias, this.warmCatalogs(routes), settings);
-            if (!route.candidates.length) {
-                route = resolveModelRoute(alias, await this.catalogs(routes, false, false, true, false, parseModelRoute(alias).kind), settings);
-            }
+			// Apply the same credential policy to warm, cold and backup selection.
+			if (persistent)
+				eligibleRoutes = routes.filter(r => declaresPersistentMode(r, upstreamModel));
+			const settings = {
+				serviceTier: typeof body.service_tier === "string" ? body.service_tier : undefined,
+				reasoningEffort: requestCatalogEffort(body),
+			};
+			// Resolve against fresh evidence before waiting for unrelated cold catalogs.
+			route = resolveModelRoute(alias, this.warmCatalogs(eligibleRoutes), settings);
+			if (!route.candidates.length) {
+				// A subset lookup must not replace the complete active catalog.
+				const catalogs = await this.catalogs(eligibleRoutes, false, false, true, false, kind, false);
+				route = resolveModelRoute(alias, catalogs, settings);
+			}
 		} catch {
 			return this.failure(400, "invalid_model_route");
 		}
@@ -489,10 +500,42 @@ export class ApiModelRuntime {
 			const controller = new AbortController();
 			const abort = () => controller.abort();
 			signal?.addEventListener("abort", abort, { once: true });
-			const timer = setTimeout(abort, 60000);
+			let timer = setTimeout(abort, 60000);
 			try {
+				const turn = persistent
+					? this.persistentTurns.prepare(payload, persistent, this.key(credential))
+					: undefined;
 				onAttempt?.(routes.indexOf(credential));
-				const response = await this.fetchImpl(
+				let response: Response | undefined;
+				if (turn?.compactInput) {
+					clearTimeout(timer);
+					timer = setTimeout(abort, 300_000);
+					const compactBody = applyModelDaybreakProgram({
+						model: route.upstreamModel, input: turn.compactInput,
+						...(payload.access_programs ? { access_programs: payload.access_programs } : {}),
+					}, credential, route.upstreamModel);
+					const compact = await this.fetchImpl(`${apiBaseUrl(credential)}/responses/compact`, {
+						method: "POST", redirect: "error", signal: controller.signal,
+						headers: { authorization: `Bearer ${credential.apiKey}`, "content-type": "application/json" },
+						body: JSON.stringify(compactBody),
+					});
+					if (!compact.ok) {
+						response = compact;
+					} else {
+						const data = await boundedJson(compact);
+						const compactUsage = extractResponsesUsage(data);
+						if (compactUsage) await onAuxUsage?.(compactUsage, compact.status);
+						if (!isRecord(data) || !Array.isArray(data.output) || !data.output.every(isRecord) ||
+							!data.output.some(item => item.type === "compaction" && typeof item.encrypted_content === "string" && item.encrypted_content))
+							return this.failure(502, "invalid_persistent_compaction");
+						turn.applyWindow(data.output);
+						if (signal?.aborted) throw new ClientCancellationError();
+						if (controller.signal.aborted) return this.failure(504, "persistent_compaction_timeout");
+						clearTimeout(timer);
+						timer = setTimeout(abort, 60000);
+					}
+				}
+				response ??= await this.fetchImpl(
 					`${apiBaseUrl(credential)}/responses`,
 					{
 						method: "POST",
@@ -500,7 +543,7 @@ export class ApiModelRuntime {
 							authorization: `Bearer ${credential.apiKey}`,
 							"content-type": "application/json",
 						},
-						body: JSON.stringify(applyModelDaybreakProgram(payload, credential, route.upstreamModel)),
+						body: JSON.stringify(applyModelDaybreakProgram(turn?.payload ?? payload, credential, route.upstreamModel)),
 						redirect: "error",
 						signal: controller.signal,
 					},
@@ -518,7 +561,7 @@ export class ApiModelRuntime {
 						const value = response.headers.get(name);
 						if (value) headers.set(name, value);
 					}
-					const forwarded = new Response(response.body, {
+					const forwarded = new Response(turn ? turn.response(response) : response.body, {
 						status: response.status,
 						headers,
 					});
@@ -538,7 +581,11 @@ export class ApiModelRuntime {
                 const sanitized: Record<string,string> = {message:"Upstream rejected the API request.",code:"api_request_rejected"};
                 for (const field of ["code","type","param"]) {
                     const value=source[field];
-                    if (typeof value === "string" && /^[A-Za-z0-9_.]{1,80}$/.test(value)) sanitized[field]=value;
+                    if (typeof value !== "string" || value.length > 80) continue;
+                    // Indexed parameter paths identify rejected history items without exposing their values.
+                    if (/^[A-Za-z0-9_.]+$/.test(value) ||
+                        (field === "param" && /^[A-Za-z0-9_]+(?:\[\d+\]|\.[A-Za-z0-9_]+)+$/.test(value)))
+                        sanitized[field] = value;
                 }
 				if (response.status === 429) {
 					const permanent = ["insufficient_quota", "billing_hard_limit_reached", "billing_not_active", "usage_limit_reached"].some(code => source.code === code || source.type === code);
@@ -582,7 +629,7 @@ export class ApiModelRuntime {
         // pool. Discover omitted backups once, without crossing pool or region.
         if (!discoveredBackups) {
             discoveredBackups = true;
-            const backups = routes.filter(credential => credential.enabled &&
+            const backups = eligibleRoutes.filter(credential => credential.enabled &&
                 credential.kind === route.kind &&
                 (selectedRegion === undefined || (credential.region ?? "global") === selectedRegion) &&
                 !route.candidates.some(candidate => candidate.id === credential.id));
