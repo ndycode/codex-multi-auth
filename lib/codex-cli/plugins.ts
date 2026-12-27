@@ -230,6 +230,7 @@ function decodeJwtPayloadClaims(token: unknown): Record<string, unknown> | null 
 function extractAuthFileIdentity(rawBytes: Buffer): {
 	authMode: string | null;
 	accountId: string | null;
+	authFileAccountId: string | null;
 	email: string | null;
 	subject: string | null;
 	apiKeyHash: string | null;
@@ -256,8 +257,9 @@ function extractAuthFileIdentity(rawBytes: Buffer): {
 				? idClaims["https://api.openai.com/profile"]
 				: null;
 
+			const authFileAccountId = asNonEmptyString(tokens?.account_id) ?? null;
 			const accountId =
-				asNonEmptyString(tokens?.account_id) ??
+				authFileAccountId ??
 				asNonEmptyString(idAuthClaim?.chatgpt_account_id) ??
 				asNonEmptyString(accessAuthClaim?.chatgpt_account_id) ??
 				asNonEmptyString(idClaims?.account_id) ??
@@ -284,6 +286,7 @@ function extractAuthFileIdentity(rawBytes: Buffer): {
 			return {
 				authMode,
 				accountId,
+				authFileAccountId,
 				email,
 				subject,
 				apiKeyHash,
@@ -298,6 +301,7 @@ function extractAuthFileIdentity(rawBytes: Buffer): {
 	return {
 		authMode: null,
 		accountId: null,
+		authFileAccountId: null,
 		email: null,
 		subject: null,
 		apiKeyHash: null,
@@ -349,7 +353,9 @@ export async function getActiveCodexAccountFingerprint(): Promise<string> {
 			(authIdentity === "missing" ? null : authIdentity.email) ?? stateEmail,
 		subject: authIdentity === "missing" ? null : authIdentity.subject,
 		apiKeyHash: authIdentity === "missing" ? null : authIdentity.apiKeyHash,
-		authFileAccountId: stateAuthFileAccountId,
+		authFileAccountId:
+			(authIdentity === "missing" ? null : authIdentity.authFileAccountId) ??
+			stateAuthFileAccountId,
 		unknownDigest,
 	});
 }

@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { promises as fs, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -21,6 +21,7 @@ import { removeWithRetry } from "./helpers/remove-with-retry.js";
 const tempCodexHomes: string[] = [];
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	delete process.env.CODEX_HOME;
 	while (tempCodexHomes.length > 0) {
 		const dir = tempCodexHomes.pop();
@@ -320,6 +321,51 @@ describe("codex-cli plugins boundary and planner", () => {
 			"utf8",
 		);
 		expect(await getActiveCodexAccountFingerprint()).not.toBe(initialFp);
+	});
+
+	it("keeps the same fingerprint when secondary loadCodexCliState auth.json reads hit EBUSY", async () => {
+		const codexHome = mkdtempSync(join(tmpdir(), "codex-plugin-fp-ebusy-"));
+		tempCodexHomes.push(codexHome);
+		process.env.CODEX_HOME = codexHome;
+		const authPath = join(codexHome, "auth.json");
+
+		writeFileSync(
+			authPath,
+			JSON.stringify({
+				auth_mode: "chatgpt",
+				tokens: {
+					account_id: "acct-alpha",
+					access_token: "access-token-v1",
+					refresh_token: "refresh-token-v1",
+					id_token: makeJwt({
+						sub: "user-1",
+						email: "alpha@example.com",
+					}),
+				},
+			}),
+			"utf8",
+		);
+		const baseline = await getActiveCodexAccountFingerprint();
+
+		const realReadFile = fs.readFile.bind(fs);
+		let authReadCount = 0;
+		vi.spyOn(fs, "readFile").mockImplementation(((
+			targetPath: Parameters<typeof fs.readFile>[0],
+			options?: Parameters<typeof fs.readFile>[1],
+		) => {
+			if (String(targetPath) === authPath) {
+				authReadCount += 1;
+				if (authReadCount > 1) {
+					return Promise.reject(
+						Object.assign(new Error("busy lock"), { code: "EBUSY" }),
+					);
+				}
+			}
+			return realReadFile(targetPath, options as never);
+		}) as typeof fs.readFile);
+
+		expect(await getActiveCodexAccountFingerprint()).toBe(baseline);
+		expect(authReadCount).toBeGreaterThan(1);
 	});
 });
 
