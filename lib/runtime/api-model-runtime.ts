@@ -535,9 +535,10 @@ export class ApiModelRuntime {
 						timer = setTimeout(abort, 60000);
 					}
 				}
-				response ??= await this.fetchImpl(
-					`${apiBaseUrl(credential)}/responses`,
-					{
+				let generationSent = false;
+				const send = () => {
+					generationSent = true;
+					return this.fetchImpl(`${apiBaseUrl(credential)}/responses`, {
 						method: "POST",
 						headers: {
 							authorization: `Bearer ${credential.apiKey}`,
@@ -546,10 +547,29 @@ export class ApiModelRuntime {
 						body: JSON.stringify(applyModelDaybreakProgram(turn?.payload ?? payload, credential, route.upstreamModel)),
 						redirect: "error",
 						signal: controller.signal,
-					},
-				);
-				lastStatus = response.status;
-				lastRejection = undefined;
+					});
+				};
+				response ??= await send();
+				let data: unknown;
+				let source: Record<string, unknown> = {};
+				for (;;) {
+					lastStatus = response.status;
+					lastRejection = undefined;
+					if (response.ok) break;
+					const errorBody = await readErrorBody(response, 5000, 65536);
+					try {
+						data = JSON.parse(errorBody);
+					} catch {
+						data = null;
+					}
+					source = isRecord(data) && isRecord(data.error) ? data.error : {};
+					if (!generationSent || response.status !== 400 || source.code !== "invalid_value" ||
+						source.param !== "reasoning.experimental.persistent" ||
+						!turn?.resumeAfterDuplicateActivation()) break;
+					clearTimeout(timer);
+					timer = setTimeout(abort, 60000);
+					response = await send();
+				}
 				if (response.ok) {
 					const headers = new Headers();
 					for (const name of [
@@ -569,15 +589,7 @@ export class ApiModelRuntime {
 					accepted = true;
 					return forwarded;
 				}
-				const errorBody = await readErrorBody(response, 5000, 65536);
-				let data: unknown;
-				try {
-					data = JSON.parse(errorBody);
-				} catch {
-					data = null;
-				}
 				const rejection = classifyCapabilityFailure(response.status, data);
-				const source = isRecord(data) && isRecord(data.error) ? data.error : {};
                 const sanitized: Record<string,string> = {message:"Upstream rejected the API request.",code:"api_request_rejected"};
                 for (const field of ["code","type","param"]) {
                     const value=source[field];

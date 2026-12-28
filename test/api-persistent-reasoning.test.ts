@@ -56,17 +56,44 @@ it("translates a native Persistent selection only on the advertising ZDR credent
 	expect(body.reasoning.effort).toBe("disabled");
 });
 
-it("keeps timing history and an existing clock on a stateless continuation", async () => {
+it("resumes a restored Persistent continuation without enabling it twice", async () => {
 	const { runtime, sent } = fixture();
 	const input = [{ type: "reasoning_deadline", deadline: "2030-01-01T00:00:00Z" }];
-	const tools = [{ type: "clock" }];
 	const include = ["reasoning.encrypted_content"];
 	await runtime.request("zdr/example", {
-		reasoning: { effort: "persistent" }, tools, input, include,
+		...native, reasoning: { ...native.reasoning, experimental: { trace: true } }, tools: [], input, include,
 	}, [route]);
 	expect(sent[0]?.body).toEqual({
-		model: "example", store: false, tools, input, include,
-		reasoning: { experimental: { persistent: { deadline: "24h" } } },
+		model: "example", store: false, tools: [{ type: "clock" }], input, include,
+		reasoning: { summary: "auto", experimental: { trace: true } },
+	});
+});
+
+it("recovers a compacted Persistent continuation when restart state is unavailable", async () => {
+	const sent: Record<string, unknown>[] = [];
+	const runtime = new ApiModelRuntime(async (url, init) => {
+		if (String(url).endsWith("/models")) return Response.json({ data: [{ id: "example" }] });
+		const body = JSON.parse(String(init?.body));
+		sent.push(body);
+		if (sent.length === 1) return Response.json({ error: {
+			code: "invalid_value", type: "invalid_request_error", param: "reasoning.experimental.persistent",
+		} }, { status: 400 });
+		return Response.json({ status: "completed", output: [] });
+	});
+	const compact = { type: "compaction", encrypted_content: "opaque" };
+	const result = await runtime.request("zdr/example", {
+		...native, reasoning: { ...native.reasoning, experimental: { trace: true } },
+		tools: [], input: [compact, { role: "user", content: "continue" }],
+	}, [route]);
+	expect(result.status).toBe(200);
+	expect(sent).toHaveLength(2);
+	expect(sent[0]).toMatchObject({
+		reasoning: { summary: "auto", experimental: { persistent: { deadline: "24h" }, trace: true } },
+		tools: [{ type: "clock" }],
+	});
+	expect(sent[1]).toMatchObject({
+		reasoning: { summary: "auto", experimental: { trace: true } },
+		tools: [{ type: "clock" }],
 	});
 });
 

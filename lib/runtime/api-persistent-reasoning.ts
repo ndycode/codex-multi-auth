@@ -160,7 +160,19 @@ export class PersistentTurns {
 		const settings = { experimental: { persistent: { deadline: "24h" }, ...experimental } };
 		const clock = { type: "clock" };
 		const tools = payload.tools ?? [];
-		if (updateAt === undefined) {
+		if (hasDeadline) {
+			// The deadline is the durable activation record. After a router restart the
+			// in-memory turn cache is empty, but enabling Persistent again makes the API
+			// reject an otherwise valid continuation as a duplicate configuration.
+			const continuationExperimental = { ...experimental };
+			delete continuationExperimental.persistent;
+			if (Object.keys(continuationExperimental).length) reasoning.experimental = continuationExperimental;
+			else delete reasoning.experimental;
+			if (Object.keys(reasoning).length) payload.reasoning = reasoning;
+			else delete payload.reasoning;
+			if (Array.isArray(tools) && !tools.some(t => isRecord(t) && t.type === "clock"))
+				payload.tools = [...tools, clock];
+		} else if (updateAt === undefined) {
 			payload.reasoning = { ...reasoning, ...settings };
 			if (Array.isArray(tools) && !tools.some(t => isRecord(t) && t.type === "clock"))
 				payload.tools = [...tools, clock];
@@ -198,6 +210,24 @@ export class PersistentTurns {
 		const prefix = key ? fingerprint(input) : undefined;
 		const inputLength = input.length;
 		const prewarm = body.generate === false;
+		let resumedAfterDuplicate = false;
+		const resumeAfterDuplicateActivation = () => {
+			if (resumedAfterDuplicate || prior || hasDeadline || compactAt < 0) return false;
+			const currentReasoning = isRecord(payload.reasoning) ? { ...payload.reasoning } : {};
+			const currentExperimental = isRecord(currentReasoning.experimental)
+				? { ...currentReasoning.experimental } : {};
+			if (!Object.hasOwn(currentExperimental, "persistent")) return false;
+			delete currentExperimental.persistent;
+			if (Object.keys(currentExperimental).length) currentReasoning.experimental = currentExperimental;
+			else delete currentReasoning.experimental;
+			if (Object.keys(currentReasoning).length) payload.reasoning = currentReasoning;
+			else delete payload.reasoning;
+			const currentTools = payload.tools ?? [];
+			if (Array.isArray(currentTools) && !currentTools.some(t => isRecord(t) && t.type === "clock"))
+				payload.tools = [...currentTools, clock];
+			resumedAfterDuplicate = true;
+			return true;
+		};
 		const remember = (added: TimingHistory[]) => {
 			if (!key || !prefix || !added.length || hasDeadline || prewarm) return;
 			const next = [...history, ...added];
@@ -206,7 +236,10 @@ export class PersistentTurns {
 			this.turns.set(key, { inputLength, prefix, updateAt, window, history: next, expires: prior?.expires ?? now + 86_400_000 });
 			if (window) this.trimWindows();
 		};
-		return { payload, compactInput, applyWindow, response: (res: Response) => nativeResponse(res, alias, inputLength, remember) };
+		return {
+			payload, compactInput, applyWindow, resumeAfterDuplicateActivation,
+			response: (res: Response) => nativeResponse(res, alias, inputLength, remember),
+		};
 	}
 }
 
