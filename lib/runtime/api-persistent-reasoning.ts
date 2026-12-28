@@ -210,6 +210,24 @@ export class PersistentTurns {
 		const prefix = key ? fingerprint(input) : undefined;
 		const inputLength = input.length;
 		const prewarm = body.generate === false;
+		let resumedAfterDuplicate = false;
+		const resumeAfterDuplicateActivation = () => {
+			if (resumedAfterDuplicate || prior || hasDeadline || compactAt < 0) return false;
+			const currentReasoning = isRecord(payload.reasoning) ? { ...payload.reasoning } : {};
+			const currentExperimental = isRecord(currentReasoning.experimental)
+				? { ...currentReasoning.experimental } : {};
+			if (!Object.hasOwn(currentExperimental, "persistent")) return false;
+			delete currentExperimental.persistent;
+			if (Object.keys(currentExperimental).length) currentReasoning.experimental = currentExperimental;
+			else delete currentReasoning.experimental;
+			if (Object.keys(currentReasoning).length) payload.reasoning = currentReasoning;
+			else delete payload.reasoning;
+			const currentTools = payload.tools ?? [];
+			if (Array.isArray(currentTools) && !currentTools.some(t => isRecord(t) && t.type === "clock"))
+				payload.tools = [...currentTools, clock];
+			resumedAfterDuplicate = true;
+			return true;
+		};
 		const remember = (added: TimingHistory[]) => {
 			if (!key || !prefix || !added.length || hasDeadline || prewarm) return;
 			const next = [...history, ...added];
@@ -218,7 +236,10 @@ export class PersistentTurns {
 			this.turns.set(key, { inputLength, prefix, updateAt, window, history: next, expires: prior?.expires ?? now + 86_400_000 });
 			if (window) this.trimWindows();
 		};
-		return { payload, compactInput, applyWindow, response: (res: Response) => nativeResponse(res, alias, inputLength, remember) };
+		return {
+			payload, compactInput, applyWindow, resumeAfterDuplicateActivation,
+			response: (res: Response) => nativeResponse(res, alias, inputLength, remember),
+		};
 	}
 }
 
