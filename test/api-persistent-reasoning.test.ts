@@ -56,17 +56,16 @@ it("translates a native Persistent selection only on the advertising ZDR credent
 	expect(body.reasoning.effort).toBe("disabled");
 });
 
-it("keeps timing history and an existing clock on a stateless continuation", async () => {
+it("resumes a restored Persistent continuation without enabling it twice", async () => {
 	const { runtime, sent } = fixture();
 	const input = [{ type: "reasoning_deadline", deadline: "2030-01-01T00:00:00Z" }];
-	const tools = [{ type: "clock" }];
 	const include = ["reasoning.encrypted_content"];
 	await runtime.request("zdr/example", {
-		reasoning: { effort: "persistent" }, tools, input, include,
+		...native, reasoning: { ...native.reasoning, experimental: { trace: true } }, tools: [], input, include,
 	}, [route]);
 	expect(sent[0]?.body).toEqual({
-		model: "example", store: false, tools, input, include,
-		reasoning: { experimental: { persistent: { deadline: "24h" } } },
+		model: "example", store: false, tools: [{ type: "clock" }], input, include,
+		reasoning: { summary: "auto", experimental: { trace: true } },
 	});
 });
 

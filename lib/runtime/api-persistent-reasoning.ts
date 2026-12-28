@@ -160,7 +160,19 @@ export class PersistentTurns {
 		const settings = { experimental: { persistent: { deadline: "24h" }, ...experimental } };
 		const clock = { type: "clock" };
 		const tools = payload.tools ?? [];
-		if (updateAt === undefined) {
+		if (hasDeadline) {
+			// The deadline is the durable activation record. After a router restart the
+			// in-memory turn cache is empty, but enabling Persistent again makes the API
+			// reject an otherwise valid continuation as a duplicate configuration.
+			const continuationExperimental = { ...experimental };
+			delete continuationExperimental.persistent;
+			if (Object.keys(continuationExperimental).length) reasoning.experimental = continuationExperimental;
+			else delete reasoning.experimental;
+			if (Object.keys(reasoning).length) payload.reasoning = reasoning;
+			else delete payload.reasoning;
+			if (Array.isArray(tools) && !tools.some(t => isRecord(t) && t.type === "clock"))
+				payload.tools = [...tools, clock];
+		} else if (updateAt === undefined) {
 			payload.reasoning = { ...reasoning, ...settings };
 			if (Array.isArray(tools) && !tools.some(t => isRecord(t) && t.type === "clock"))
 				payload.tools = [...tools, clock];
